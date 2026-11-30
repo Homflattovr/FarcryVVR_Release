@@ -67,7 +67,8 @@ replace the old files if asked. Every file lands next to `FarCry5.exe`:
 
 **Check:** `dxgi.dll` and `FC5VR_Launcher.exe` must sit next to `FarCry5.exe`. If you end up with
 `bin\bin\dxgi.dll`, move the files of the inner `bin` up one level. Under `C:\Program Files` Windows asks for
-administrator permission: allow it.
+administrator permission: allow it. From 1.1 nightly the launcher's **Install folder** check tells you if the mod
+cannot save its settings and log there, and how to move the game out of a protected folder.
 
 **Updating** from an older version: replace every file, including `fc5vr_settings.txt` (it holds the recommended
 settings for this version and the manual reload data for the weapons). An old settings file keeps its old values. If
@@ -90,7 +91,7 @@ the game the usual way also starts the mod with your last launcher choices.
 ### 5. In the game
 
 - Press **F11** (or click both sticks) for the mod's menu. Its **Main** tab has the choices most players want:
-  rendering, cutscenes, sights, hands only or full body, turning.
+  rendering, cutscenes, sights, scope quality, hands only or full body, walking direction, turning.
 - A short **weapon tips** popup shows the first time you pick up a gun: where your weapons are on your body and how to
   reload by hand.
 - **If you have a problem with the hands or legs, change your skin (outfit) first.**
@@ -208,6 +209,9 @@ launcher sets them too. Your other options are kept, and the first time a backup
   with you.
 - **Walking follows your head**, smooth or snap turning, smoothing over small hops and bodies, an optional room
   scale mode (test), left-handed mode.
+- **Pistols in two hands** (1.1 nightly): the other hand holds a pistol's grip the way the game holds the 1911.
+- **Fishing with motion controls** (1.1 nightly): flick the rod to cast, reel with the left trigger, point the rod to
+  fight the fish.
 
 ### Manual reloading
 Every kind of weapon reloads by hand. Your spare magazines, shells, rounds, belts and rockets sit at your **left
@@ -242,12 +246,15 @@ own reload sound, the ammo count shows under your wrist, and every round of a ma
 - **HUD on its own panel**, **ammo on the wrist**, **world markers on their targets**.
 - **Menus, the map and loading screens** on a flat screen in the room, usable with the controllers. The game's button
   prompts show your VR controller's buttons.
+- **OFXR Bridge's menu** with the controllers (1.1 nightly): the right stick moves its pointer, the right trigger clicks.
 - **The F11 menu** with a **Main** tab for the common choices; every change is saved at once.
 
 ### Launcher
 - **FC5VR_Launcher.exe** picks VR or flat screen, Stereo or AFW, the resolution multiplier, DLSS or FSR, cutscenes
-  and your headset.
+  and your headset (Steam Frame is in the list from 1.1 nightly).
 - An **install checks** panel, and a button that sets the game options the mod needs. The window can be resized.
+- From 1.1 nightly it warns when the game is in a protected folder (Program Files or Windows) where the mod cannot
+  save its settings and log, and says how to move the game.
 - It warns about a missing OpenXR runtime, ViGEmBus driver or Visual C++ runtime, and other mods' DLLs.
 - If the game fails to start in VR or crashes, it offers a **report zip** for you to send. Nothing is uploaded.
 
@@ -259,16 +266,21 @@ Press **F11** on the keyboard, or **click both sticks** in the headset. It shows
 In the headset, point with the controller and press **A** or the **trigger**; the right stick scrolls, and left /
 right nudges the slider under the pointer. Every change is saved at once in `fc5vr_settings.txt`.
 
+**Settings shown** at the top picks how much the menu shows: **Basic**, **Advanced** or **Debug** (Debug adds the
+Debug tab). From 1.1 nightly the menu opens at Advanced; 1.0.6 opens at Debug.
+
 | Tab | What is in it |
 | --- | --- |
 | **Main** | The common choices: rendering, cutscenes, sights, hands only or full body, turning, reload highlight |
 | **Display** | Stereo or AFW, field of view, detail, DLSS or FSR, resolution multiplier, picture clean-ups, world scale |
-| **HUD and menus** | This menu's place, the HUD, ammo on the wrist, world markers, pop-ups, menus and map |
-| **Gestures** | Gesture zones, shoulder slots, sling, holster, throwables, bow, manual reload, melee |
-| **Motion control** | Hands, body and arms, shot release, recoil, walking direction, room scale |
-| **Weapon** | Smoothing, vibration, tracers, sights, scopes, mounted weapons, the weapon's angle on the controller, gunstock |
+| **HUD and menus** | This menu's place, the HUD, ammo on the wrist, button icons, world markers, pop-ups, the OFXR menu (1.1 nightly), menus and map |
+| **Gestures** | Gesture zones, shoulder slots, sling, holster, throwables, bow, manual reload, melee, gesture driving |
+| **Motion control** | Motion controls on / off, left-handed mode, hands, body and arms, walking direction, room scale |
+| **Weapon** | Smoothing, vibration, recoil, tracers, sights, scopes, mounted weapons, gunstock, the weapon's angle on the controller |
 | **Comfort** | Smooth motion, turning, cutscenes, vehicles, flying, recentering |
-| **Layout** | The controller layout, on foot and in vehicles |
+| **Layout** | The controller layout, on foot and in vehicles, and the switches that change it (fishing too, 1.1 nightly) |
+| **Experimental** | Foveated DLSS (DLSS on the centre of the view only) and, in 1.1 nightly, quad views; all off by default |
+| **Debug** | Tools for testing and bug reports (shown at the Debug level only) |
 
 ### Keys
 
@@ -277,7 +289,7 @@ right nudges the slider under the pointer. Every change is saved at once in `fc5
 | **F11** | Open / close the menu (or click both sticks) |
 | **F9** | Recenter the view |
 | **F7** | Motion controls on / off |
-| **F12** | Flat screen on / off (or left grip + left stick click) |
+| **F12** | Flat screen on / off (or the left grip pressed at your left ear + left stick click) |
 
 Holding the Meta button (or Virtual Desktop's recenter) also recenters the game.
 
@@ -291,25 +303,27 @@ The mod uses the game's default gamepad layout. The **Layout** tab of the F11 me
 | --- | --- | --- |
 | Trigger | Fire | Shoot (your sidearm, or the vehicle's guns) |
 | Grip | Hold the weapon (from the sling, a shoulder, the hip or the chest) | Near the wheel or stick: hand on it; away from it: ready your sidearm |
-| A | Jump | Cars, quads, bikes, boats: accelerate |
-| B | Quick press: manual reload; hold: heal; closes tutorial pop-ups | Quick press: reload; hold: heal |
-| Stick | Turn; in the weapon wheel: pick a slot | Helicopter: turn and pitch; passenger: turn |
+| A | Jump (as the right stick up) | Cars, quads, bikes, boats: accelerate |
+| B | Quick press: manual reload; hold: heal; closes tutorial pop-ups; with the left trigger held: throw | Quick press: reload; hold: heal |
+| Stick | Turn; up: jump; down: crouch / slide; in the weapon wheel: pick a slot; with the left trigger held: D-pad | Helicopter: turn and pitch; passenger: turn |
 | Stick click | Melee / takedown | Horn |
 
 **Left controller**
 
 | Button | On foot | Driving |
 | --- | --- | --- |
-| Trigger | Weapon wheel (hold, pick with the right stick) | Aircraft: throttle (helicopters: up) |
+| Trigger | Hold: the modifier (+ either stick: D-pad; + right B: throw; + menu button: map); fishing: reel | Aircraft: throttle (helicopters: up) |
 | Grip | Modifier at the ear, two-handed hold, ammo from the left hip, work a handle, pump or bolt, take the bow | Aircraft: throttle down; near the wheel or stick: hand on it |
-| X | Crouch / slide | Brake / reverse (held); quick double press, held: handbrake |
+| X | Weapon wheel (hold, pick with the right stick) | Brake / reverse (held); quick double press, held: handbrake |
 | Y | Reload (the game's reload) / hold: use | Hold: get in / out |
 | Stick | Move | Steer |
 | Stick click | Sprint | Auto-drive |
 | Menu button | Short press: map; hold: pause menu | The same |
 
-**Left grip pressed at your left ear, then held**: either stick is the D-pad (binoculars, companion orders, rock),
-right B throws, the menu button opens the map, left stick click switches the flat screen.
+**On foot, left trigger held**: either stick is the D-pad (up: binoculars, left / right: companion orders, down:
+throw a rock), right B throws, the menu button opens the map. **The left grip pressed at your left ear, then held**
+does the same on foot and in vehicles (there the right stick only: the D-pad, up: radio), and with the left stick
+click it switches the flat screen.
 
 ---
 
