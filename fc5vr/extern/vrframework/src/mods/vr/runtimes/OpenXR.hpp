@@ -452,6 +452,52 @@ public:
         "/interaction_profiles/valve/index_controller",
         "/interaction_profiles/microsoft/motion_controller",
         "/interaction_profiles/htc/vive_controller",
+        "/interaction_profiles/valve/frame_controller_valve",   // frameprofile: only with XR_VALVE_frame_controller_interaction (s_frame_bindings)
+    };
+
+    // frameprofile (Far Cry 5, 27 Nov; Steam Frame tester): the Steam Frame controllers' own profile (Steamworks "Steam Frame Input":
+    // extension XR_VALVE_frame_controller_interaction, profile /interaction_profiles/valve/frame_controller_valve). The right controller
+    // has A, B, X, Y and Menu; the left one a D-pad and View; both have a stick, trigger, grip and bumper. Without it SteamVR remaps the
+    // mod's Oculus Touch binding onto them (Touch's top button B / Y on the three top buttons, X / A on the bottom one, menu on View);
+    // this table is that same layout, so the buttons do what they did, plus the right Menu as the menu button and the stick's touch for
+    // the thumb's finger pose. The bumpers and the Steam button are not bound. Not offered to the other profiles (s_bindings_map is not
+    // offered to this one). Off (fc5vr_settings.txt "frameprofile off", from the next start): the extension is not asked for and SteamVR
+    // remaps the Touch binding as before.
+    static inline const char* kFrameExtension = "XR_VALVE_frame_controller_interaction";
+    static inline const char* kFrameProfile   = "/interaction_profiles/valve/frame_controller_valve";
+    static inline bool        s_fc5_frame_profile{ true };
+    static inline std::vector<InteractionBinding> s_frame_bindings {
+        {"/user/hand/*/input/aim/pose", "pose"},
+        {"/user/hand/*/input/trigger", "trigger"},
+        {"/user/hand/*/input/squeeze", "grip"},
+        {"/user/hand/*/input/trigger/touch", "triggertouch"},
+        {"/user/hand/*/input/thumbstick", "joystick"},
+        {"/user/hand/*/input/thumbstick/click", "joystickclick"},
+        {"/user/hand/left/input/thumbstick/touch", "thumbresttouchleft"},
+        {"/user/hand/right/input/thumbstick/touch", "thumbresttouchright"},
+        {"/user/hand/*/output/haptic", "haptic"},
+
+        // Right: A is Touch's A (bottom); B, X and Y are Touch's B (the three top buttons, as SteamVR's remap); Menu is the menu button.
+        {"/user/hand/right/input/a/click", "abuttonright"},
+        {"/user/hand/right/input/a/touch", "abuttontouchright"},
+        {"/user/hand/right/input/b/click", "bbuttonright"},
+        {"/user/hand/right/input/b/touch", "bbuttontouchright"},
+        {"/user/hand/right/input/x/click", "bbuttonright"},
+        {"/user/hand/right/input/x/touch", "bbuttontouchright"},
+        {"/user/hand/right/input/y/click", "bbuttonright"},
+        {"/user/hand/right/input/y/touch", "bbuttontouchright"},
+        {"/user/hand/right/input/menu/click", "systembutton"},
+
+        // Left: D-pad down is Touch's X (bottom); D-pad left, up and right are Touch's Y (top); View is the menu button.
+        {"/user/hand/left/input/dpad_down/click", "abuttonleft"},
+        {"/user/hand/left/input/dpad_down/touch", "abuttontouchleft"},
+        {"/user/hand/left/input/dpad_left/click", "bbuttonleft"},
+        {"/user/hand/left/input/dpad_left/touch", "bbuttontouchleft"},
+        {"/user/hand/left/input/dpad_up/click", "bbuttonleft"},
+        {"/user/hand/left/input/dpad_up/touch", "bbuttontouchleft"},
+        {"/user/hand/left/input/dpad_right/click", "bbuttonleft"},
+        {"/user/hand/left/input/dpad_right/touch", "bbuttontouchleft"},
+        {"/user/hand/left/input/view/click", "systembutton"},
     };
 };
 }

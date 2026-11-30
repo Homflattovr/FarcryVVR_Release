@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <map>
 #include <vector>
 
@@ -28,8 +29,27 @@ public:
     auto& openxr() { return m_openxr; }
     const auto& get_backbuffer_size() const { return m_backbuffer_size; }
 
+    // Far Cry 5 quadviews stage 1 (VR::m_fc5_defer_submit): the kept eye images go to the swapchains, then xrEndFrame.
+    bool fc5_finish_deferred(VR* vr);
+    bool fc5_deferred_right() const { return m_fc5_held_pending[1]; }
+    // quadviews stage 2: the kept image of an eye while its pair waits (null when none), for the centre view to be drawn into it.
+    // It has UAV binding when fc5_held_uav(eye).
+    ID3D11Texture2D* fc5_held_image(int eye) const { return (eye == 0 || eye == 1) && m_fc5_held_pending[eye] ? m_fc5_held[eye].Get() : nullptr; }
+    bool fc5_held_uav(int eye) const { return (eye == 0 || eye == 1) && m_fc5_held_uav[eye]; }
+    // Counters for the mod's [Quad] line: pairs deferred and ended later, pairs whose left eye was sent at the right present instead,
+    // eye images that could not be kept (sent at once).
+    static inline std::atomic<uint64_t> s_fc5_deferred_pairs{0}, s_fc5_deferred_left_only{0}, s_fc5_hold_failed{0};
+
 private:
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
+
+    void fc5_end_headset_frame(VR* vr, ID3D11DeviceContext* ctx, bool fc5_menu_proj_frame, bool fc5_menu_vr_on, ID3D11Texture2D* scene_depth_tex, int frame);
+    bool fc5_hold(int eye, ID3D11DeviceContext* ctx, ID3D11Texture2D* src);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_fc5_held[2]{};
+    bool m_fc5_held_pending[2]{};
+    bool m_fc5_held_uav[2]{};
+    int  m_fc5_held_frame{0};
+    bool m_fc5_held_menu_vr{false};
 
     struct TextureContext {
         ComPtr<ID3D11Resource> tex{};

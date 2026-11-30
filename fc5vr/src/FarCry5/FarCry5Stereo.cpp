@@ -33,6 +33,8 @@
 #include "FarCry5Aim.h"
 #include "FarCry5Probe.h"
 #include "FarCry5Dlss.h"
+#include "FarCry5Quad.h"
+#include "FarCry5Scope.h"
 #include "FarCry5CamScan.h"
 #include "FarCry5PoseProbe.h"
 // skinsrc's call order (defined at the end of this file).
@@ -271,6 +273,33 @@ namespace
     }
     // The game's immediate context, noted on the render thread at Present (foreignpass deferred exemption).
     std::atomic<ID3D11DeviceContext*> g_imm_ctx{ nullptr };
+    // glowfix round 3: a worker thread's glow draw state (its deferred context, recorded on that thread alone).
+    thread_local ID3D11DeviceContext* t_lglow_ctx      = nullptr;   // the deferred context whose vertex shader is a glow one
+    thread_local ID3D11Buffer*        t_lglow_standin  = nullptr;   // this thread's 848-byte stand-in (kept while the device lives)
+    thread_local ID3D11Device*        t_lglow_dev      = nullptr;   // the device it was made on
+    thread_local ID3D11Buffer*        t_lglow_orig     = nullptr;
+    thread_local UINT                 t_lglow_first = 0, t_lglow_num = 0;
+    thread_local bool                 t_lglow_swapped  = false;
+    // glowhunt: (pixel shader, camera kind, thread kind) -> draws, lock-free (worker threads must not take a mod lock).
+    struct GlowHuntSlot { std::atomic<uint64_t> key{ 0 }; std::atomic<uint32_t> n{ 0 }; };
+    constexpr int             kGlowHuntSlots = 4096;
+    GlowHuntSlot              g_glowhunt[kGlowHuntSlots];
+    std::atomic<uint32_t>     g_glowhunt_full{ 0 };
+    // kind: 0 world view, 1 weapon pass, 2 another camera buffer, 3 none; cls: 0 render thread, 1 a worker thread's deferred
+    // context, 2 another thread on the game's immediate context (round 5: those were not counted in round 4).
+    std::atomic<uint32_t>     g_glowhunt_imm_tid{ 0 };
+    inline void glowhunt_add(const void* ps, int kind, int cls)
+    {
+        const uint64_t k = (reinterpret_cast<uint64_t>(ps) << 5) | (uint64_t(kind) << 3) | (uint64_t(cls) << 1) | 1u;
+        const size_t   h = size_t((k * 0x9E3779B97F4A7C15ull) >> 52);
+        for (int i = 0; i < 32; ++i) {
+            GlowHuntSlot& s   = g_glowhunt[(h + i) & (kGlowHuntSlots - 1)];
+            uint64_t      cur = s.key.load(std::memory_order_relaxed);
+            if (cur == 0 && s.key.compare_exchange_strong(cur, k, std::memory_order_relaxed)) cur = k;
+            if (cur == k) { s.n.fetch_add(1, std::memory_order_relaxed); return; }
+        }
+        g_glowhunt_full.fetch_add(1, std::memory_order_relaxed);
+    }
     // other_thread() for the upload hooks (Map, Unmap, UpdateSubresource): a call from another thread on the immediate
     // context (Cheeky's OpenXR thread, inside D3D11's lock) still goes straight to D3D11, but the game's own worker
     // threads, recording on their deferred contexts, get the 1.0.3 handling again. 1.0.4 passed those through too, so
@@ -1534,6 +1563,21 @@ namespace
         g_xr_check_state.store(2);
     }
 
+    // noeyesquare (Steam Frame tester, 27 Nov; Pico 4 tester, 31 Oct): a square eye size makes the game render a square picture, so
+    // its own projection is square (P00 == P11) and the player camera is taken for one of the environment probe's square cube faces
+    // (on_viewport_constants): no player camera, so no hands, gun or motion controls, and the flat menu screen in play. SteamVR gives
+    // the Steam Frame 3036x3036 (its default 1728x1728), the Pico 4 3480x3480; Vive Pro 2, Reverb G2, Beyond and Pimax Crystal are
+    // square too. A width within 1.5 % of the height: the height is cut to width / 1.02, so the game's picture is about 2 % wider than
+    // tall at every multiplier and render ratio (sizes are rounded down to 8 px). The field of view stays the headset's own (the eye's
+    // projection comes from the headset's angles; each pixel is about 2 % taller). Not square: unchanged.
+    UINT not_square_h(UINT w, UINT h, const char* what)
+    {
+        if (w == 0 || h == 0 || std::abs(float(w) / float(h) - 1.0f) >= 0.015f) return h;
+        const UINT nh = UINT(float(w) / 1.02f);
+        res_note("[Res] noeyesquare: the {} {}x{} is square: the game's picture would be too (its camera then reads as a cube face): {}x{} instead", what, w, h, w, nh);
+        return nh;
+    }
+
     // The eye images, the game's render size and the HUD's from the headset's eye size (multiplier 1).
     void set_eye_sizes(UINT xw, UINT xh)
     {
@@ -1541,6 +1585,7 @@ namespace
         g_head_raw[1]         = xh;
         xw                    = UINT(xw * g_fov_rx);
         xh                    = UINT(xh * g_fov_ry);
+        xh                    = not_square_h(xw, xh, "headset eye size");
         g_head_w              = xw;
         g_head_h              = xh;
         g_out_w               = (UINT)(xw * g_res_scale_start) & ~7u;
@@ -1591,19 +1636,29 @@ namespace
             return;
         }
         if (mode == "size") {
-            g_force_w = (UINT)a; g_force_h = (UINT)b;
+            g_force_w = (UINT)a; g_force_h = not_square_h((UINT)a, (UINT)b, "fixed size");
         } else {
             UINT xw = 0, xh = 0;
             if (std::ifstream x{ kXrSizeFile }; x) x >> xw >> xh >> g_size_tag;
             if (g_size_tag.empty() && xw > 0) g_size_tag = "quest3";
             const bool other = !g_headset_id.empty() && xw > 0 && xh > 0 && g_size_tag != g_headset_id;
             if (xw == 0 || xh == 0 || other) {
-                g_xr_check_t0 = std::chrono::steady_clock::now();
-                g_xr_check_state.store(1);
-                std::thread{ xr_size_check }.detach();
-                if (other) res_note("[Res] the saved eye size {}x{} is the {}'s, the launcher's headset is the {}: asking the headset for its own", xw, xh, g_size_tag, g_headset_id);
-                else res_note("[Res] no saved eye size ({}): asking the headset for its own", kXrSizeFile);
-                if (g_headset_fallback[0] >= 640 && g_headset_fallback[1] >= 480) {
+                // No OpenXR at boot when the launcher names the headset's typical size: two players (19 and 21 Nov, RTX 4080
+                // laptops with an AMD iGPU, Ubisoft Connect, VDXR and the Oculus runtime) never got past the boot
+                // xrCreateInstance, and the game never started in VR. That size is used for this run; the real one is
+                // saved once VR starts (fc5vr_xr_size.txt) and used from the next start.
+                const bool typical = g_headset_fallback[0] >= 640 && g_headset_fallback[1] >= 480;
+                if (!typical) {
+                    g_xr_check_t0 = std::chrono::steady_clock::now();
+                    g_xr_check_state.store(1);
+                    std::thread{ xr_size_check }.detach();
+                }
+                const std::string how = typical ? fmt::format("the launcher's typical size {}x{} this run (the headset's own is saved once VR starts)",
+                                                              g_headset_fallback[0], g_headset_fallback[1])
+                                                : std::string{ "asking the headset for its own" };
+                if (other) res_note("[Res] the saved eye size {}x{} is the {}'s, the launcher's headset is the {}: {}", xw, xh, g_size_tag, g_headset_id, how);
+                else res_note("[Res] no saved eye size ({}): {}", kXrSizeFile, how);
+                if (typical) {
                     xw = g_headset_fallback[0];
                     xh = g_headset_fallback[1];
                 } else if (!other) {
@@ -1626,6 +1681,7 @@ namespace
                     if (l.rfind("fovexact ", 0) == 0) fov_exact = l.find("off") == std::string::npos;
                     if (l.rfind("fovsize ", 0) == 0) fov_faster = l.find("faster") != std::string::npos;
                     if (l.rfind("hudfullres ", 0) == 0) VR::s_fc5_hud_full_res = l.find("on") != std::string::npos;
+                    if (l.rfind("frameprofile ", 0) == 0) runtimes::OpenXR::s_fc5_frame_profile = l.find("off") == std::string::npos;   // frameprofile (Steam Frame controllers)
                 }
                 // FOV "faster": the eye image only as large as each eye's own (smaller) field of view needs,
                 // at the pixel density the symmetric one had (factors of the headset they were measured on).
@@ -2007,6 +2063,8 @@ bool FarCry5Stereo::install_hooks(ID3D11Device* device)
     m_vs_cb_hook      = safetyhook::create_inline(ctx_vt[7], reinterpret_cast<void*>(&FarCry5Stereo::hk_vs_set_cbs));
     // ID3D11DeviceContext::PSSetShader = 9.
     m_ps_set_hook     = safetyhook::create_inline(ctx_vt[9], reinterpret_cast<void*>(&FarCry5Stereo::hk_ps_set_shader));
+    // ID3D11DeviceContext::VSSetShader = 11 (glowfix round 2: which vertex shader each draw uses).
+    m_vs_set_hook     = safetyhook::create_inline(ctx_vt[11], reinterpret_cast<void*>(&FarCry5Stereo::hk_vs_set_shader));
     // ID3D11DeviceContext::PSSetSamplers = 10.
     m_ps_samplers_hook = safetyhook::create_inline(ctx_vt[10], reinterpret_cast<void*>(&FarCry5Stereo::hk_ps_set_samplers));
     // ID3D11DeviceContext::Dispatch = 41, CSSetShader = 69.
@@ -2044,6 +2102,7 @@ bool FarCry5Stereo::install_hooks(ID3D11Device* device)
             { 14, { &m_map_hook, (void*)&FarCry5Stereo::hk_map } }, { 15, { &m_unmap_hook, (void*)&FarCry5Stereo::hk_unmap } },
             { 33, { &m_om_set_rts_hook, (void*)&FarCry5Stereo::hk_om_set_rts } }, { 7, { &m_vs_cb_hook, (void*)&FarCry5Stereo::hk_vs_set_cbs } },
             { 9, { &m_ps_set_hook, (void*)&FarCry5Stereo::hk_ps_set_shader } }, { 10, { &m_ps_samplers_hook, (void*)&FarCry5Stereo::hk_ps_set_samplers } },
+            { 11, { &m_vs_set_hook, (void*)&FarCry5Stereo::hk_vs_set_shader } },
             { 41, { &m_dispatch_hook, (void*)&FarCry5Stereo::hk_dispatch } }, { 42, { &m_dispatch_ind_hook, (void*)&FarCry5Stereo::hk_dispatch_indirect } },
             { 38, { &m_dauto_hook, (void*)&FarCry5Stereo::hk_draw_auto } }, { 39, { &m_dii_hook, (void*)&FarCry5Stereo::hk_draw_idx_inst_indirect } },
             { 40, { &m_di_hook, (void*)&FarCry5Stereo::hk_draw_inst_indirect } }, { 69, { &m_cs_set_hook, (void*)&FarCry5Stereo::hk_cs_set_shader } },
@@ -2063,6 +2122,7 @@ bool FarCry5Stereo::install_hooks(ID3D11Device* device)
         // The recorder (stereo research) sends recorded calls through the same handlers.
         const std::pair<int, void*> handlers[]{ { 14, (void*)&FarCry5Stereo::hk_map }, { 15, (void*)&FarCry5Stereo::hk_unmap }, { 33, (void*)&FarCry5Stereo::hk_om_set_rts },
                                                 { 7, (void*)&FarCry5Stereo::hk_vs_set_cbs }, { 9, (void*)&FarCry5Stereo::hk_ps_set_shader }, { 10, (void*)&FarCry5Stereo::hk_ps_set_samplers },
+                                                { 11, (void*)&FarCry5Stereo::hk_vs_set_shader },
                                                 { 41, (void*)&FarCry5Stereo::hk_dispatch }, { 42, (void*)&FarCry5Stereo::hk_dispatch_indirect }, { 38, (void*)&FarCry5Stereo::hk_draw_auto }, { 39, (void*)&FarCry5Stereo::hk_draw_idx_inst_indirect },
                                                 { 40, (void*)&FarCry5Stereo::hk_draw_inst_indirect }, { 69, (void*)&FarCry5Stereo::hk_cs_set_shader }, { 48, (void*)&FarCry5Stereo::hk_update_subresource },
                                                 { 12, (void*)&FarCry5Stereo::hk_draw_indexed }, { 13, (void*)&FarCry5Stereo::hk_draw }, { 20, (void*)&FarCry5Stereo::hk_draw_indexed_instanced },
@@ -2492,7 +2552,7 @@ uint8_t FarCry5Stereo::hk_frame(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t
     // Game Lua (commands lua / luastatus): one queued line, on the game's own script thread, in play only.
     fc5::lua::frame_tick(self->m_player_views_last_frame != 0 && !self->m_menu_screen_on);
     fc5::lua::vehicle_query(self->m_veh_script.load());   // vehscript
-    fc5::lua::equipped_query(self->holster_game_on() || fc5::bow::game_on() || self->m_two_hand_game.load());   // gameweapon: sidearmgame, bowgame, twohandgame
+    fc5::lua::equipped_query(self->holster_game_on() || fc5::bow::game_on() || self->m_two_hand_game.load() || fc5::fishing::on());   // gameweapon: sidearmgame, bowgame, twohandgame, fishing
     fc5::lua::ammo_query(fc5::reload::on() || fc5::wristammo::on());   // reloadmanual (FarCry5Reload.cpp), wristammo: the clip, its size and the reserve
     self->casing_hide_tick();                             // reloadcasinghide (FarCry5Reload.cpp)
     fc5::lua::down_query(self->m_down_view.load() || self->m_qte_hud.load());   // downview, qtehud (FarCry5DownView.cpp)
@@ -2522,6 +2582,11 @@ uint8_t FarCry5Stereo::hk_frame(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t
         }
         if (self->m_frame_double.load() && !double_it && (self->m_frame.load() & 1) != 0) self->m_fd_resync_window++;
     }
+    // quadviews stage 1: this pair's eye images go to the headset after both eye calls (quad_finish_submit below), not inside them.
+    static auto vr_q   = VR::get();
+    const bool quad_on = self->m_quad_views.load() && !self->m_quad_broken && double_it && !self->afw_mode() && !self->m_menu_screen_on &&
+                         vr_q->get_runtime()->loaded && vr_q->get_runtime()->is_openxr();
+    if (quad_on) vr_q->m_fc5_defer_submit = true;
     g_frame_call = 1;
     const int f0      = self->m_frame.load();
     const auto t0     = std::chrono::steady_clock::now();
@@ -2573,7 +2638,9 @@ uint8_t FarCry5Stereo::hk_frame(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t
         fc5::gputime::begin(gctx, fc5::gputime::kGameCall);
     }
     if (hitch) fc5::hitch::game_call_begin();
+    if (quad_on) fc5::quad::set_want_pre(self->m_quad_inset.load() ? 0 : -1);   // each eye before the HUD, for its centre view (DLAA)
     const uint8_t r   = self->m_frame_hook.call<uint8_t>(a, b, c, d);
+    if (quad_on) fc5::quad::set_want_pre(-1);
     if (hitch) fc5::hitch::game_call_end();
     if (gctx) fc5::gputime::end(gctx, fc5::gputime::kGameCall);
     const auto t1     = std::chrono::steady_clock::now();
@@ -2593,13 +2660,34 @@ uint8_t FarCry5Stereo::hk_frame(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t
         if (gctx) fc5::gputime::begin(gctx, fc5::gputime::kExtraCall);
         if (pass_t && pair_ctx) fc5::passtime::call_begin(pair_ctx, 2);
         if (hitch) fc5::hitch::extra_call_begin();
+        if (quad_on) fc5::quad::set_want_pre(self->m_quad_inset.load() ? 1 : -1);
         const uint8_t r2 = self->m_frame_hook.call<uint8_t>(a, b, c, d);
+        if (quad_on) fc5::quad::set_want_pre(-1);
         if (sun_s && pair_ctx) fc5::sunshare::after_right(pair_ctx);
         if (hitch) fc5::hitch::extra_call_end();
         if (gctx) fc5::gputime::end(gctx, fc5::gputime::kExtraCall);
         self->m_fd_ms[1] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
         if (self->m_frame.load() == f1) self->m_fd_zero[1]++;
         if (n <= 3) spdlog::info("[Stereo] frame double: second call returned {}", (int)r2);
+        if (quad_on) {
+            // quadviews stage 1: both eyes to the headset now; stage 2: each eye's centre view drawn before that.
+            vr_q->m_fc5_defer_submit = false;
+            self->m_quad_cpu_ms[0] += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            self->m_quad_cpu_ms[1] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
+            // Each eye's centre view: the left eye's (frame f0), then the right eye's (f1).
+            for (int e = 0; e < 2; ++e) {
+                if (!(self->m_quad_inset.load() && self->m_frame.load() == f1 + 1 && self->quad_call_begin(f0 + e))) continue;
+                g_frame_call  = 3;
+                const auto t3 = std::chrono::steady_clock::now();
+                if (gctx) fc5::gputime::begin(gctx, fc5::gputime::kScopeCall);
+                if (pass_t && pair_ctx) fc5::passtime::call_begin(pair_ctx, 3);
+                self->m_frame_hook.call<uint8_t>(a, b, c, d);
+                if (gctx) fc5::gputime::end(gctx, fc5::gputime::kScopeCall);
+                self->quad_call_end(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t3).count());
+                g_frame_call = 2;
+            }
+            self->quad_finish_submit("after the eye calls");
+        }
         // Scope pass (scopepass): a third call from the scope camera, after the right eye, present muted.
         if (self->m_scope.load() && self->m_scope_pass.load() && self->m_frame.load() == f1 + 1 && self->scope_call_begin(f1)) {
             g_frame_call = 3;
@@ -2613,6 +2701,11 @@ uint8_t FarCry5Stereo::hk_frame(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t
         }
     }
     g_frame_call = 0;
+    if (quad_on) {
+        // Never leave a kept eye image or a waiting headset frame behind the pair (a call that made no present, a resync).
+        vr_q->m_fc5_defer_submit = false;
+        if (vr_q->fc5_submit_deferred() || self->m_quad_begin_frame >= 0) self->quad_finish_submit("end of the pair");
+    }
     if (gctx) {
         fc5::gputime::end_pair(gctx);
         fc5::gputime::poll(gctx);
@@ -2623,6 +2716,92 @@ uint8_t FarCry5Stereo::hk_frame(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t
     }
     if (fc5::sunshare::on() && pair_ctx) fc5::sunshare::poll(pair_ctx);
     return r;
+}
+
+// quadviews stage 1 (research 2026-11-27_quadviews): the eye images the pair's presents kept go to the headset (copies, xrEndFrame),
+// then what the right eye's post-present left for after it, in its order: the next headset frame's wait and begin
+// (on_begin_rendering), its predicted poses (update_hmd_state, store_xr_views), the controllers (xrSyncActions, the virtual pad).
+void FarCry5Stereo::quad_finish_submit(const char* where)
+{
+    static auto vr = VR::get();
+    const auto  t0 = std::chrono::steady_clock::now();
+    for (int e = 0; e < 2; ++e) {
+        if (m_quad_rect_frame[e] < 0) continue;
+        // Stage 2: each eye's centre view into its kept image, before it goes to the headset.
+        ID3D11Texture2D* held = vr->fc5_held_image(e);
+        if (held && vr->fc5_held_uav(e) && m_quad_rect_frame[e] == m_quad_prev_frame[e]) {
+            ID3D11DeviceContext* ctx = nullptr;
+            g_framework->get_d3d11_hook()->get_device()->GetImmediateContext(&ctx);
+            if (ctx) {
+                if (fc5::quad::compose(ctx, e, held, m_quad_rect[e], m_quad_band.load(), m_quad_show.load())) m_quad_composed_window++;
+                ctx->Release();
+            }
+        } else {
+            fc5::quad::forget(e);
+        }
+        m_quad_rect_frame[e] = -1;
+    }
+    const int   r  = vr->fc5_finish_deferred_submit();
+    const auto  t1 = std::chrono::steady_clock::now();
+    const int   f  = std::exchange(m_quad_begin_frame, -1);
+    if (f >= 0) {
+        vr->on_begin_rendering(f);
+        if (vr->get_runtime()->loaded) {
+            vr->update_hmd_state(f);
+            store_xr_views(f);
+            if (vr->is_hmd_active()) {
+                vr->update_action_states();
+                update_virtual_pad();
+            }
+        }
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    m_quad_pairs_window++;
+    if (r != 0) {
+        m_quad_ended_window++;
+        m_quad_finish_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (f >= 0) m_quad_hold_ms += std::chrono::duration<double, std::milli>(t0 - m_quad_right_present).count();
+    } else {
+        m_quad_skipped_window++;
+    }
+    m_quad_wait_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    if (r == 2 || (r == 0 && f >= 0)) {
+        // xrEndFrame failed, or a headset frame waited for an end that never came.
+        if (++m_quad_fail_run >= 5 && !m_quad_broken) {
+            m_quad_broken = true;
+            spdlog::warn("[Quad] quadviews off for this run: {} pairs in a row failed ({}, {})", m_quad_fail_run, r == 2 ? "xrEndFrame failed" : "no headset frame ended", where);
+        }
+    } else if (r == 1) {
+        m_quad_fail_run = 0;
+    }
+    static auto last = std::chrono::steady_clock::now();
+    if (t2 - last > std::chrono::seconds(5)) {
+        const double secs = std::chrono::duration<double>(t2 - last).count();
+        last              = t2;
+        spdlog::info("[Quad] {}", quad_stat_line() + fmt::format(" ({:.1f} s)", secs));
+        m_quad_pairs_window = m_quad_ended_window = m_quad_skipped_window = 0;
+        m_quad_finish_ms = m_quad_hold_ms = m_quad_wait_ms = 0.0;
+        m_quad_cpu_ms[0] = m_quad_cpu_ms[1] = 0.0;
+        m_quad_insets_window = m_quad_composed_window = 0;
+        m_quad_inset_ms      = 0.0;
+    }
+}
+
+std::string FarCry5Stereo::quad_stat_line()
+{
+    const double n = double(std::max<uint64_t>(1, m_quad_ended_window));
+    const double p = double(std::max<uint64_t>(1, m_quad_pairs_window));
+    return fmt::format("quadviews {}{}, stage 1 (deferred submit): {} pairs, {} sent after the eye calls, {} sent at their presents; CPU ms per call: game {:.2f}, "
+                       "extra {:.2f}; right present to xrEndFrame {:.2f} ms, copies + xrEndFrame {:.2f} ms, next frame's wait + poses {:.2f} ms; totals: pairs deferred {}, "
+                       "left eye alone {}, images not kept {}",
+                       m_quad_views.load() ? "on" : "off", m_quad_broken ? " (turned off for this run)" : "", m_quad_pairs_window, m_quad_ended_window, m_quad_skipped_window,
+                       m_quad_cpu_ms[0] / p, m_quad_cpu_ms[1] / p, m_quad_hold_ms / n, m_quad_finish_ms / n, m_quad_wait_ms / p,
+                       vrmod::D3D11Component::s_fc5_deferred_pairs.load(), vrmod::D3D11Component::s_fc5_deferred_left_only.load(),
+                       vrmod::D3D11Component::s_fc5_hold_failed.load()) +
+           fmt::format("; stage 2 (quadinset {}, quadinner {:.2f}, quadcorner {} {}x{}, quadskip {}, quadcull {}): centre views drawn {}, laid in {}, CPU {:.2f} ms per centre call, camera uploads not "
+                       "replayed so far {}, last skip: {}; {}",
+                       m_quad_inset.load() ? "on" : "off", m_quad_inner.load(), m_quad_corner_on.load() ? "on" : "off", m_quad_corner_w, m_quad_corner_h, m_quad_skip.load(), m_quad_cull.load() ? "on" : "off", m_quad_insets_window, m_quad_composed_window,
+                       m_quad_insets_window ? m_quad_inset_ms / double(m_quad_insets_window) : 0.0, m_quad_rec_miss, m_quad_skip_why, fc5::quad::stats());
 }
 
 uintptr_t FarCry5Stereo::hk_present_path(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
@@ -3115,7 +3294,7 @@ void FarCry5Stereo::rewrite_for_eye(ID3D11Resource* res, float* data, uint32_t s
     if (camera) {
         m_unmaps_total++;
         m_unmap_res = res;
-        on_viewport_constants(data, size);
+        viewport_constants_noted(data, size);
     }
     if (f != f0) m_frame = f0;
 }
@@ -3203,7 +3382,7 @@ void WINAPI FarCry5Stereo::hk_unmap(ID3D11DeviceContext* ctx, ID3D11Resource* re
             if (p.res == res) {
                 self->m_unmaps_total++;
                 self->m_unmap_res = res;
-                self->on_viewport_constants(p.data, p.size);
+                self->viewport_constants_noted(p.data, p.size);
                 p = {};
                 break;
             }
@@ -3251,6 +3430,7 @@ void WINAPI FarCry5Stereo::hk_ps_set_samplers(ID3D11DeviceContext* ctx, UINT sta
     static auto& self = Get();
     if (foreign_thread()) { call_orig<void>(self->m_ps_samplers_hook, 10, ctx, start, n, samplers); return; }
     const int    aniso = self->m_aniso.load();
+    const bool   clamp_bias = self->m_clamp_bias.load();
     float        bias  = self->m_mip_bias_extra.load();
     if (self->m_mip_bias_auto.load()) {
         const float r = fc5::dlss::upscale_ratio();
@@ -3268,22 +3448,29 @@ void WINAPI FarCry5Stereo::hk_ps_set_samplers(ID3D11DeviceContext* ctx, UINT sta
             ID3D11SamplerState* s = samplers[i];
             out[i] = s;
             if (!s || self->m_sampler_passthrough.contains(s)) continue;
-            const SamplerKey key{ s, aniso, bias_q };
+            const SamplerKey key{ s, aniso, bias_q, clamp_bias };
             if (auto it = self->m_sampler_clones.find(key); it != self->m_sampler_clones.end()) {
-                out[i] = it->second;
-                self->m_sampler_swaps++;
+                if (it->second) {
+                    out[i] = it->second;
+                    self->m_sampler_swaps++;
+                }
                 continue;
             }
             D3D11_SAMPLER_DESC d{};
             s->GetDesc(&d);
             spdlog::info("[Samplers] slot {}: filter {:#x} address {}/{}/{} aniso {} bias {:.2f} lod {:.1f}..{:.1f} cmp {}", start + i, (int)d.Filter, (int)d.AddressU,
                          (int)d.AddressV, (int)d.AddressW, d.MaxAnisotropy, d.MipLODBias, d.MinLOD, d.MaxLOD, (int)d.ComparisonFunc);
-            // Only material samplers: wrapping, filtered, no comparison (shadows), with mips.
-            const bool wrap     = d.AddressU == D3D11_TEXTURE_ADDRESS_WRAP || d.AddressU == D3D11_TEXTURE_ADDRESS_MIRROR;
-            const bool filtered = d.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR || d.Filter == D3D11_FILTER_ANISOTROPIC || d.Filter == D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT ||
-                                  d.Filter == D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-            if (!wrap || !filtered || d.MaxLOD <= 0.0f) {
+            // Material samplers: wrapping, filtered, no comparison (shadows), with mips; optionally also anisotropic/biased CLAMP samplers (foliage/decals).
+            const bool wrap      = d.AddressU == D3D11_TEXTURE_ADDRESS_WRAP || d.AddressU == D3D11_TEXTURE_ADDRESS_MIRROR;
+            const bool clamp_mat = !wrap && (d.MaxAnisotropy > 1 || d.MipLODBias < -0.01f);
+            const bool filtered  = d.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR || d.Filter == D3D11_FILTER_ANISOTROPIC || d.Filter == D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT ||
+                                   d.Filter == D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+            if (!filtered || d.MaxLOD <= 0.0f || (!wrap && !clamp_mat)) {
                 self->m_sampler_passthrough.insert(s);
+                continue;
+            }
+            if (clamp_mat && !clamp_bias) {
+                self->m_sampler_clones[key] = nullptr;   // leave untouched while clampbias is off, but allow live toggle on
                 continue;
             }
             if (aniso > 0 && (d.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR || d.Filter == D3D11_FILTER_ANISOTROPIC)) {
@@ -3330,6 +3517,30 @@ void FarCry5Stereo::restore_game_samplers(ID3D11DeviceContext* ctx)
     for (auto* s : cur) if (s) s->Release();
 }
 
+// glowfix round 2 (28 Nov 22:22, the cage lamp's glow still off it with build 46936362): round 1 found the glow draws by their pixel
+// shader too, and no pixel shader declaring CLightEffectParameterProvider was ever seen in the log (both vertex shaders were), so no
+// glow draw was changed. The glow draws are now found by their vertex shader alone, tracked here as m_cur_ps is.
+void WINAPI FarCry5Stereo::hk_vs_set_shader(ID3D11DeviceContext* ctx, ID3D11VertexShader* vs, ID3D11ClassInstance* const* ci, UINT n)
+{
+    FC5_TRACE("hk_vs_set_shader");
+    static auto& self = Get();
+    bool glow = false;
+    if (vs) for (int i = 0, k = self->m_lglow_vs_n.load(std::memory_order_acquire); i < k; ++i) glow = glow || self->m_lglow_vs[i].load(std::memory_order_relaxed) == vs;
+    if (foreign_thread()) {
+        self->m_vs_set_other.fetch_add(1, std::memory_order_relaxed);   // glowhunt
+        // glowfix round 3: a worker thread binding a glow shader on its deferred context (its draws pass through foreign_thread too).
+        if (glow) self->lglow_note_bind(ctx, false);
+        else if (t_lglow_ctx == ctx) t_lglow_ctx = nullptr;
+        call_orig<void>(self->m_vs_set_hook, 11, ctx, vs, ci, n);
+        return;
+    }
+    self->m_cur_vs = vs;
+    self->m_cur_vs_glow = glow;
+    self->m_vs_set_rt.fetch_add(1, std::memory_order_relaxed);   // glowhunt
+    if (glow) self->lglow_note_bind(ctx, true);
+    call_orig<void>(self->m_vs_set_hook, 11, ctx, vs, ci, n);
+}
+
 void WINAPI FarCry5Stereo::hk_ps_set_shader(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps, ID3D11ClassInstance* const* ci, UINT n)
 {
     fc5::hitch::HookTimer hitch_t{ fc5::hitch::kStateHooks };   // hitchlog
@@ -3347,6 +3558,7 @@ void WINAPI FarCry5Stereo::hk_ps_set_shader(ID3D11DeviceContext* ctx, ID3D11Pixe
         if (self->m_map_shaders.contains(ps)) self->m_map_seen_frame = self->m_frame.load();
         self->m_cur_ps_skip = self->m_skip_shaders.contains(ps);
         if (!self->m_planar_ps.empty() && self->m_planar_ps.contains(ps)) self->m_planar_sets++;
+        if (auto it = self->m_ps_names.find(ps); it != self->m_ps_names.end()) self->m_cur_ps_celestial = it->second.find("CCelestialBody") != std::string::npos;
         if (flags) {
             uint32_t f = 0;
             if (self->m_hud_shaders.contains(ps)) f |= kPsHud;
@@ -3361,10 +3573,6 @@ void WINAPI FarCry5Stereo::hk_ps_set_shader(ID3D11DeviceContext* ctx, ID3D11Pixe
             if (self->m_vehicle_shaders.contains(ps)) f |= kPsVehicle;
             self->m_cur_ps_flags = f;
         }
-    }
-    if (ps != nullptr) {
-        std::lock_guard _{ self->m_ps_mtx };
-        if (auto it = self->m_ps_names.find(ps); it != self->m_ps_names.end()) self->m_cur_ps_celestial = it->second.find("CCelestialBody") != std::string::npos;
     }
     call_orig<void>(self->m_ps_set_hook, 9, ctx, ps, ci, n);
 }
@@ -3742,6 +3950,7 @@ void FarCry5Stereo::note_compute_shader(ID3D11ComputeShader* cs, const void* cod
         spdlog::info("[ASM] shadow resolve {} (reads the adaptive shadow map atlas)", names.substr(0, 9));
     }
     UINT ssr_vig_slot = 255;   // ssredge: the reflection passes that fade reflections toward the screen edges
+    int  sslr_reproj_slot = -1;
     CbPatchCs ssr_cut{};   // ssrrough: the buffer slot, its declared size and the offset of the float changed
     if (names.find("CSSLRContextProvider") != std::string::npos || names.find("LinearHizTexture") != std::string::npos || names.find("Shadow") != std::string::npos) {
         // Reflection passes: every constant buffer they read, with the variables they use.
@@ -3790,8 +3999,7 @@ void FarCry5Stereo::note_compute_shader(ID3D11ComputeShader* cs, const void* cod
         }
         if (out.find("ReprojectionMatrix@c0.0") != std::string::npos) {
             const size_t p = out.find("CSSLRContextProvider@b");
-            m_sslr_reproj_pending_slot = p != std::string::npos ? std::atoi(out.c_str() + p + 22) : 1;
-            m_sslr_reproj_pending = true;
+            sslr_reproj_slot = p != std::string::npos ? std::atoi(out.c_str() + p + 22) : 1;
         }
     }
     if (ssbc) {
@@ -3883,13 +4091,12 @@ void FarCry5Stereo::note_compute_shader(ID3D11ComputeShader* cs, const void* cod
     }
     if (ssbc) m_ssbc_cs.insert(cs);
     m_cs_cbs[cs] = std::move(cbs);
+    giw_note_cs(cs, names, res);   // giwater: the hidden-tile mask builder and the lighting pass's depth
     m_cs_res[cs] = std::move(res);
     if (names.find("u:ExposureBuffer") != std::string::npos) m_exposure_cs.insert(cs);
     for (auto& [k, v] : cb_vars) m_cb_vars[k] = std::move(v);
-    if (m_sslr_reproj_pending) {
-        m_sslr_reproj_cs[cs]       = m_sslr_reproj_pending_slot;
-        m_sslr_reproj_pending      = false;
-    }
+    if (sslr_reproj_slot >= 0) m_sslr_reproj_cs[cs] = sslr_reproj_slot;
+    else m_sslr_reproj_cs.erase(cs);
     if (~crc == 0x47C5C6CDu) {
         m_mv_cs = cs;
         spdlog::info("[DLSS] motion-vector pass {} (depth t{}, motion u{})", (void*)cs, m_mv_depth_slot, m_mv_out_slot);
@@ -4185,7 +4392,7 @@ void WINAPI FarCry5Stereo::hk_dispatch(ID3D11DeviceContext* ctx, UINT x, UINT y,
         }
         fc5::passtime::dispatch(ctx, self->m_cur_cs, label);
     }
-    if (self->m_scope_call && self->m_scope_skip.load() && self->m_cur_cs && self->scope_skip_cs(self->m_cur_cs)) { self->m_scope_skipped_cs++; return; }   // scopeskip
+    if (self->m_scope_call && self->scope_skip_mask() && self->m_cur_cs && self->scope_skip_cs(self->m_cur_cs)) { self->m_scope_skipped_cs++; return; }   // scopeskip
     if (self->m_cur_cs && g_asm_log.load() > 0) self->asm_note_dispatch(ctx);   // asmlog
     if (self->m_cur_cs && self->m_skip_cs_any.load()) {   // review P4: no lock while the list is empty
         std::lock_guard _{ self->m_skip_cs_mtx };
@@ -4315,8 +4522,10 @@ void WINAPI FarCry5Stereo::hk_dispatch(ID3D11DeviceContext* ctx, UINT x, UINT y,
     LabSaved sunrows = (fc5::sunshare::on() && self->m_cur_cs) ? self->sun_rows_dispatch(ctx) : LabSaved{};   // sunshare: the right eye's shadow pass reads the left call's cascade rows
     LabSaved lab = (self->m_lab_any.load(std::memory_order_relaxed) && self->m_cur_cs) ? self->lab_dispatch(ctx, x, y, z, false) : LabSaved{};   // shadow lab
     HazeSaved haze = (self->m_haze_off.load() && self->m_cur_cs) ? self->haze_swap(ctx) : HazeSaved{};   // hazetest
+    if (self->m_gi_water.load() && self->m_cur_cs) self->giw_note_light(ctx);   // giwater: the lighting pass's depth (before the water)
     if (!(self->m_ao_exact.load() && self->m_cur_cs && self->m_cur_cs == self->m_ssbc_temporal_cs && self->ao_exact_dispatch(ctx, x, y, z)))
         call_orig<void>(self->m_dispatch_hook, 41, ctx, x, y, z);
+    if (self->m_gi_water.load() && self->m_cur_cs) self->giw_after_build(ctx);   // giwater: after the hidden-tile mask's mip 0, the river bed's layers
     if (haze.n) self->haze_restore(ctx, haze);
     if (lab.n) self->lab_restore(ctx, lab);
     if (sunrows.n) self->lab_restore(ctx, sunrows);
@@ -4343,7 +4552,7 @@ void WINAPI FarCry5Stereo::hk_dispatch_indirect(ID3D11DeviceContext* ctx, ID3D11
     FC5_TRACE("hk_dispatch_indirect");
     static auto& self = Get();
     if (foreign_thread()) { call_orig<void>(self->m_dispatch_ind_hook, 42, ctx, args, offset); return; }
-    if (self->m_scope_call && self->m_scope_skip.load() && self->m_cur_cs && self->scope_skip_cs(self->m_cur_cs)) { self->m_scope_skipped_cs++; return; }   // scopeskip
+    if (self->m_scope_call && self->scope_skip_mask() && self->m_cur_cs && self->scope_skip_cs(self->m_cur_cs)) { self->m_scope_skipped_cs++; return; }   // scopeskip
     if (self->m_cb_probe.load() > 0 && self->m_cur_cs) self->cb_probe(ctx);
     if (self->m_cur_cs && g_asm_log.load() > 0) self->asm_note_dispatch(ctx);   // asmlog
     if (self->m_pd_state.load() > 0 && !self->m_pd_after_swap.load()) self->pd_dispatch(ctx, false);
@@ -4407,7 +4616,9 @@ void WINAPI FarCry5Stereo::hk_dispatch_indirect(ID3D11DeviceContext* ctx, ID3D11
     fc5::locallights::Saved lamp = self->m_cur_cs ? self->lamp_swap(ctx) : fc5::locallights::Saved{};   // lampeye
     LabSaved sunrows = (fc5::sunshare::on() && self->m_cur_cs) ? self->sun_rows_dispatch(ctx) : LabSaved{};   // sunshare
     LabSaved lab = (self->m_lab_any.load(std::memory_order_relaxed) && self->m_cur_cs) ? self->lab_dispatch(ctx, 0, 0, 0, true) : LabSaved{};   // shadow lab
+    if (self->m_gi_water.load() && self->m_cur_cs) self->giw_note_light(ctx);   // giwater: the lighting pass's depth (before the water)
     call_orig<void>(self->m_dispatch_ind_hook, 42, ctx, args, offset);
+    if (self->m_gi_water.load() && self->m_cur_cs) self->giw_after_build(ctx);   // giwater: also cover indirect mask dispatches
     if (lab.n) self->lab_restore(ctx, lab);
     if (sunrows.n) self->lab_restore(ctx, sunrows);
     fc5::locallights::restore(ctx, lamp);
@@ -4466,7 +4677,7 @@ void FarCry5Stereo::swap_cs_history(ID3D11DeviceContext* ctx)
             if (dbg++ < 6) spdlog::info("[History] compute {} slot {}{}: nothing bound at dispatch", (void*)m_cur_cs, uav ? "u" : "t", s);
             continue;
         }
-        if (m_scope.load() && m_scope_pass.load()) { scope_hist_note(res); scope_hist_role(m_cur_cs, s, uav, res); }
+        if ((m_scope.load() && m_scope_pass.load()) || m_quad_views.load()) { scope_hist_note(res); scope_hist_role(m_cur_cs, s, uav, res); }
         D3D11_RESOURCE_DIMENSION dim{};
         res->GetType(&dim);
         // lakeview + reflhist: the reflection resolve's history the same way (0x800). With one output-based history per dispatch
@@ -4529,34 +4740,34 @@ void FarCry5Stereo::swap_cs_history(ID3D11DeviceContext* ctx)
                     ctx->CopyResource(st.tex[eye ^ 1], res);
                     st.valid[eye ^ 1] = true;
                     st.frame[eye ^ 1] = m_frame.load();
+                    if ((s0 & 0x800u) && m_ssr_tile_clear.load()) {
+                        // ssrtileclear: the resolve's output of the history's shape starts empty (even when history is cold or stale),
+                        // so tiles no tile class writes this call show no stale reflection from the other eye.
+                        for (UINT us : refl_out_slots) {
+                            ID3D11UnorderedAccessView* v = nullptr;
+                            ctx->CSGetUnorderedAccessViews(us, 1, &v);
+                            if (!v) continue;
+                            ID3D11Resource* o = nullptr;
+                            v->GetResource(&o);
+                            D3D11_RESOURCE_DIMENSION od{};
+                            if (o) o->GetType(&od);
+                            if (o && o != res && od == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                                D3D11_TEXTURE2D_DESC oo{};
+                                static_cast<ID3D11Texture2D*>(o)->GetDesc(&oo);
+                                if (oo.Width == td.Width && oo.Height == td.Height && oo.Format == td.Format && oo.MipLevels == td.MipLevels && oo.ArraySize == td.ArraySize) {
+                                    const float zero[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+                                    call_orig<void>(m_clear_uavf_hook, 52, ctx, v, zero);
+                                    m_ssr_tile_clears++;
+                                }
+                            }
+                            if (o) o->Release();
+                            v->Release();
+                        }
+                    }
                     if (st.valid[eye] && hist_recent(m_frame.load() - st.frame[eye])) {
                         ctx->CopyResource(res, st.tex[eye]);
                         m_ssr_in_swaps++;
                         if ((s0 & 0x1000u) && m_frame.load() - st.frame[eye] == 1) m_smv_hist_frame[eye] = m_frame.load();   // shadowmv: this eye's own previous output, exact age 1
-                        if ((s0 & 0x800u) && m_ssr_tile_clear.load()) {
-                            // ssrtileclear: the resolve's output of the history's shape starts empty, so tiles no tile class writes this call show no
-                            // reflection (the old ssrtilefix copy of the eye's last output froze an old picture on the screen; folded in 19 Oct).
-                            for (UINT us : refl_out_slots) {
-                                ID3D11UnorderedAccessView* v = nullptr;
-                                ctx->CSGetUnorderedAccessViews(us, 1, &v);
-                                if (!v) continue;
-                                ID3D11Resource* o = nullptr;
-                                v->GetResource(&o);
-                                D3D11_RESOURCE_DIMENSION od{};
-                                if (o) o->GetType(&od);
-                                if (o && o != res && od == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-                                    D3D11_TEXTURE2D_DESC oo{};
-                                    static_cast<ID3D11Texture2D*>(o)->GetDesc(&oo);
-                                    if (oo.Width == td.Width && oo.Height == td.Height && oo.Format == td.Format && oo.MipLevels == td.MipLevels && oo.ArraySize == td.ArraySize) {
-                                        const float zero[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
-                                        call_orig<void>(m_clear_uavf_hook, 52, ctx, v, zero);
-                                        m_ssr_tile_clears++;
-                                    }
-                                }
-                                if (o) o->Release();
-                                v->Release();
-                            }
-                        }
                         if (m_ssr_restore_on.load() && (s0 & 0x600u)) {
                             // Put the game's content back after this call (see m_ssr_restore): the game updates this
                             // picture only in part later, so the other eye's pixels would stay mixed into it.
@@ -4618,7 +4829,7 @@ void FarCry5Stereo::swap_cs_history(ID3D11DeviceContext* ctx)
                 if (r) r->Release();
             }
             if (outr) {
-                if (m_scope.load() && m_scope_pass.load()) scope_hist_note(outr);
+                if ((m_scope.load() && m_scope_pass.load()) || m_quad_views.load()) scope_hist_note(outr);
                 auto& so = m_cs_out_stash[slot_key ^ (uint64_t(eye) << 63)];
                 if (!so.tex || so.desc.Width != hd.Width || so.desc.Height != hd.Height || so.desc.Format != hd.Format) {
                     if (so.tex) so.tex->Release();
@@ -4877,9 +5088,33 @@ void FarCry5Stereo::evict_stale_history()
     sweep(m_hist_stash, nullptr);
     sweep(m_cs_stash, nullptr);
     sweep(m_ssr_in_stash, &m_ssr_in_done);
+    for (auto it = m_cs_out_stash.begin(); it != m_cs_out_stash.end();) {
+        if (now - it->second.frame <= limit) { ++it; continue; }
+        bytes += tex_bytes(it->second.tex);
+        if (it->second.tex) it->second.tex->Release();
+        it = m_cs_out_stash.erase(it);
+        ++freed;
+    }
+    for (auto it = m_cs_stash3.begin(); it != m_cs_stash3.end();) {
+        auto& st = it->second;
+        if (now - std::max(st.frame[0], st.frame[1]) <= limit) { ++it; continue; }
+        for (int e = 0; e < 2; ++e) {
+            if (st.tex[e]) {
+                D3D11_TEXTURE3D_DESC d{};
+                st.tex[e]->GetDesc(&d);
+                const int bpp = (d.Format >= DXGI_FORMAT_R32G32B32A32_TYPELESS && d.Format <= DXGI_FORMAT_R32G32B32A32_SINT) ? 16
+                              : (d.Format >= DXGI_FORMAT_R16G16B16A16_TYPELESS && d.Format <= DXGI_FORMAT_R32G32_SINT)    ? 8
+                                                                                                                            : 4;
+                bytes += int64_t(d.Width) * d.Height * std::max<UINT>(1u, d.Depth) * bpp;
+                st.tex[e]->Release();
+            }
+        }
+        it = m_cs_stash3.erase(it);
+        ++freed;
+    }
     if (freed > 0)
-        spdlog::info("[History] histevict: {} history copies unused for {} frames freed (about {:.0f} MB); kept: {} draw, {} compute, {} reflection-input", freed, limit,
-                     double(bytes) / (1024.0 * 1024.0), m_hist_stash.size(), m_cs_stash.size(), m_ssr_in_stash.size());
+        spdlog::info("[History] histevict: {} history copies unused for {} frames freed (about {:.0f} MB); kept: {} draw, {} compute, {} out, {} 3D, {} reflection-input", freed, limit,
+                     double(bytes) / (1024.0 * 1024.0), m_hist_stash.size(), m_cs_stash.size(), m_cs_out_stash.size(), m_cs_stash3.size(), m_ssr_in_stash.size());
 }
 
 bool FarCry5Stereo::swap_in_eye_history(ID3D11DeviceContext* ctx)
@@ -4906,7 +5141,7 @@ bool FarCry5Stereo::swap_in_eye_history(ID3D11DeviceContext* ctx)
         D3D11_RESOURCE_DIMENSION dim{};
         res->GetType(&dim);
         if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) { res->Release(); srv->Release(); continue; }
-        if (m_scope.load() && m_scope_pass.load()) { scope_hist_note(res); scope_hist_role(m_cur_ps, s, false, res); }
+        if ((m_scope.load() && m_scope_pass.load()) || m_quad_views.load()) { scope_hist_note(res); scope_hist_role(m_cur_ps, s, false, res); }
         D3D11_TEXTURE2D_DESC td{};
         static_cast<ID3D11Texture2D*>(res)->GetDesc(&td);
         uint64_t hkey = (uint64_t(uintptr_t(m_cur_ps)) << 4) ^ s ^ (uint64_t(uintptr_t(res)) << 20);   // per history image (pshistkey off)
@@ -5463,6 +5698,7 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
         if (rt == 0 || GetCurrentThreadId() == rt) fc5::sunshare::note_cb(g_frame_call.load(), size, data);
         else fc5::sunshare::note_cb_other(g_frame_call.load(), size, data);   // fix 4: a worker's upload in the right call
     }
+    if (size == 320) giw_note_range(data);   // giwater: the hidden-tile mask's layer depth range
     if (!usable) return;
     if (size >= 624 && m_gi_frustum.load()) gi_frustum_fix(data, size);
     if (size == 320 && m_gi_layered.load()) gi_layered_fix(data, fresh);   // gilayered (black squares, 14 Nov 22:15Z): the hidden-tile test in the eye's view   // gifrustum (black squares, 14 Nov): the light grid's view test faced backwards
@@ -5674,8 +5910,12 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
     // view direction, distance, reflections). They get the eye's own, exactly: no overscan, no lakehorizon crop, no lakeshared.
     // With lakeshared they were rebuilt through the shared view, a different error in each eye: reflections differed between
     // the eyes (author 19 Oct). Told apart from the lake's own view by the matrix: the game's (or the eye's, if already replaced).
-    auto lake_pixel = [&](const glm::dmat4& M) -> bool {
+    auto lake_pixel = [&](const glm::dmat4& M, double a) -> bool {
         if (!m_lake_pixel.load()) return false;
+        // Non-overscanned lake data / normal buffers (a == 1) always address the eye's own screen (the overscanned lake
+        // passes have a < 0.99, matching the checks above). Matching a > 0.99 directly avoids falling through to
+        // lakeshared + lakehorizon whenever the camera turns more than 0.11 deg between the game's upload and this eye.
+        if (a > 0.99) return true;
         auto same_vp = [](const glm::dmat4& A, const glm::dmat4& B) {
             for (int r = 0; r < 4; ++r) {
                 const glm::dvec4 x = glm::row(A, r), y = glm::row(B, r);
@@ -5687,6 +5927,8 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
         return same_vp(M, lake_load(mats().orig[2]) * lake_load(mats().orig[3])) || same_vp(M, lake_load(mats().repl[2]) * lake_load(mats().repl[3]));
     };
     auto eye_inv_vp = [&] { return glm::inverse(lake_load(mats().repl[2]) * lake_load(mats().repl[3])); };
+    // lakeearly: this frame's lake stays on the game camera (a lake view of it came before this eye's camera).
+    auto lake_game = [&] { return m_lake_early.load() && m_lake_game_frame == frame; };
     if ((size == 352 || size == 384) && m_lake_view.load()) {
         // lakeview, far water: CWaterVistaRenderProvider (352 B) VistaViewProjectionMatrix c0-c3 is the same lake view. The far
         // ("vista") water sectors (VS #3B77A564 / #BEE8C4EC, PS #81F89B42 / #9BD2148D, indirect) are drawn into the same 2048x2048
@@ -5697,6 +5939,9 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
         if (lake_split(lake_load(data), a, "far water view") && a < 0.99) {
             if (!fresh) {
                 m_lake_view_stale++;
+                lake_early_note(frame, "far water view");
+            } else if (lake_game()) {
+                m_lake_early_kept++;
             } else if (lake_store(lake_eye_vp(a), data)) {
                 m_lake_vista_fixes++;
                 if (m_lake_log.load() > 0) spdlog::info("[LakeView] far water view rewritten for eye {}: overscan 1/{:.4g}", m_frame.load() & 1, 1.0 / a);
@@ -5714,6 +5959,9 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
         if (lake_split(lake_load(data + 8), a, "lake view") && a < 0.99) {
             if (!fresh) {
                 m_lake_view_stale++;
+                lake_early_note(frame, "lake view");
+            } else if (lake_game()) {
+                m_lake_early_kept++;
             } else if (lake_store(lake_eye_vp(a), data + 8)) {
                 m_lake_view_fixes++;
                 if (m_lake_log.load() > 0) spdlog::info("[LakeView] lake view rewritten for eye {}: overscan 1/{:.4g}", m_frame.load() & 1, 1.0 / a);
@@ -5737,7 +5985,8 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
         }
         if (lake && (m_lake_data.load() || m_lake_view.load())) {
             if (!fresh) m_lake_data_skips++;
-            else if (lake_pixel(glm::inverse(lake_load(data + 24)))) { if (lake_store(eye_inv_vp(), data + 24)) m_lake_pixel_fixes++; }
+            else if (lake_pixel(glm::inverse(lake_load(data + 24)), a)) { if (lake_store(eye_inv_vp(), data + 24)) m_lake_pixel_fixes++; }
+            else if (lake_game()) m_lake_early_kept++;   // lakeearly: read back through the game camera's lake view it was drawn with
             else if (lake_store(glm::inverse(lake_eye_vp(a)), data + 24)) m_lake_data_fixes++;
         }
     }
@@ -5746,7 +5995,8 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
         // rebuilt from the lake buffers with it (reflections), so it follows the eye with lakeview (same rebuild as above).
         double a = 1.0;
         if (lake_split(glm::inverse(lake_load(data + 20)), a, "lake normals")) {
-            if (lake_pixel(glm::inverse(lake_load(data + 20)))) { if (lake_store(eye_inv_vp(), data + 20)) m_lake_pixel_fixes++; }
+            if (lake_pixel(glm::inverse(lake_load(data + 20)), a)) { if (lake_store(eye_inv_vp(), data + 20)) m_lake_pixel_fixes++; }
+            else if (lake_game()) m_lake_early_kept++;   // lakeearly
             else if (lake_store(glm::inverse(lake_eye_vp(a)), data + 20)) m_lake_fixes++;
         }
     }
@@ -5773,7 +6023,7 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
             const float* pg = mats().orig[2];
             if (size == 448) {
                 want = m_fog_eye.load() && pg[0] > 1e-3f && std::abs(data[86] - 1.0f) < 1e-3f && std::abs(data[87]) < 1e-3f && std::abs(data[84] * pg[0] - 1.0f) < 0.02f;
-            } else if (m_lake_view.load()) {
+            } else if (m_lake_view.load() && !lake_game()) {   // lakeearly: a frame that stays on the game camera gets no lake write-back
                 if (size == 352 || size == 384) want = lake_split(lake_load(data), a, "early far water view") && a < 0.99;
                 if (!want && size == 192) want = lake_split(lake_load(data + 8), a, "early lake view") && a < 0.99;
                 if (!want && size >= 160 && size <= 192 && data[0] >= 1.0f && data[0] <= 256.0f && std::abs(data[2] * data[0] - 1.0f) < 1e-3f)
@@ -5787,6 +6037,7 @@ void FarCry5Stereo::scan_matrices(ID3D11Resource* res, float* data, uint32_t siz
                 FogLate fl{};
                 fl.buf   = b;
                 fl.frame = m_frame.load();
+                fl.lake  = size != 448;
                 fl.data.assign(data, data + size / 4);
                 std::lock_guard _{ m_fog_late_mtx };
                 m_fog_late_list.push_back(std::move(fl));
@@ -7459,7 +7710,8 @@ void FarCry5Stereo::note_object_constants(ID3D11Resource* res, const float* data
         v.assign(data, data + size / 4);
     }
     ObjConsts c{};
-    c.size = size;
+    c.size  = size;
+    c.frame = m_frame.load();   // bodywatch
     std::memcpy(c.f, data, std::min<size_t>(sizeof(c.f), size));
     std::lock_guard _{ m_obj_mtx };
     m_obj_consts[res] = c;
@@ -7487,6 +7739,7 @@ bool FarCry5Stereo::world_character_draw(ID3D11DeviceContext* ctx, UINT count, U
         eyes      = m_eye_ps.contains(ps);
         if (census) if (auto it = m_ps_names.find(ps); it != m_ps_names.end()) ps_names = it->second;
     }
+    void* const ps_key = ps;   // bodywatch: the shader's name looked up at the log (a key only)
     if (ps) ps->Release();
     if (!character && !census) {
         return false;
@@ -7625,7 +7878,9 @@ bool FarCry5Stereo::world_character_draw(ID3D11DeviceContext* ctx, UINT count, U
         hide = horiz < m_body_core.load() || matched;
         if (!hide) m_body_spared++;
     }
+    body_watch_tick();   // bodywatch (log only)
     if (hide) {
+        body_watch_note(rel, horiz, count, frame - c1.frame, ps_key, frame - m_body_rel_frame <= 6);   // bodywatch (log only)
         // The player's body root, once per stereo pair (the anchor of "steady view while shooting"); afwroot: in AFW every
         // frame, each its own game update.
         const int bf = m_frame.load();
@@ -7658,11 +7913,73 @@ bool FarCry5Stereo::world_character_draw(ID3D11DeviceContext* ctx, UINT count, U
     return false;
 }
 
+// bodywatch (FarCry5Stereo.h BodyWatch): one draw of the hide branch.
+void FarCry5Stereo::body_watch_note(const glm::vec3& rel, float horiz, UINT count, int age, void* ps, bool known)
+{
+    auto& w = m_bw;
+    w.hidden++;
+    if (age > 2) w.stale++;
+    w.max_age = std::max(w.max_age, age);
+    const float d = known ? glm::length(glm::vec2{ rel.x - m_body_rel.x, rel.y - m_body_rel.y }) : horiz;
+    bool same = false;
+    for (int i = 0; i < w.nroots; ++i)
+        if (glm::length(glm::vec2{ rel.x - w.roots[i].x, rel.y - w.roots[i].y }) < 0.10f) { same = true; break; }
+    if (!same && w.nroots < 6) w.roots[w.nroots++] = rel;
+    if (!in_vehicle() && (horiz > 0.30f || d > 0.25f)) w.odd++;   // (in a vehicle the root sits up to the radius off the camera; old constants are counted, not odd)
+    for (const auto& fl : m_body_faces) {
+        if (m_frame.load() - fl.frame > 1) continue;
+        for (int i = 0; i < fl.n; ++i)
+            if (glm::length(glm::vec2{ rel.x - fl.p[i].x, rel.y - fl.p[i].y }) < 0.5f) { w.faces_near++; i = fl.n; }
+    }
+    if (horiz > w.far_h) {
+        w.far_h     = horiz;
+        w.far_d     = d;
+        w.far_rel   = rel;
+        w.far_count = count;
+        w.far_age   = age;
+        w.far_ps    = ps;
+    }
+}
+
+// bodywatch: once a second, a line when the hide branch dropped anything odd; every 60 s a baseline.
+void FarCry5Stereo::body_watch_tick()
+{
+    auto&      w   = m_bw;
+    const auto now = std::chrono::steady_clock::now();
+    if (w.t0.time_since_epoch().count() == 0) { w.t0 = now; w.base_t0 = now; return; }
+    if (now - w.t0 < std::chrono::seconds(1)) return;
+    const bool base = now - w.base_t0 >= std::chrono::seconds(60);
+    if ((w.odd > 0 && w.said < 120) || (base && w.hidden > 0)) {
+        if (w.odd > 0) w.said++;
+        std::string psn = "?";
+        {
+            std::lock_guard _{ m_ps_mtx };
+            if (auto it = m_ps_names.find(static_cast<ID3D11PixelShader*>(w.far_ps)); it != m_ps_names.end()) psn = it->second.substr(0, 120);
+        }
+        std::string roots;
+        for (int i = 0; i < w.nroots; ++i) roots += fmt::format(" ({:.2f}, {:.2f}, {:.2f})", w.roots[i].x, w.roots[i].y, w.roots[i].z);
+        spdlog::info("[Body] bodywatch{} last second: hidebody dropped {} draws ({} odd: on foot, a root over 0.30 m from the camera or 0.25 m from the player's; "
+                     "{} with constants over 2 frames old, oldest {} frames; {} with a face within 0.5 m) at {} root(s){}; the farthest at ({:.2f}, {:.2f}, {:.2f}) m from the camera "
+                     "({:.2f} m across the ground, {:.2f} m from the player's root ({:.2f}, {:.2f}, {:.2f}), {} indices, constants {} frames old, ps {})",
+                     w.odd > 0 ? " ODD" : "", w.hidden, w.odd, w.stale, w.max_age, w.faces_near, w.nroots, roots, w.far_rel.x, w.far_rel.y, w.far_rel.z, w.far_h, w.far_d,
+                     m_body_rel.x, m_body_rel.y, m_body_rel.z, w.far_count, w.far_age, psn);
+    }
+    if (base) w.base_t0 = now;
+    const int said = w.said;
+    const auto base_t0 = w.base_t0;
+    w = BodyWatch{};
+    w.t0      = now;
+    w.base_t0 = base_t0;
+    w.said    = said;
+}
+
 // A draw made while the first-person pass's camera is bound. Returns true to drop it (hidden arms).
 // The draw filters; a HUD draw that goes ahead is redirected to the HUD panel (ended after the draw
 // by the draw hook, see hud_end).
 bool FarCry5Stereo::weapon_draw(ID3D11DeviceContext* ctx, UINT count, UINT start, INT base, UINT instances)
 {
+    if (m_glow_hunt.load(std::memory_order_relaxed) && !fc5::rec::is_deferred(ctx))   // glowhunt: this draw's pixel shader and camera kind
+        glowhunt_add(m_cur_ps, !m_vs_cb0 ? 3 : is_world_cb(m_vs_cb0) ? 0 : is_weapon_cb(m_vs_cb0) ? 1 : 2, 0);
     if (fc5::passtime::in_compute()) fc5::passtime::resume_draws(ctx);   // gputime passes N: draws after compute start a new segment
     fc5::hitch::StageTimer st_wd{ (m_vs_cb0 && is_weapon_cb(m_vs_cb0)) ? fc5::hitch::kStWeaponDrawWeapon : fc5::hitch::kStWeaponDrawOther };   // perfsplit draw stages
     if (m_moon_probe.load() && m_cur_ps && m_cur_ps == m_smaa_ps) {   // moonprobe: the picture as SMAA / DLSS reads it
@@ -7752,6 +8069,19 @@ bool FarCry5Stereo::weapon_draw(ID3D11DeviceContext* ctx, UINT count, UINT start
         }
         for (auto* b : cb) if (b) b->Release();
         spdlog::info("[Census] frame {} eye {}: weapon draw count={} object at {}{}{}", fr, fr & 1, count, objs, bones.empty() ? "" : " | bones (place, scale):", bones);
+    }
+    const bool fl_rod = m_vs_cb0 && fline_rod_now();
+    const bool fl_wcb = fl_rod && is_weapon_cb(m_vs_cb0);
+    if (fl_rod && !fl_wcb && !skip && !m_flame_cb_swapped && fc5::fishing::line_fix() && fish_line_draw(count))
+        fish_line_cb_swap(ctx, count, true);   // round 7: the line drawn in the world pass, moved to the drawn rod's tip too
+    if (fl_wcb) {   // round 5: with the rod as the weapon (not rod_in_hand())
+        fish_line_log();   // round 6: also from the draws (the uploads may not come)
+        if (skip || !m_motion.load()) {
+            if (fish_line_draw(count)) m_fline_why[kFlSkip]++;
+        } else {
+            const bool line = fish_line_cb_swap(ctx, count, false);   // fishlinefix (round 4): the cast line from the drawn rod's tip, in the world
+            fish_draw_note(ctx, count, line);                  // fishdraws (log only)
+        }
     }
     if (!skip && m_flame_world.load() && m_vs_cb0 && is_weapon_cb(m_vs_cb0) && !m_flame_cb_swapped) flame_cb_swap(ctx);   // flameworld: a weapon-pass particle draw in the world
     // asmfloor: a far-shadow tile copied into the atlas keeps its depth off the light's near plane (restored after the draw).
@@ -8958,9 +9288,61 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
                     glm::mat4       X       = glm::inverse(Om) * A * Om;
                     // handfine: the same from small numbers in doubles (taken with the switch on; measured either way).
                     X                       = hand_fine_x(G, rT * (hm.grip + WT * fine_from_grip(o_pos, hm.w_pos)) - rT * WT * LR * F, Om, ofrac_ok ? ofrac : nullptr, X);
+                    // pistolsupport (FarCry5EmptyHands.cpp): with a handgun, the left glove learnt from (the game's own two hands on it) or drawn on the
+                    // grip (the left grip held since a press near the right hand): its palm and centre put where the learnt hold has them from the weapon
+                    // palm as the game draws it (this draw's, or the weapon arm's own draw: bare arms are one mesh each). The gun is not moved.
+                    bool psup_drawn = false;
+                    if (move_support && !mt_hands && !game_hand && !move_weapon && !m_mo.slung && !m_mo.kept && !m_mo.bow && support == (left_handed() ? 0 : 1) &&
+                        palm_ok[support] && pistol_support_gun(m_weapon_sig.load())) {
+                        const int      wsd  = 1 - support;
+                        const uint32_t psig = m_weapon_sig.load();
+                        glm::quat      qw{ 1.0f, 0.0f, 0.0f, 0.0f };
+                        glm::vec3      cw{ 0.0f };
+                        bool           have_w = false;
+                        if (hand_w[wsd] > 0.0f && palm_ok[wsd]) {
+                            qw     = palm_q[wsd];
+                            cw     = hand_cam[wsd];
+                            have_w = true;
+                        } else if (m_mel_palm_sig == psig && static_cast<int64_t>(m_frame.load()) - m_mel_palm_frame <= 2) {
+                            qw     = m_mel_palm_q;
+                            cw     = m_mel_palm_c;
+                            have_w = true;
+                        }
+                        if (have_w && !m_psup.load() && off_hand_calm()) pistol_support_learn(psig, qw, cw, palm_q[support], F);
+                        fc5::reload::View rv{};
+                        const bool reload_hand = fc5::reload::mag_in_left_hand() || (fc5::reload::view(rv) && rv.active && (rv.hand_mag || rv.engaged || rv.racking));
+                        if (m_psup.load() && reload_hand) {
+                            m_psup = false;
+                            spdlog::info("[Motion] pistolsupport: the left hand off the pistol's grip (it works the reload)");
+                        } else if (m_psup.load() && have_w) {
+                            glm::quat qt{ 1.0f, 0.0f, 0.0f, 0.0f };
+                            glm::vec3 ct{ 0.0f };
+                            if (pistol_support_target(qw, cw, qt, ct)) {
+                                // A rigid move in the game camera's space: the palm to qt, the centre to ct.
+                                const glm::mat3 Rm = glm::mat3_cast(qt) * glm::transpose(glm::mat3_cast(palm_q[support]));
+                                const glm::vec3 tm = ct - Rm * F;
+                                const glm::mat3 Gp = rT * Rm * hm.rot;
+                                glm::mat4       Ap{ Gp };
+                                Ap[3]              = glm::vec4{ hm.cam - Gp * hm.cam + rT * tm, 1.0f };
+                                const glm::mat4 Xp = glm::inverse(Om) * Ap * Om;
+                                if (std::isfinite(Xp[3][0] + Xp[3][1] + Xp[3][2] + Xp[0][0])) {
+                                    X          = Xp;
+                                    psup_drawn = true;
+                                }
+                            } else if (glm::length(F - cw) < 0.09f) {
+                                X          = glm::mat4{ 1.0f };   // no hold learnt yet: this pistol's own left hand on its grip (the 1911's), where the game draws it
+                                psup_drawn = true;
+                            } else if (!m_psup_said_noref) {
+                                m_psup_said_noref = true;
+                                spdlog::info("[Motion] pistolsupport: weapon {}: no hold learnt yet and the game's left hand is off its grip ({:.0f} cm): the left hand stays on its "
+                                             "controller (hold a 1911 for a few seconds, standing, to learn it)", psig, 100.0f * glm::length(F - cw));
+                            }
+                            if (psup_drawn) m_psup_drawn_frame = m_frame.load();
+                        }
+                    }
                     // The game's own palm of this hand and where this move puts it on its controller, for the manual reload's learning
                     // (fc5::fingers::game_palm; reloadhandmag per weapon): game world -> drawn world (the pass's placement) after A.
-                    if (move_support && support >= 0 && support <= 1 && !mt_hands) {   // (not on a mount: mountedhands)
+                    if (move_support && support >= 0 && support <= 1 && !mt_hands && !psup_drawn) {   // (not on a mount: mountedhands; pistolsupport: not the controller's hand)
                         const glm::mat3 Lw = hm.w_rot * hm.rot;
                         glm::mat4       w2d{ Lw };
                         w2d[3] = glm::vec4{ hm.w_pos - hm.w_rot * hm.grip - Lw * hm.cam, 1.0f };
@@ -9319,7 +9701,7 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
             }
             if (fc5::sunshare::on()) fc5::sunshare::consider(m_cur_dsv_res, g_asm_atlas.load(), g_asm_tmp.load());   // sunshare: the sun cascade target by its shape
         }
-        if (m_scope_call && (m_scope_skip.load() & 1) && (m_cur_dsv_res == m_ss_target || m_shadow_auto.contains(m_cur_dsv_res))) {
+        if (m_scope_call && (scope_skip_mask() & 1) && (m_cur_dsv_res == m_ss_target || m_shadow_auto.contains(m_cur_dsv_res))) {
             // scopeskip 1: the scope call keeps the sun shadow maps the eyes' calls drew this frame.
             m_scope_skipped_draws++;
             return true;
@@ -9509,7 +9891,7 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
             if (m_hud_shaders.contains(m_cur_ps)) return true;
             if (m_hud_prim.load() && m_hud_prim_ps.contains(m_cur_ps) && !hud_prim_is_world(count, instances)) return true;   // hudprim: part of the HUD (hudprimworld: the GPS route stays)
         }
-        if (m_scope_skip.load() && scope_skip_ps(m_cur_ps)) {
+        if (scope_skip_mask() && scope_skip_ps(m_cur_ps)) {
             m_scope_skipped_draws++;
             return true;
         }
@@ -9632,7 +10014,8 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
         // The streak's mesh is also drawn by #7FA4FD7E (a generic shader, into an 8-bit buffer: a black
         // line once the colour draw is hidden): those draws are recognised by the streak's own vertex +
         // index buffers, remembered from its colour draws (they may come first in the frame).
-        bool second = false;
+        bool second    = false;
+        bool lamp_draw = false;   // tracerlamps
         {
             std::lock_guard _{ m_ps_mtx };
             second = m_tracer_mesh_shaders.contains(m_cur_ps);
@@ -9645,8 +10028,9 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
             ctx->IAGetVertexBuffers(0, 1, &vb, &stride, &off);
             ctx->IAGetIndexBuffer(&ib, &ifmt, &off);
             const bool colour = !second && m_streak_colour_shaders.contains(m_cur_ps);
-            if (colour && m_tracer_dump.load() == 3) m_tracer_dump = 2;
-            if (colour) {
+            lamp_draw         = colour && tracer_lamp(vb, ib, count, start, base);   // tracerlamps: a bulb or tube, not the streak
+            if (colour && !lamp_draw && m_tracer_dump.load() == 3) m_tracer_dump = 2;
+            if (colour && !lamp_draw) {
                 m_tracer_vb = vb;
                 m_tracer_ib = ib;
                 m_tracer_mesh_frame = m_frame.load();
@@ -9655,7 +10039,7 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
             if (vb) vb->Release();
             if (ib) ib->Release();
             // Tracers from the gun: the streak is drawn, its path moved to start at the barrel.
-            if ((colour || mesh) && m_tracers_from_gun.load() && m_vs_cb0 && is_world_cb(m_vs_cb0) && !m_streak_cb_swapped && streak_cb_swap(ctx)) {
+            if (((colour && !lamp_draw) || mesh) && m_tracers_from_gun.load() && m_vs_cb0 && is_world_cb(m_vs_cb0) && !m_streak_cb_swapped && streak_cb_swap(ctx)) {
                 if (colour && m_tracer_diff.load() == 1 && !fc5::rec::is_deferred(ctx)) {
                     // tracerdiff with the move on: what the moved colour draw paints.
                     ID3D11RenderTargetView* rtv = nullptr;
@@ -9684,7 +10068,7 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
             std::lock_guard _{ m_ps_mtx };
             tracer = m_tracer_shaders.contains(m_cur_ps);
         }
-        if (tracer) {
+        if (tracer && !lamp_draw) {   // tracerlamps: a lamp drawn with the streak's shader is left as the game draws it
             if (m_vs_cb0 == nullptr || !is_weapon_cb(m_vs_cb0)) m_tracer_hidden_other++;
             else m_tracer_hidden++;
             return true;
@@ -9750,7 +10134,7 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
     if (m_vs_cb0 == nullptr || !is_weapon_cb(m_vs_cb0)) {
         return false;
     }
-    if (m_scope_call) {
+    if (m_scope_call && !m_quad_call) {   // quadviews' centre view draws the weapon pass (the eye's weapon camera)
         // The scope camera sits at the ocular lens: no weapon pass (it would fill the picture).
         m_scope_call_skips++;
         return true;
@@ -9973,6 +10357,12 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
             }
         }
     }
+    // fishrodhold, fishlinefix (round 4): the rod's shape, read once from its mesh here.
+    if (gun_mesh && m_vs_cb0 && is_weapon_cb(m_vs_cb0) && (fc5::fishing::rod_hold() || fc5::fishing::line_fix()) && fc5::fishing::is_rod(m_weapon_sig.load()))
+    {
+        rod_shape_scan(ctx, count, start, base);
+        if (fc5::fishing::line_fix()) rod_bent_tip(ctx);   // round 9
+    }
     if (m_gst_late.load() && m_vs_cb0 && is_weapon_cb(m_vs_cb0)) {
         // gunstilllate: the pass's draws before its gun mesh (they keep the guessed camera), then the camera placed again.
         const int fr = m_frame.load();
@@ -10055,7 +10445,13 @@ void WINAPI FarCry5Stereo::hk_draw_idx_inst_indirect(ID3D11DeviceContext* ctx, I
     fc5::hitch::StageTimer st_hook{ fc5::hitch::kStDrawIndirect };   // perfsplit draw stages
     FC5_TRACE("hk_draw_idx_inst_indirect");
     static auto& self = Get();
-    if (foreign_thread()) { call_orig<void>(self->m_dii_hook, 39, ctx, args, offset); return; }
+    if (foreign_thread()) {
+        if (self->m_glow_hunt.load(std::memory_order_relaxed)) self->glowhunt_foreign(ctx);   // glowhunt
+        const bool lg = t_lglow_ctx == ctx && self->lglow_foreign_swap(ctx);   // glowfix round 3: a worker's glow draw
+        call_orig<void>(self->m_dii_hook, 39, ctx, args, offset);
+        if (lg) self->lglow_foreign_restore(ctx);
+        return;
+    }
     if (self->m_cd_state.load() == 2) self->cd_draw();
     if (self->m_lab_any.load(std::memory_order_relaxed)) self->lab_draw(ctx, "DrawIndexedInstancedIndirect", 0, offset);   // shadow lab
     if (self->is_weapon_cb(self->m_vs_cb0) || self->is_world_cb(self->m_vs_cb0)) self->m_indirect_draws++;
@@ -10085,6 +10481,7 @@ void WINAPI FarCry5Stereo::hk_draw_idx_inst_indirect(ID3D11DeviceContext* ctx, I
     self->m_vh_direct     = false;
     self->m_vh_ontop      = false;
     if (dropped) return;
+    if (self->m_cur_vs_glow && self->m_light_glow_fix.load(std::memory_order_relaxed)) self->lglow_swap(ctx);   // glowfix
     // drivehandsontop (test): the bare arm drawn with the game's depth and stencil state but its depth test always passing (depth still
     // written), restored after the draw. The state is made once per game state and kept.
     ID3D11DepthStencilState* vh_old_ds  = nullptr;
@@ -10142,7 +10539,7 @@ void WINAPI FarCry5Stereo::hk_draw_idx_inst_indirect(ID3D11DeviceContext* ctx, I
     if (vh_old_ds) vh_old_ds->Release();
     if (self->m_gimp_swapped) self->impostor_up_restore(ctx);
     if (self->m_hud_redirected) self->hud_end(ctx);
-    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
     if (self->m_menu_blit_pending) self->menu_blit(ctx);
     if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
     if (self->m_reddot_swapped) self->reddot_end(ctx);
@@ -10157,7 +10554,13 @@ void WINAPI FarCry5Stereo::hk_draw_inst_indirect(ID3D11DeviceContext* ctx, ID3D1
     fc5::hitch::StageTimer st_hook{ fc5::hitch::kStDrawIndirect };   // perfsplit draw stages
     FC5_TRACE("hk_draw_inst_indirect");
     static auto& self = Get();
-    if (foreign_thread()) { call_orig<void>(self->m_di_hook, 40, ctx, args, offset); return; }
+    if (foreign_thread()) {
+        if (self->m_glow_hunt.load(std::memory_order_relaxed)) self->glowhunt_foreign(ctx);   // glowhunt
+        const bool lg = t_lglow_ctx == ctx && self->lglow_foreign_swap(ctx);   // glowfix round 3: a worker's glow draw
+        call_orig<void>(self->m_di_hook, 40, ctx, args, offset);
+        if (lg) self->lglow_foreign_restore(ctx);
+        return;
+    }
     if (self->m_cd_state.load() == 2) self->cd_draw();
     if (self->m_lab_any.load(std::memory_order_relaxed)) self->lab_draw(ctx, "DrawInstancedIndirect", 0, offset);   // shadow lab
     if (self->is_weapon_cb(self->m_vs_cb0) || self->is_world_cb(self->m_vs_cb0)) self->m_indirect_draws++;
@@ -10166,12 +10569,13 @@ void WINAPI FarCry5Stereo::hk_draw_inst_indirect(ID3D11DeviceContext* ctx, ID3D1
     const bool dropped    = self->weapon_draw(ctx, 0, 0, 0, 0);
     self->m_hud_draw_kind = 0;
     if (dropped) return;
+    if (self->m_cur_vs_glow && self->m_light_glow_fix.load(std::memory_order_relaxed)) self->lglow_swap(ctx);   // glowfix
     if (self->m_impostor_up.load() && self->m_gimp_vs_n.load() > 0) self->impostor_up_swap(ctx, 0, 0);
     call_orig<void>(self->m_di_hook, 40, ctx, args, offset);
     FC5_FP_AGAIN(call_orig<void>(self->m_di_hook, 40, ctx, args, offset));
     if (self->m_gimp_swapped) self->impostor_up_restore(ctx);
     if (self->m_hud_redirected) self->hud_end(ctx);
-    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
     if (self->m_menu_blit_pending) self->menu_blit(ctx);
     if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
     if (self->m_reddot_swapped) self->reddot_end(ctx);
@@ -10192,7 +10596,7 @@ void WINAPI FarCry5Stereo::hk_draw_auto(ID3D11DeviceContext* ctx)
     call_orig<void>(self->m_dauto_hook, 38, ctx);
     FC5_FP_AGAIN(call_orig<void>(self->m_dauto_hook, 38, ctx));
     if (self->m_hud_redirected) self->hud_end(ctx);
-    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
     if (self->m_menu_blit_pending) self->menu_blit(ctx);
     if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
     if (self->m_reddot_swapped) self->reddot_end(ctx);
@@ -10225,7 +10629,13 @@ void WINAPI FarCry5Stereo::hk_draw_indexed(ID3D11DeviceContext* ctx, UINT count,
     fc5::rec::bisect_on_draw(ctx);
     FC5_TRACE("hk_draw_indexed");
     static auto& self = Get();
-    if (foreign_thread()) { call_orig<void>(self->m_draw_idx_hook, 12, ctx, count, start, base); return; }
+    if (foreign_thread()) {
+        if (self->m_glow_hunt.load(std::memory_order_relaxed)) self->glowhunt_foreign(ctx);   // glowhunt
+        const bool lg = t_lglow_ctx == ctx && self->lglow_foreign_swap(ctx);   // glowfix round 3: a worker's glow draw
+        call_orig<void>(self->m_draw_idx_hook, 12, ctx, count, start, base);
+        if (lg) self->lglow_foreign_restore(ctx);
+        return;
+    }
     g_lod_draws++;
     g_lod_tris += count;
     self->throw_all_probe(ctx, count, start, base, 1);   // throwallprobe (test)
@@ -10245,6 +10655,7 @@ void WINAPI FarCry5Stereo::hk_draw_indexed(ID3D11DeviceContext* ctx, UINT count,
     fc5::hitch::StageTimer st_tex{ fc5::hitch::kStTexChecks };
     if (fc5::bonemap::on()) self->bonemap_note(ctx, count, start, base, 0);   // bonemap (weapon pass only): this draw's bones as drawn
     if (self->taa_skip(ctx)) return;   // taaskip: DLSS's picture copied, the game's TAA not drawn
+    if (self->m_cur_vs_glow && self->m_light_glow_fix.load(std::memory_order_relaxed)) self->lglow_swap(ctx);   // glowfix
     const bool tex_swapped = self->m_cur_ps && (((self->m_no_lens_dirt.load() || self->m_bloom_off.load()) && self->blank_textures(ctx)) | (self->m_eye_history.load() && self->swap_in_eye_history(ctx)) | (g_no_dof.load() && dof_blank(ctx, self->m_cur_ps)));
     st_tex.stop();
     if (tex_swapped) {
@@ -10257,7 +10668,7 @@ void WINAPI FarCry5Stereo::hk_draw_indexed(ID3D11DeviceContext* ctx, UINT count,
         if (self->m_hint_queued) self->reload_hint_after(ctx, count, start, base);   // reloadhintstyle glow (FarCry5ReloadHint.cpp)
         self->restore_textures(ctx);
         if (self->m_hud_redirected) self->hud_end(ctx);
-        if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+        if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
         if (self->m_menu_blit_pending) self->menu_blit(ctx);
         if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
         if (self->m_reddot_swapped) self->reddot_end(ctx);
@@ -10274,13 +10685,14 @@ void WINAPI FarCry5Stereo::hk_draw_indexed(ID3D11DeviceContext* ctx, UINT count,
     fc5::hitch::StageTimer st_after{ fc5::hitch::kStAfter };
     if (self->m_hint_queued) self->reload_hint_after(ctx, count, start, base);   // reloadhintstyle glow (FarCry5ReloadHint.cpp)
     if (self->m_hud_redirected) self->hud_end(ctx);
-    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
     if (self->m_menu_blit_pending) self->menu_blit(ctx);
     if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
     if (self->m_reddot_swapped) self->reddot_end(ctx);
     if (self->m_postfx_swapped) self->postfx_restore(ctx);
     if (self->m_decal_swapped) self->decal_restore(ctx);
     if (self->m_asm_floor_swapped) self->asm_floor_restore(ctx);
+    if (self->m_cur_ps && self->m_cur_ps == self->m_smaa_ps && !self->m_scope_call && self->m_quad_views.load()) self->quad_keep_pre_smaa(ctx);   // quadviews: the eye image before the HUD (DLAA)
     if (self->m_cur_ps && self->m_cur_ps == self->m_smaa_ps && (fc5::dlss::upscaling() || self->m_scope_call)) {
         ID3D11RenderTargetView* rtv = nullptr;
         ctx->OMGetRenderTargets(1, &rtv, nullptr);
@@ -10519,7 +10931,13 @@ void WINAPI FarCry5Stereo::hk_draw(ID3D11DeviceContext* ctx, UINT count, UINT st
     fc5::rec::bisect_on_draw(ctx);
     FC5_TRACE("hk_draw");
     static auto& self = Get();
-    if (foreign_thread()) { call_orig<void>(self->m_draw_hook, 13, ctx, count, start); return; }
+    if (foreign_thread()) {
+        if (self->m_glow_hunt.load(std::memory_order_relaxed)) self->glowhunt_foreign(ctx);   // glowhunt
+        const bool lg = t_lglow_ctx == ctx && self->lglow_foreign_swap(ctx);   // glowfix round 3: a worker's glow draw
+        call_orig<void>(self->m_draw_hook, 13, ctx, count, start);
+        if (lg) self->lglow_foreign_restore(ctx);
+        return;
+    }
     if (self->m_cd_state.load() == 2) self->cd_draw();
     if (self->m_lab_any.load(std::memory_order_relaxed)) self->lab_draw(ctx, "Draw", count, 1);   // shadow lab
     MenuViewportRestore restore_vp{ ctx };
@@ -10529,12 +10947,13 @@ void WINAPI FarCry5Stereo::hk_draw(ID3D11DeviceContext* ctx, UINT count, UINT st
     self->m_hud_draw_kind = 0;
     if (dropped) return;
     if (self->taa_skip(ctx)) return;   // taaskip: DLSS's picture copied, the game's TAA not drawn
+    if (self->m_cur_vs_glow && self->m_light_glow_fix.load(std::memory_order_relaxed)) self->lglow_swap(ctx);   // glowfix
     if (self->m_cur_ps && (((self->m_no_lens_dirt.load() || self->m_bloom_off.load()) && self->blank_textures(ctx)) | (self->m_eye_history.load() && self->swap_in_eye_history(ctx)) | (g_no_dof.load() && dof_blank(ctx, self->m_cur_ps)))) {
         call_orig<void>(self->m_draw_hook, 13, ctx, count, start);
         FC5_FP_AGAIN(call_orig<void>(self->m_draw_hook, 13, ctx, count, start));
         self->restore_textures(ctx);
         if (self->m_hud_redirected) self->hud_end(ctx);
-        if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+        if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
         if (self->m_menu_blit_pending) self->menu_blit(ctx);
         if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
         if (self->m_reddot_swapped) self->reddot_end(ctx);
@@ -10546,13 +10965,14 @@ void WINAPI FarCry5Stereo::hk_draw(ID3D11DeviceContext* ctx, UINT count, UINT st
     call_orig<void>(self->m_draw_hook, 13, ctx, count, start);
     FC5_FP_AGAIN(call_orig<void>(self->m_draw_hook, 13, ctx, count, start));
     if (self->m_hud_redirected) self->hud_end(ctx);
-    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
     if (self->m_menu_blit_pending) self->menu_blit(ctx);
     if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
     if (self->m_reddot_swapped) self->reddot_end(ctx);
     if (self->m_postfx_swapped) self->postfx_restore(ctx);
     if (self->m_decal_swapped) self->decal_restore(ctx);
     if (self->m_asm_floor_swapped) self->asm_floor_restore(ctx);
+    if (self->m_cur_ps && self->m_cur_ps == self->m_smaa_ps && !self->m_scope_call && self->m_quad_views.load()) self->quad_keep_pre_smaa(ctx);   // quadviews: the eye image before the HUD (DLAA)
     if (self->m_cur_ps && self->m_cur_ps == self->m_smaa_ps && (fc5::dlss::upscaling() || self->m_scope_call)) {
         ID3D11RenderTargetView* rtv = nullptr;
         ctx->OMGetRenderTargets(1, &rtv, nullptr);
@@ -10570,7 +10990,13 @@ void WINAPI FarCry5Stereo::hk_draw_indexed_instanced(ID3D11DeviceContext* ctx, U
     fc5::rec::bisect_on_draw(ctx);
     FC5_TRACE("hk_draw_indexed_instanced");
     static auto& self = Get();
-    if (foreign_thread()) { call_orig<void>(self->m_draw_idx_i_hook, 20, ctx, count, inst, start, base, start_inst); return; }
+    if (foreign_thread()) {
+        if (self->m_glow_hunt.load(std::memory_order_relaxed)) self->glowhunt_foreign(ctx);   // glowhunt
+        const bool lg = t_lglow_ctx == ctx && self->lglow_foreign_swap(ctx);   // glowfix round 3: a worker's glow draw
+        call_orig<void>(self->m_draw_idx_i_hook, 20, ctx, count, inst, start, base, start_inst);
+        if (lg) self->lglow_foreign_restore(ctx);
+        return;
+    }
     g_lod_idraws++;
     g_lod_inst += inst;
     g_lod_tris += uint64_t(count) * inst;
@@ -10585,6 +11011,7 @@ void WINAPI FarCry5Stereo::hk_draw_indexed_instanced(ID3D11DeviceContext* ctx, U
     const bool dropped    = self->weapon_draw(ctx, count, start, base, inst);
     self->m_hud_draw_kind = 0;
     if (dropped) return;
+    if (self->m_cur_vs_glow && self->m_light_glow_fix.load(std::memory_order_relaxed)) self->lglow_swap(ctx);   // glowfix
     fc5::hitch::StageTimer st_tex{ fc5::hitch::kStTexChecks };
     if (fc5::bonemap::on()) self->bonemap_note(ctx, count, start, base, 0);   // bonemap (weapon pass only)
     if (count <= 6 && self->m_impostor_up.load() && self->m_gimp_vs_n.load() > 0) self->impostor_up_swap(ctx, 3, count);
@@ -10601,7 +11028,7 @@ void WINAPI FarCry5Stereo::hk_draw_indexed_instanced(ID3D11DeviceContext* ctx, U
         if (self->m_hint_queued && inst == 1 && start_inst == 0) self->reload_hint_after(ctx, count, start, base);   // reloadhintstyle glow (one instance: as a plain draw)
         self->restore_textures(ctx);
         if (self->m_hud_redirected) self->hud_end(ctx);
-        if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+        if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
         if (self->m_menu_blit_pending) self->menu_blit(ctx);
         if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
         if (self->m_reddot_swapped) self->reddot_end(ctx);
@@ -10618,13 +11045,14 @@ void WINAPI FarCry5Stereo::hk_draw_indexed_instanced(ID3D11DeviceContext* ctx, U
     fc5::hitch::StageTimer st_after{ fc5::hitch::kStAfter };
     if (self->m_hint_queued && inst == 1 && start_inst == 0) self->reload_hint_after(ctx, count, start, base);   // reloadhintstyle glow (one instance: as a plain draw)
     if (self->m_hud_redirected) self->hud_end(ctx);
-    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
     if (self->m_menu_blit_pending) self->menu_blit(ctx);
     if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
     if (self->m_reddot_swapped) self->reddot_end(ctx);
     if (self->m_postfx_swapped) self->postfx_restore(ctx);
     if (self->m_decal_swapped) self->decal_restore(ctx);
     if (self->m_asm_floor_swapped) self->asm_floor_restore(ctx);
+    if (self->m_cur_ps && self->m_cur_ps == self->m_smaa_ps && !self->m_scope_call && self->m_quad_views.load()) self->quad_keep_pre_smaa(ctx);   // quadviews: the eye image before the HUD (DLAA)
     if (self->m_cur_ps && self->m_cur_ps == self->m_smaa_ps && (fc5::dlss::upscaling() || self->m_scope_call)) {
         ID3D11RenderTargetView* rtv = nullptr;
         ctx->OMGetRenderTargets(1, &rtv, nullptr);
@@ -10641,7 +11069,13 @@ void WINAPI FarCry5Stereo::hk_draw_instanced(ID3D11DeviceContext* ctx, UINT coun
     fc5::rec::bisect_on_draw(ctx);
     FC5_TRACE("hk_draw_instanced");
     static auto& self = Get();
-    if (foreign_thread()) { call_orig<void>(self->m_draw_i_hook, 21, ctx, count, inst, start, start_inst); return; }
+    if (foreign_thread()) {
+        if (self->m_glow_hunt.load(std::memory_order_relaxed)) self->glowhunt_foreign(ctx);   // glowhunt
+        const bool lg = t_lglow_ctx == ctx && self->lglow_foreign_swap(ctx);   // glowfix round 3: a worker's glow draw
+        call_orig<void>(self->m_draw_i_hook, 21, ctx, count, inst, start, start_inst);
+        if (lg) self->lglow_foreign_restore(ctx);
+        return;
+    }
     if (self->m_cd_state.load() == 2) self->cd_draw();
     if (self->m_lab_any.load(std::memory_order_relaxed)) self->lab_draw(ctx, "DrawInstanced", count, inst);   // shadow lab
     MenuViewportRestore restore_vp{ ctx };
@@ -10651,6 +11085,7 @@ void WINAPI FarCry5Stereo::hk_draw_instanced(ID3D11DeviceContext* ctx, UINT coun
     const bool dropped    = self->weapon_draw(ctx, count, start, 0, inst);
     self->m_hud_draw_kind = 0;
     if (dropped) return;
+    if (self->m_cur_vs_glow && self->m_light_glow_fix.load(std::memory_order_relaxed)) self->lglow_swap(ctx);   // glowfix
     if (count <= 6 && self->m_impostor_up.load() && self->m_gimp_vs_n.load() > 0) self->impostor_up_swap(ctx, 2, count);
     struct GimpRestore { ID3D11DeviceContext* c; ~GimpRestore() { if (Get()->m_gimp_swapped) Get()->impostor_up_restore(c); } } gimp_restore{ ctx };
     if (self->m_cur_ps && (((self->m_no_lens_dirt.load() || self->m_bloom_off.load()) && self->blank_textures(ctx)) | (self->m_eye_history.load() && self->swap_in_eye_history(ctx)) | (g_no_dof.load() && dof_blank(ctx, self->m_cur_ps)))) {
@@ -10658,7 +11093,7 @@ void WINAPI FarCry5Stereo::hk_draw_instanced(ID3D11DeviceContext* ctx, UINT coun
         FC5_FP_AGAIN(call_orig<void>(self->m_draw_i_hook, 21, ctx, count, inst, start, start_inst));
         self->restore_textures(ctx);
         if (self->m_hud_redirected) self->hud_end(ctx);
-        if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+        if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
         if (self->m_menu_blit_pending) self->menu_blit(ctx);
         if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
         if (self->m_reddot_swapped) self->reddot_end(ctx);
@@ -10670,13 +11105,14 @@ void WINAPI FarCry5Stereo::hk_draw_instanced(ID3D11DeviceContext* ctx, UINT coun
     call_orig<void>(self->m_draw_i_hook, 21, ctx, count, inst, start, start_inst);
     FC5_FP_AGAIN(call_orig<void>(self->m_draw_i_hook, 21, ctx, count, inst, start, start_inst));
     if (self->m_hud_redirected) self->hud_end(ctx);
-    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
+    if (self->m_streak_cb_swapped) self->streak_cb_restore(ctx); if (self->m_lglow_swapped) self->lglow_restore(ctx); if (self->m_flame_cb_swapped) self->flame_cb_restore(ctx); if (self->m_hud_prim_cb_swapped) self->hud_prim_cb_restore(ctx);
     if (self->m_menu_blit_pending) self->menu_blit(ctx);
     if (self->m_hand_cb_swapped) self->hands_cb_restore(ctx);
     if (self->m_reddot_swapped) self->reddot_end(ctx);
     if (self->m_postfx_swapped) self->postfx_restore(ctx);
     if (self->m_decal_swapped) self->decal_restore(ctx);
     if (self->m_asm_floor_swapped) self->asm_floor_restore(ctx);
+    if (self->m_cur_ps && self->m_cur_ps == self->m_smaa_ps && !self->m_scope_call && self->m_quad_views.load()) self->quad_keep_pre_smaa(ctx);   // quadviews: the eye image before the HUD (DLAA)
     if (self->m_cur_ps && self->m_cur_ps == self->m_smaa_ps && (fc5::dlss::upscaling() || self->m_scope_call)) {
         ID3D11RenderTargetView* rtv = nullptr;
         ctx->OMGetRenderTargets(1, &rtv, nullptr);
@@ -11265,7 +11701,7 @@ void WINAPI FarCry5Stereo::hk_clear_dsv(ID3D11DeviceContext* ctx, ID3D11DepthSte
             res->Release();
         }
     }
-    if (dsv && self->m_scope_call && (self->m_scope_skip.load() & 1)) {
+    if (dsv && self->m_scope_call && (self->scope_skip_mask() & 1)) {
         ID3D11Resource* res = nullptr;
         dsv->GetResource(&res);
         const bool shadow = res && (res == self->m_ss_target || self->m_shadow_auto.contains(res));
@@ -11853,6 +12289,8 @@ void FarCry5Stereo::on_present()
         pg.swapped = veh_triggers_swapped();
         // footbuttons, stickjump (FarCry5FootPad.h): on foot (no seat, not the flat screen) left X is the wheel, the right stick down crouches.
         if (!pg.flat && !in_any_vehicle()) pg.foot = (fc5::footpad::foot_buttons() ? 1 : 0) | (fc5::footpad::stick_jump() ? 2 : 0);
+        pg.fish_lt = fc5::fishing::rod_in_hand() && fc5::fishing::reel_trigger();   // fishing: the reel prompt shows the left trigger
+        pg.fish_move = fc5::fishing::rod_in_hand() && fc5::fishing::fight_on() && fc5::fishing::move_glyph();   // the fight's stick: move the controller
         pg.profile = pg_profile.c_str();
         ID3D11DeviceContext* pgctx = nullptr;
         g_framework->get_d3d11_hook()->get_device()->GetImmediateContext(&pgctx);
@@ -12054,6 +12492,8 @@ void FarCry5Stereo::on_present()
                 fc5::hitch::Timer ht{ fc5::hitch::kCompose };
                 vrm->m_fc5_eye_override = fc5::dlss::compose(uctx, bb, hud_layer_now ? m_hud_srv : nullptr);
             }
+            // quadviews stage 2: each eye's image before the HUD and overlays, for its centre view's compose after the calls.
+            if (vrm->m_fc5_eye_override && vrm->m_fc5_defer_submit.load() && m_quad_inset.load()) fc5::quad::keep_pre(uctx, fc5::dlss::eye_hi(), m_frame.load() & 1);
             fc5::gputime::end(uctx, fc5::gputime::kCompose);
             static auto last_log = std::chrono::steady_clock::now();
             if (std::chrono::steady_clock::now() - last_log > std::chrono::seconds(5)) {
@@ -12321,6 +12761,7 @@ HRESULT WINAPI FarCry5Stereo::hk_create_vs(ID3D11Device* dev, const void* code, 
             self->m_vs_info[*out] = info;
             // The scope glass's reticle glow: where the scope picture goes (scopemodel).
             if (info.find(" Weapon_ReticleGlow@") != std::string::npos) self->m_glow_vs.insert(*out);
+            self->lglow_note_vs(*out, info);   // glowfix: the lamp glows' vertex shaders
         }
     }
     return hr;
@@ -12524,13 +12965,13 @@ void FarCry5Stereo::note_pixel_shader(ID3D11PixelShader* ps, const void* code, s
     if (names.find("WaterReflection") != std::string::npos) {
         // Water research: a planar water reflection (Far Cry 3's kind: a mirrored camera's picture) read by this pixel shader.
         m_planar_ps.insert(ps);
+        spdlog::info("[Water] pixel shader {} reads a planar water reflection: {}", (void*)ps, names.substr(0, 400));
+    } else {
+        m_planar_ps.erase(ps);
     }
     if (names.find("ScleraTexture") != std::string::npos) {
         // bodyface: a character's eyes (FarCry5Stereo.cpp world_character_draw): the player's own body draws none.
         m_eye_ps.insert(ps);
-        spdlog::info("[Water] pixel shader {} reads a planar water reflection: {}", (void*)ps, names.substr(0, 400));
-    } else {
-        m_planar_ps.erase(ps);
     }
     if (crc == 0x902DA714u || crc == 0x76DF16DFu) m_taa_mv_slot[ps] = { taa_mv_slot >= 0 ? (UINT)taa_mv_slot : 255u, taa_mvh_slot >= 0 ? (UINT)taa_mvh_slot : 255u };
     if (taa_color_slot >= 0) m_taa_color_slot[ps] = (UINT)taa_color_slot;
@@ -12539,6 +12980,7 @@ void FarCry5Stereo::note_pixel_shader(ID3D11PixelShader* ps, const void* code, s
     if (decal_vp_slot >= 0) m_decal_shaders[ps] = decal_vp_slot;
     // Reflex and holographic sights: the reticle painted on the sight's glass (red dot sights, FarCry5RedDot.cpp).
     if (names.find("Weapon_Reticle") != std::string::npos) m_reticle_shaders.insert(ps);
+    if (names.find("CLightEffectParameterProvider") != std::string::npos) lglow_note_ps(ps, names);   // glowfix: the lamp glows' pixel shaders
     // Closed red dot sights' dark glass (reddotglass, FarCry5RedDot.cpp): the tube's emissive disc and the glass over it.
     if (crc == 0xF20EC748u) m_sight_tint_ps.insert(ps);
     if (crc == 0xE965FE02u) m_sight_glass_ps.insert(ps);
@@ -12827,6 +13269,32 @@ namespace
     }
 }
 
+// tracerlamps (FarCry5Stereo.h): is this #970A262A colour draw a lamp (true) or the bullet streak (false)? Away from firing
+// every one is a lamp, and its mesh is noted; while firing (trigger within tracerwindow s), a mesh noted at rest in 60 or
+// more frames is still a lamp. A streak mesh other shooters' tracers drew at rest for a few frames stays a streak.
+bool FarCry5Stereo::tracer_lamp(ID3D11Buffer* vb, ID3D11Buffer* ib, UINT count, UINT start, INT base)
+{
+    if (!m_tracer_lamps.load(std::memory_order_relaxed)) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (m_trigger.load() || m_dbg_trigger.load()) m_tl_fire_t = now;
+    const bool     firing = m_tl_fire_t != std::chrono::steady_clock::time_point{} &&
+                        std::chrono::duration<float>(now - m_tl_fire_t).count() < std::max(0.0f, m_tracer_window.load());
+    const uint64_t key    = (reinterpret_cast<uint64_t>(vb) * 0x9E3779B97F4A7C15ull) ^ (reinterpret_cast<uint64_t>(ib) * 0xC2B2AE3D27D4EB4Full) ^
+                         (uint64_t(count) << 40) ^ (uint64_t(start) << 20) ^ uint64_t(uint32_t(base));
+    const int frame = m_frame.load();
+    if (!firing) {
+        if (m_tl_rest.size() > 8192) m_tl_rest.clear();   // meshes come and go with areas
+        TracerRest& r = m_tl_rest[key];
+        if (r.last_frame != frame) { r.last_frame = frame; r.frames++; }
+        m_tl_lamps++;
+        return true;
+    }
+    auto it = m_tl_rest.find(key);
+    const bool lamp = it != m_tl_rest.end() && it->second.frames >= 60;
+    (lamp ? m_tl_lamps : m_tl_streaks)++;
+    return lamp;
+}
+
 // Tracers from the gun: the game draws the bullet streak along the bullet's path, which starts at the
 // game camera (the head in the headset). For the streak's draws only, the camera constants are swapped
 // for a copy whose world -> clip matrices first apply an affine shear A that keeps the far point
@@ -12913,6 +13381,307 @@ void FarCry5Stereo::streak_cb_restore(ID3D11DeviceContext* ctx)
     ID3D11Buffer* b     = std::exchange(m_streak_cb_orig, nullptr);
     call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&b));
     if (b) b->Release();
+}
+
+// glowfix (28 Nov 2026; the author's 21:19 headset shots: the stair's tube lights glowing on the handrail under their fittings, a bulb's
+// glow below-left of its cage lamp; research\2026-11-28_lightglow\README.md). The game's lamp glows ("light effects") are quads the
+// CPU builds in the GAME camera's clip space. Their vertex shaders (#24C647A4, #C907CB37, #7E9871E0 in patchshadersobj.dat) turn each
+// corner back into a world position with InvProjectionMatrix (c0-c3) and InvViewMatrix (c4-c7) of the viewport constants, pull it
+// toward the camera, and project it with ViewProjectionMatrix (c16-c19). With the eye's matrices in c0-c7 the game camera's screen
+// spot was unprojected through the eye's frustum: every glow moved by the difference between the head and the game camera (place,
+// pitch, field of view). For those draws VS slot 0 gets a stand-in holding this eye's c0-c52 with c0-c7 the game camera's own: the
+// world position comes out at the lamp, then the eye's ViewProjection draws it there in each eye. The pixel shaders read only the
+// eye's CameraPosition and viewport size (slot 0 of the PS, untouched). Command glowfix on|off (saved, default on).
+void FarCry5Stereo::lglow_note_vs(ID3D11VertexShader* vs, const std::string& info)
+{
+    // Caller holds m_ps_mtx. Only the viewport constants, and the unproject-reproject trio first among the variables it uses.
+    if (info.find("@b") != info.rfind("@b")) return;
+    if (info.find("CViewportShaderParameterProvider@b0 [InvProjectionMatrix@0 InvViewMatrix@16 ViewProjectionMatrix@64 ") == std::string::npos) return;
+    const int n = m_lglow_vs_n.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) if (m_lglow_vs[i].load(std::memory_order_relaxed) == vs) return;
+    if (n >= kLglowMax) return;
+    m_lglow_vs[n].store(vs, std::memory_order_relaxed);
+    m_lglow_vs_n.store(n + 1, std::memory_order_release);
+    spdlog::info("[LightGlow] lamp glow vertex shader {} {}", (void*)vs, info.substr(0, 300));
+}
+
+void FarCry5Stereo::lglow_note_ps(ID3D11PixelShader* ps, const std::string& names)
+{
+    // Caller holds m_ps_mtx.
+    const int n = m_lglow_ps_n.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) if (m_lglow_ps[i].load(std::memory_order_relaxed) == ps) return;
+    if (n >= kLglowMax) return;
+    m_lglow_ps[n].store(ps, std::memory_order_relaxed);
+    m_lglow_ps_n.store(n + 1, std::memory_order_release);
+    spdlog::info("[LightGlow] lamp glow pixel shader {} {}", (void*)ps, names.substr(0, 300));
+}
+
+bool FarCry5Stereo::lglow_swap(ID3D11DeviceContext* ctx)
+{
+    if (m_lglow_swapped) lglow_restore(ctx);   // a draw path that returned before its restore
+    if (!m_cur_vs_glow) return false;
+    m_lglow_seen++;
+    if (m_lglow_seen_said < 6) {
+        // round 2 diagnostics: the first glow draws, with the pixel shader they use (round 1 waited for a CLightEffect one).
+        m_lglow_seen_said++;
+        std::string psn = "none";
+        if (m_cur_ps) {
+            std::lock_guard _{ m_ps_mtx };
+            if (auto it = m_ps_names.find(m_cur_ps); it != m_ps_names.end()) psn = it->second.substr(0, 200);
+        }
+        spdlog::info("[LightGlow] glow draw seen at frame {}: vertex shader {}, pixel shader {} {}, camera buffer {}", m_frame.load(), (void*)m_cur_vs, (void*)m_cur_ps, psn,
+                     m_vs_cb0 && is_world_cb(m_vs_cb0) ? "the world view's" : "another");
+    }
+    const int     set = m_scope_call ? 2 : (m_frame.load() & 1);
+    const MatSet& ms  = mats();
+    const int     fr  = m_frame.load();
+    if (!ms.lglow_ok || fr - ms.frame > 2 || fr < ms.frame) {
+        if (m_lglow_stale++ < 3) spdlog::info("[LightGlow] glow draw at frame {} left as the game made it: this eye's constants {}", fr, ms.lglow_ok ? fmt::format("are from frame {}", ms.frame) : std::string("not taken"));
+        return false;
+    }
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1))) || !ctx1) return false;
+    ID3D11Buffer* cb    = nullptr;
+    UINT          first = 0, num = 0;
+    ctx1->VSGetConstantBuffers1(0, 1, &cb, &first, &num);
+    if (!cb) { ctx1->Release(); return false; }
+    if (!is_world_cb(cb)) {
+        if (m_lglow_not_world++ < 3) spdlog::info("[LightGlow] glow draw at frame {} left as the game made it: its camera buffer is not the world view's", fr);
+        cb->Release();
+        ctx1->Release();
+        return false;
+    }
+    if (!m_lglow_standin) {
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        if (dev) {
+            D3D11_BUFFER_DESC sd{};
+            sd.Usage     = D3D11_USAGE_DEFAULT;
+            sd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            sd.ByteWidth = sizeof(ms.lglow);
+            dev->CreateBuffer(&sd, nullptr, &m_lglow_standin);
+            dev->Release();
+        }
+        if (!m_lglow_standin) { cb->Release(); ctx1->Release(); return false; }
+    }
+    const int key = ms.frame * 4 + set;
+    if (key != m_lglow_standin_key) {
+        call_orig<void>(m_update_sub_hook, 48, ctx, static_cast<ID3D11Resource*>(m_lglow_standin), 0u, static_cast<const D3D11_BOX*>(nullptr), static_cast<const void*>(ms.lglow), 0u, 0u);
+        m_lglow_standin_key = key;
+    }
+    m_lglow_orig  = cb;   // released at the restore
+    m_lglow_first = first;
+    m_lglow_num   = num;
+    call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&m_lglow_standin));
+    ctx1->Release();
+    m_lglow_swapped = true;
+    if (m_lglow_said < 3) {
+        // The first few: how far the game camera sits from this eye (the glows moved by about this much before).
+        m_lglow_said++;
+        const glm::vec3 game_cam{ ms.lglow[16 + 3], ms.lglow[16 + 7], ms.lglow[16 + 11] };
+        const glm::vec3 eye_cam = load3(ms.lglow + kCameraPos);
+        const glm::vec3 dlt     = eye_cam - game_cam;
+        spdlog::info("[LightGlow] glow draw at frame {} (set {}) placed from the game camera: eye - game camera ({:+.3f} {:+.3f} {:+.3f}) m, {:.3f} m",
+                     fr, set, dlt.x, dlt.y, dlt.z, glm::length(dlt));
+    }
+    m_lglow_swaps++;
+    if (m_lglow_swaps == 10 || m_lglow_swaps == 1000 || m_lglow_swaps == 100000)
+        spdlog::info("[LightGlow] {} glow draws placed from the game camera ({} seen, {} with old constants, {} with another camera buffer)", m_lglow_swaps, m_lglow_seen, m_lglow_stale, m_lglow_not_world);
+    return true;
+}
+
+void FarCry5Stereo::lglow_restore(ID3D11DeviceContext* ctx)
+{
+    m_lglow_swapped = false;
+    ID3D11Buffer*         b    = std::exchange(m_lglow_orig, nullptr);
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (m_lglow_first == 0 && m_lglow_num >= 4096) {
+        call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&b));   // was bound whole
+    } else if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1))) && ctx1) {
+        ctx1->VSSetConstantBuffers1(0, 1, &b, &m_lglow_first, &m_lglow_num);
+        ctx1->Release();
+    } else {
+        call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&b));
+    }
+    if (b) b->Release();
+}
+
+// glowfix round 3: where the glow shaders are bound. The render thread's binds are drawn with lglow_swap; a worker thread's,
+// on its deferred context, with lglow_foreign_swap; another thread's on the immediate context (an OpenXR runtime's) is left alone.
+void FarCry5Stereo::lglow_note_bind(ID3D11DeviceContext* ctx, bool render_thread)
+{
+    if (render_thread) { m_lglow_bind_rt.fetch_add(1, std::memory_order_relaxed); return; }
+    const DWORD me = GetCurrentThreadId();
+    if (me == g_wd_render_tid.load(std::memory_order_relaxed)) return;   // the mod's own passes on the render thread
+    if (ctx->GetType() != D3D11_DEVICE_CONTEXT_DEFERRED) { m_lglow_bind_imm.fetch_add(1, std::memory_order_relaxed); return; }
+    m_lglow_bind_def.fetch_add(1, std::memory_order_relaxed);
+    m_lglow_bind_tid.store(me, std::memory_order_relaxed);
+    t_lglow_ctx = ctx;
+}
+
+// The worker's glow draw, as lglow_swap: the camera buffer at VS slot 0 swapped for this thread's stand-in, c0-c7 the game
+// camera's inverses (the quad's corners are the game camera's clip space) and the rest this eye's, put back after the draw.
+// The stand-in is written before every glow draw (848 bytes): the command list may run in another frame than the last write.
+bool FarCry5Stereo::lglow_foreign_swap(ID3D11DeviceContext* ctx)
+{
+    if (t_lglow_swapped) lglow_foreign_restore(ctx);
+    m_lglow_fdraws.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t total = m_lglow_ftotal.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!m_light_glow_fix.load(std::memory_order_relaxed)) return false;
+    const MatSet& ms = mats();
+    const int     fr = m_frame.load();
+    if (!ms.lglow_ok || fr - ms.frame > 2 || fr < ms.frame) {
+        m_lglow_fstale.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    float data[53 * 4];
+    std::memcpy(data, ms.lglow, sizeof(data));   // a copy: another thread may write this eye's set meanwhile
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1))) || !ctx1) return false;
+    ID3D11Buffer* cb    = nullptr;
+    UINT          first = 0, num = 0;
+    ctx1->VSGetConstantBuffers1(0, 1, &cb, &first, &num);
+    if (!cb) { ctx1->Release(); return false; }
+    if (!is_world_cb(cb)) {
+        m_lglow_fnotworld.fetch_add(1, std::memory_order_relaxed);
+        if (m_lglow_fsaid.fetch_add(1) < 3) {
+            D3D11_BUFFER_DESC bd{};
+            cb->GetDesc(&bd);
+            spdlog::info("[LightGlow] worker glow draw (thread {}) left as the game made it: its camera buffer {} ({} bytes, from constant {}) is not the world view's",
+                         GetCurrentThreadId(), (void*)cb, bd.ByteWidth, first);
+        }
+        cb->Release();
+        ctx1->Release();
+        return false;
+    }
+    ID3D11Device* dev = nullptr;
+    ctx->GetDevice(&dev);
+    if (dev && (!t_lglow_standin || t_lglow_dev != dev)) {
+        t_lglow_standin = nullptr;   // one made on an earlier device: dropped with it
+        D3D11_BUFFER_DESC sd{};
+        sd.Usage     = D3D11_USAGE_DEFAULT;
+        sd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        sd.ByteWidth = sizeof(data);
+        dev->CreateBuffer(&sd, nullptr, &t_lglow_standin);
+        t_lglow_dev = dev;
+    }
+    if (dev) dev->Release();
+    if (!t_lglow_standin) { cb->Release(); ctx1->Release(); return false; }
+    call_orig<void>(m_update_sub_hook, 48, ctx, static_cast<ID3D11Resource*>(t_lglow_standin), 0u, static_cast<const D3D11_BOX*>(nullptr), static_cast<const void*>(data), 0u, 0u);
+    t_lglow_orig  = cb;   // released at the restore
+    t_lglow_first = first;
+    t_lglow_num   = num;
+    call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&t_lglow_standin));
+    ctx1->Release();
+    t_lglow_swapped = true;
+    m_lglow_fswaps.fetch_add(1, std::memory_order_relaxed);
+    if (total <= 3) {
+        const glm::vec3 game_cam{ data[16 + 3], data[16 + 7], data[16 + 11] };
+        const glm::vec3 dlt = load3(data + kCameraPos) - game_cam;
+        spdlog::info("[LightGlow] worker glow draw {} (thread {}, frame {}) placed from the game camera: eye - game camera ({:+.3f} {:+.3f} {:+.3f}) m, {:.3f} m",
+                     total, GetCurrentThreadId(), fr, dlt.x, dlt.y, dlt.z, glm::length(dlt));
+    }
+    return true;
+}
+
+void FarCry5Stereo::lglow_foreign_restore(ID3D11DeviceContext* ctx)
+{
+    t_lglow_swapped = false;
+    ID3D11Buffer*         b    = std::exchange(t_lglow_orig, nullptr);
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (t_lglow_first == 0 && t_lglow_num >= 4096) {
+        call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&b));   // was bound whole
+    } else if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1))) && ctx1) {
+        ctx1->VSSetConstantBuffers1(0, 1, &b, &t_lglow_first, &t_lglow_num);
+        ctx1->Release();
+    } else {
+        call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&b));
+    }
+    if (b) b->Release();
+}
+
+// The 5 s [LightGlow] line (empty when nothing happened): which threads bind the glow shaders and what became of their draws.
+std::string FarCry5Stereo::lglow_stats()
+{
+    const uint64_t rt = m_lglow_bind_rt.exchange(0), def = m_lglow_bind_def.exchange(0), imm = m_lglow_bind_imm.exchange(0);
+    const uint64_t fd = m_lglow_fdraws.exchange(0), fs = m_lglow_fswaps.exchange(0), fo = m_lglow_fstale.exchange(0), fn = m_lglow_fnotworld.exchange(0);
+    const uint64_t seen = m_lglow_seen - m_lglow_seen_last, placed = m_lglow_swaps - m_lglow_swaps_last;
+    m_lglow_seen_last  = m_lglow_seen;
+    m_lglow_swaps_last = m_lglow_swaps;
+    if (rt + def + imm + fd + seen == 0) return {};
+    return fmt::format("glow shader binds: render thread {}, worker deferred contexts {} (last thread {}), other threads on the game's context {} (left alone); "
+                       "worker glow draws {}: placed from the game camera {}, old constants {}, another camera buffer {}; render-thread glow draws {}: placed {} (glowfix {})",
+                       rt, def, m_lglow_bind_tid.load(), imm, fd, fs, fo, fn, seen, placed, m_light_glow_fix.load() ? "on" : "off");
+}
+
+// glowhunt, at a worker thread's draw (foreign_thread): its deferred context's pixel shader and VS slot 0, read back from the
+// context (no hook tracks them there). Another thread's call on the immediate context (an OpenXR runtime) is not touched.
+void FarCry5Stereo::glowhunt_foreign(ID3D11DeviceContext* ctx)
+{
+    const DWORD me = GetCurrentThreadId();
+    if (me == g_wd_render_tid.load(std::memory_order_relaxed)) return;   // the mod's own passes
+    // Round 5: another thread's draw on the immediate context is counted too (round 4 left it out). Only Get calls, on the
+    // calling thread's own call, no mod lock: nothing that thread holds is waited on.
+    const int cls = ctx->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED ? 1 : 2;
+    if (cls == 2) g_glowhunt_imm_tid.store(me, std::memory_order_relaxed);
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11Buffer*      cb = nullptr;
+    ctx->PSGetShader(&ps, nullptr, nullptr);
+    ctx->VSGetConstantBuffers(0, 1, &cb);
+    glowhunt_add(ps, !cb ? 3 : is_world_cb(cb) ? 0 : is_weapon_cb(cb) ? 1 : 2, cls);
+    if (ps) ps->Release();
+    if (cb) cb->Release();
+}
+
+// glowhunt's 5 s report: draws by thread and camera kind, then the pixel shaders drawn with a camera that is not the world
+// view's on the render thread (weapon pass, another, none) and every pixel shader drawn on a worker thread, most drawn first.
+void FarCry5Stereo::glowhunt_report()
+{
+    struct Row { uint32_t n; uint64_t key; };
+    std::vector<Row> rows;
+    uint64_t         tot[3][4]{};
+    for (auto& s : g_glowhunt) {
+        const uint32_t n = s.n.exchange(0, std::memory_order_relaxed);
+        if (n == 0) continue;
+        const uint64_t k   = s.key.load(std::memory_order_relaxed);
+        const int      cls = int((k >> 1) & 3);
+        if (cls < 3) tot[cls][(k >> 3) & 3] += n;
+        rows.push_back({ n, k });
+    }
+    const uint64_t vr = m_vs_set_rt.exchange(0), vo = m_vs_set_other.exchange(0);
+    if (rows.empty() && vr + vo == 0) return;
+    spdlog::info("[GlowHunt] last 5 s, draws on the render thread: world view {}, weapon pass {}, another camera {}, no camera {}; on worker threads: world view {}, "
+                 "weapon pass {}, another camera {}, no camera {}; other threads on the game's context (thread {}): world view {}, weapon pass {}, another camera {}, "
+                 "no camera {}; VSSetShader calls: render thread {}, other threads {}; table full {}",
+                 tot[0][0], tot[0][1], tot[0][2], tot[0][3], tot[1][0], tot[1][1], tot[1][2], tot[1][3], g_glowhunt_imm_tid.load(), tot[2][0], tot[2][1], tot[2][2], tot[2][3],
+                 vr, vo, g_glowhunt_full.exchange(0));
+    std::sort(rows.begin(), rows.end(), [](const Row& x, const Row& y) { return x.n > y.n; });
+    static const char* kind_name[4] = { "world view", "weapon pass", "another camera", "no camera" };
+    static const char* cls_name[3]  = { "render", "worker", "other-thread" };
+    // Round 5: world-view render-thread shaders are listed too when they look like a lamp (emissive, light effect, flare, gobo).
+    auto lampish = [](const std::string& n) {
+        return n.find("Emissive") != std::string::npos || n.find("LightEffect") != std::string::npos || n.find("Flare") != std::string::npos ||
+               n.find("Gobo") != std::string::npos || n.find("Glow") != std::string::npos;
+    };
+    int said[3]{}, said_lamp = 0;
+    std::lock_guard _{ m_ps_mtx };
+    for (const Row& r : rows) {
+        const int cls  = int((r.key >> 1) & 3);
+        const int kind = int((r.key >> 3) & 3);
+        if (cls > 2) continue;
+        auto*       ps = reinterpret_cast<ID3D11PixelShader*>(r.key >> 5);
+        std::string nm = "none";
+        if (ps) {
+            auto it = m_ps_names.find(ps);
+            nm      = it != m_ps_names.end() ? it->second : fmt::format("{} (no name)", (void*)ps);
+        }
+        const bool lamp = lampish(nm);
+        if (lamp && said_lamp < 16) said_lamp++;
+        else if (cls == 0 && kind == 0) continue;
+        else if (said[cls] >= 10) continue;
+        else said[cls]++;
+        spdlog::info("[GlowHunt]   {}{} {}: {} draws, PS {}", lamp ? "LAMP? " : "", cls_name[cls], kind_name[kind], r.n, nm.substr(0, 160));
+    }
 }
 
 // flameworld (default on, saved; F11 Weapon > Bullet tracers; author 24 Oct video). The weapon pass is put on the controller by its camera: one rigid move of
@@ -13044,6 +13813,616 @@ void FarCry5Stereo::flame_cb_restore(ID3D11DeviceContext* ctx)
     ID3D11Buffer* b    = std::exchange(m_flame_cb_orig, nullptr);
     call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&b));
     if (b) b->Release();
+}
+
+// fishrodhold, fishlinefix (round 4; FarCry5Fishing.h): the rod's shape for the made hold and the line's anchor, read once per rod from its
+// mesh at its weapon-pass draw: the vertices' extent in mesh space, the longest side its length (the far end from the origin the tip, the
+// mean of the vertices within 3 % of the length from that end). A rod is far longer than it is wide: refused when the longest side is not
+// 2.5 times the next. Positions as the holster model reads gun meshes (R16G16B16A16_SINT times the object's vertex scale, VS b2 [5]) or
+// plain floats; no vertex scale known: the axis kept, the tip 1.6 m along it.
+namespace
+{
+    bool fish_read_range(ID3D11DeviceContext* ctx, ID3D11Buffer* b, UINT off, UINT bytes, std::vector<uint8_t>& out)
+    {
+        if (!b || bytes == 0) return false;
+        D3D11_BUFFER_DESC d{};
+        b->GetDesc(&d);
+        if (off >= d.ByteWidth) return false;
+        bytes = std::min(bytes, d.ByteWidth - off);
+        D3D11_BUFFER_DESC sd{};
+        sd.ByteWidth      = (bytes + 15u) & ~15u;
+        sd.Usage          = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        ID3D11Buffer* st = nullptr;
+        if (dev) {
+            dev->CreateBuffer(&sd, nullptr, &st);
+            dev->Release();
+        }
+        if (!st) return false;
+        const D3D11_BOX box{ off, 0, 0, off + bytes, 1, 1 };
+        ctx->CopySubresourceRegion(st, 0, 0, 0, 0, b, 0, &box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const bool ok = SUCCEEDED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m));
+        if (ok) {
+            out.assign(static_cast<const uint8_t*>(m.pData), static_cast<const uint8_t*>(m.pData) + bytes);
+            ctx->Unmap(st, 0);
+        }
+        st->Release();
+        return ok;
+    }
+}
+
+bool FarCry5Stereo::rod_shape(uint32_t sig, glm::vec3& axis, glm::vec3& tip)
+{
+    std::lock_guard _{ m_rod_shape_mtx };
+    if (m_rod_shape.sig != sig || !m_rod_shape.ok) return false;
+    axis = m_rod_shape.axis;
+    tip  = m_rod_shape.tip;
+    return true;
+}
+
+void FarCry5Stereo::rod_shape_scan(ID3D11DeviceContext* ctx, UINT count, UINT start, INT base)
+{
+    const uint32_t sig = m_weapon_sig.load();
+    const int      fr  = m_frame.load();
+    {
+        std::lock_guard _{ m_rod_shape_mtx };
+        auto&           rs = m_rod_shape;
+        if (rs.sig != sig) rs = RodShape{ sig };
+        if (rs.ok || rs.tries >= 3 || fr < rs.next) return;
+        rs.next = fr + 45;
+        rs.tries++;
+    }
+    std::string why;
+    glm::vec3   axis{ 0.0f, 1.0f, 0.0f }, tip{ 0.0f, 1.6f, 0.0f };
+    bool        ok = false, scaled = false;
+    float       sides[3]{};
+    size_t      nverts = 0;
+    int         tip_bone = -1, tip_share = 0;
+    bool        has_blend = false;   // the layout has BLENDINDICES (for the log below, outside be's scope)
+    if (!ctx || fc5::rec::is_deferred(ctx)) {
+        why = "a recorded pass";
+    } else {
+        ID3D11Buffer* vb = nullptr;
+        UINT          stride = 0, voff = 0;
+        ctx->IAGetVertexBuffers(0, 1, &vb, &stride, &voff);
+        ID3D11Buffer* ib = nullptr;
+        DXGI_FORMAT   ib_fmt{};
+        UINT          ib_off = 0;
+        ctx->IAGetIndexBuffer(&ib, &ib_fmt, &ib_off);
+        ID3D11Buffer* cb2 = nullptr;
+        ctx->VSGetConstantBuffers(2, 1, &cb2);
+        float scale = 0.0f;
+        {
+            std::lock_guard _{ m_obj_mtx };
+            if (cb2) if (auto it = m_obj_consts.find(cb2); it != m_obj_consts.end() && it->second.size >= 24 && it->second.f[5] > 1e-7f && it->second.f[5] < 1e-2f) scale = it->second.f[5];
+        }
+        if (cb2) cb2->Release();
+        ID3D11InputLayout* il = nullptr;
+        ctx->IAGetInputLayout(&il);
+        std::vector<LayoutElem> layout;
+        {
+            std::lock_guard _{ m_ps_mtx };
+            if (auto it = m_layouts.find(il); it != m_layouts.end()) layout = it->second;
+        }
+        if (il) il->Release();
+        const LayoutElem* pe = nullptr;
+        const LayoutElem* be = nullptr;   // round 9: the tip's bone
+        const LayoutElem* we = nullptr;
+        for (const auto& e : layout) {
+            if (e.index != 0 || e.slot != 0) continue;
+            if (_stricmp(e.semantic.c_str(), "POSITION") == 0) pe = &e;
+            if (_stricmp(e.semantic.c_str(), "BLENDINDICES") == 0) { be = &e; has_blend = true; }
+            if (_stricmp(e.semantic.c_str(), "BLENDWEIGHT") == 0) we = &e;
+        }
+        const bool p16 = pe && pe->format == DXGI_FORMAT_R16G16B16A16_SINT;
+        const bool p32 = pe && (pe->format == DXGI_FORMAT_R32G32B32_FLOAT || pe->format == DXGI_FORMAT_R32G32B32A32_FLOAT);
+        D3D11_PRIMITIVE_TOPOLOGY topo{};
+        ctx->IAGetPrimitiveTopology(&topo);
+        const bool           i32 = ib_fmt == DXGI_FORMAT_R32_UINT;
+        std::vector<uint8_t> ibd, vbd;
+        if (!pe || !(p16 || p32)) why = pe ? fmt::format("position format {}", int(pe->format)) : "no position in its layout";
+        else if (!vb || !ib) why = "no vertex or index buffer";
+        else if (topo != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || stride < 8 || stride > 128 || count > 600000) why = fmt::format("topology {}, stride {}, {} indices", int(topo), stride, count);
+        else if (!fish_read_range(ctx, ib, ib_off + start * (i32 ? 4u : 2u), count * (i32 ? 4u : 2u), ibd)) why = "index read failed";
+        else {
+            uint32_t     lo_i = 0xffffffffu, hi_i = 0;
+            const size_t nidx = ibd.size() / (i32 ? 4 : 2);
+            for (size_t k = 0; k < nidx; ++k) {
+                uint32_t idx = 0;
+                std::memcpy(&idx, ibd.data() + k * (i32 ? 4 : 2), i32 ? 4 : 2);
+                lo_i = std::min(lo_i, idx);
+                hi_i = std::max(hi_i, idx);
+            }
+            const int64_t  first = int64_t(lo_i) + base;
+            const uint64_t bytes = nidx ? (uint64_t(hi_i) - lo_i + 1) * stride : 0;
+            if (nidx == 0 || first < 0 || bytes > (16u << 20)) why = fmt::format("vertex range {}-{} ({} B)", lo_i, hi_i, bytes);
+            else if (!fish_read_range(ctx, vb, voff + UINT(first) * stride, UINT(bytes), vbd)) why = "vertex read failed";
+            else {
+                std::vector<glm::vec3> pts;
+                std::vector<int>       heavy;   // round 9: each vertex's most weighted palette slot (-1 none)
+                pts.reserve(std::min<size_t>(nidx, 200000));
+                for (size_t k = 0; k + stride <= vbd.size() && pts.size() < 200000; k += stride) {
+                    const uint8_t* v = vbd.data() + k;
+                    int            hb = -1;
+                    if (be && be->offset + 4 <= stride) {
+                        const uint8_t* bi = v + be->offset;
+                        hb                = bi[0];
+                        if (we && we->offset + 4 <= stride) {
+                            const uint8_t* wp = v + we->offset;
+                            int            w[4]{ wp[0], wp[1], wp[2], wp[3] };
+                            if (we->format == DXGI_FORMAT_B8G8R8A8_UNORM) std::swap(w[0], w[2]);
+                            int hk = 0;
+                            for (int c = 1; c < 4; ++c) if (w[c] > w[hk]) hk = c;
+                            hb = bi[hk];
+                        }
+                    }
+                    glm::vec3      p{ 0.0f };
+                    if (p16) {
+                        int16_t q[3];
+                        std::memcpy(q, v + pe->offset, 6);
+                        p = glm::vec3{ float(q[0]), float(q[1]), float(q[2]) } * (scale > 0.0f ? scale : 1.0f);
+                    } else {
+                        std::memcpy(&p, v + pe->offset, 12);
+                    }
+                    if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                        pts.push_back(p);
+                        heavy.push_back(hb);
+                    }
+                }
+                nverts = pts.size();
+                scaled = p32 || scale > 0.0f;
+                if (pts.size() < 50) {
+                    why = fmt::format("{} vertices", pts.size());
+                } else {
+                    glm::vec3 lo{ 1e30f }, hi{ -1e30f };
+                    for (const auto& p : pts) {
+                        lo = glm::min(lo, p);
+                        hi = glm::max(hi, p);
+                    }
+                    const glm::vec3 e = hi - lo;
+                    int             k = 0;
+                    for (int i = 1; i < 3; ++i) if (e[i] > e[k]) k = i;
+                    const float next = std::max(e[(k + 1) % 3], e[(k + 2) % 3]);
+                    for (int i = 0; i < 3; ++i) sides[i] = e[i] * (scaled ? 1.0f : 0.0f);
+                    const float sgn  = std::abs(hi[k]) >= std::abs(lo[k]) ? 1.0f : -1.0f;
+                    const float end  = sgn > 0.0f ? hi[k] : lo[k];
+                    glm::vec3   ax{ 0.0f };
+                    ax[k] = sgn;
+                    // The tip: the mean of the vertices near the far end.
+                    glm::vec3 sum{ 0.0f };
+                    int       n = 0;
+                    std::map<int, int> votes;
+                    for (size_t q = 0; q < pts.size(); ++q) {
+                        const auto& p = pts[q];
+                        if (std::abs(p[k] - end) <= 0.03f * e[k]) {
+                            sum += p;
+                            n++;
+                            if (heavy[q] >= 0) votes[heavy[q]]++;
+                        }
+                    }
+                    for (const auto& [b, c] : votes)
+                        if (tip_bone < 0 || c > votes[tip_bone]) tip_bone = b;
+                    if (tip_bone >= 0 && n > 0) tip_share = 100 * votes[tip_bone] / n;
+                    const glm::vec3 t   = n > 0 ? sum / float(n) : ax * std::abs(end);
+                    const float     len = std::abs(end);
+                    if (!(e[k] >= 2.5f * next)) why = fmt::format("not long and thin: sides {:.3g} {:.3g} {:.3g}", e.x, e.y, e.z);
+                    else if (scaled && !(len > 0.4f && len < 4.0f)) why = fmt::format("its length {:.2f} m from the origin (0.4-4 m expected)", len);
+                    else {
+                        ok   = true;
+                        axis = ax;
+                        tip  = scaled ? t : ax * 1.6f;
+                    }
+                }
+            }
+        }
+        if (vb) vb->Release();
+        if (ib) ib->Release();
+    }
+    {
+        std::lock_guard _{ m_rod_shape_mtx };
+        auto&           rs = m_rod_shape;
+        if (rs.sig != sig) return;
+        rs.ok   = ok;
+        rs.axis = axis;
+        rs.tip  = tip;
+        rs.why  = why;
+        rs.tip_bone       = ok ? tip_bone : -1;
+        rs.tip_bone_share = tip_share;
+    }
+    if (ok)
+        spdlog::info("[Fish] rod {} ({} indices): its length along the mesh's {}{} ({} vertices{}), tip at ({:.3f}, {:.3f}, {:.3f}) m in its axes{}", sig, count,
+                     axis.x + axis.y + axis.z > 0.0f ? "+" : "-", axis.x != 0.0f ? "X" : axis.y != 0.0f ? "Y" : "Z", nverts,
+                     scaled ? fmt::format(", sides {:.2f} {:.2f} {:.2f} m", sides[0], sides[1], sides[2]) : std::string{ ", no vertex scale: 1.6 m assumed" }, tip.x, tip.y, tip.z,
+                     tip_bone >= 0 ? fmt::format("; the tip moved by palette slot {} ({}% of its vertices)", tip_bone, tip_share)
+                                   : std::string{ has_blend ? "; no bone found for the tip" : "; no blend indices (a rigid rod)" });
+    else
+        spdlog::info("[Fish] rod {} ({} indices): its shape not read ({}): held along the mesh's +Y, the tip 1.6 m along it", sig, count, why);
+}
+
+// fishlinefix (round 9): at the rod mesh's weapon-pass draw, its bent tip in the game's world: the rest tip through the tip bone's palette
+// matrix (the draw's cb3, kept by note_object_constants) and the rod's object transform, as BoneMap places joints (Om * palette * rest).
+void FarCry5Stereo::rod_bent_tip(ID3D11DeviceContext* ctx)
+{
+    int       bone = -1;
+    glm::vec3 tip{ 0.0f, 1.6f, 0.0f };
+    {
+        std::lock_guard _{ m_rod_shape_mtx };
+        if (m_rod_shape.sig != m_weapon_sig.load() || !m_rod_shape.ok) return;
+        bone = m_rod_shape.tip_bone;
+        tip  = m_rod_shape.tip;
+    }
+    if (bone < 0 || bone >= 256) return;
+    if (!m_keep_bones.load()) m_keep_bones = true;   // the palettes' CPU copies (note_object_constants)
+    ID3D11Buffer* c3 = nullptr;
+    ctx->VSGetConstantBuffers(3, 1, &c3);
+    if (!c3) { m_rod_bent_miss++; return; }
+    glm::mat4 P{ 1.0f };
+    bool      have = false;
+    {
+        std::lock_guard _{ m_obj_mtx };
+        if (auto it = m_bone_data.find(c3); it != m_bone_data.end() && it->second.size() >= size_t(bone + 1) * 12) {
+            P    = obj_mat(it->second.data() + size_t(bone) * 12);
+            have = true;
+        }
+    }
+    c3->Release();
+    if (!have) { m_rod_bent_miss++; return; }
+    const glm::mat4 Om = obj_mat(m_gun_obj_now);
+    const glm::vec3 p  = glm::vec3{ Om * (P * glm::vec4{ tip, 1.0f }) };
+    if (!std::isfinite(p.x + p.y + p.z)) { m_rod_bent_miss++; return; }
+    m_rod_bent_off_max = std::max(m_rod_bent_off_max, glm::length(p - glm::vec3{ Om * glm::vec4{ tip, 1.0f } }));
+    m_rod_bent = { m_frame.load(), p };
+    m_rod_bent_n++;
+}
+
+// fishlinefix (round 4; FarCry5Fishing.h): the weapon in the hands is a fishing rod (gameweapon's class), cached per weapon. Round 5: the line
+// fix follows the weapon, not rod_in_hand() (in the author's 22:24 log that went false while the rod and its line were still drawn for 80 s).
+bool FarCry5Stereo::fline_rod_now()
+{
+    // Round 6: looked up again every 30 frames, not only when the weapon changes. In the author's 29 Nov 19:08 log the rod's weapon data was
+    // not known yet when it first came into the hands, so "not a rod" was kept for the whole fishing (no line draw moved, nothing logged).
+    const uint32_t sig   = m_weapon_sig.load();
+    const int      frame = m_frame.load();
+    if (sig != m_fline_rod_sig || frame - m_fline_rod_frame >= 30 || frame < m_fline_rod_frame) {
+        m_fline_rod_sig   = sig;
+        m_fline_rod_frame = frame;
+        m_fline_rod       = fc5::fishing::is_rod(sig);
+    }
+    return m_fline_rod;
+}
+
+// fishlinefix (round 8): a draw of the cast line. The author's 30 Nov 11:17 log: the line is drawn with index count 3465 only while the cast swings;
+// once out on the water it is drawn with other counts (3465 "missing" in every frame after), so nothing moved it. The pixel shaders seen
+// drawing fishlinecounts are learned, and a draw with one of them while the rod is out is the line too (another object with that shader is
+// told apart by its distance in fish_line_cb_swap).
+bool FarCry5Stereo::fish_line_draw(UINT count)
+{
+    // Round 10: shaders are learned and matched only while the rod is in the hands. The author's 30 Nov 12:30 log: after the rod left the
+    // hands (12:33:01) two more shaders were learned from other 3465-index draws, and up to 12005 scenery draws per 10 s (origins up to
+    // 1381 m off) were moved by them. The shaders learned are dropped once the rod leaves the hands.
+    const bool in_hand = fc5::fishing::rod_in_hand();
+    if (!in_hand && !m_fline_ps.empty()) {
+        spdlog::info("[Fish] fishlinefix: the rod left the hands: the {} line shaders learned are dropped", m_fline_ps.size());
+        m_fline_ps.clear();
+    }
+    if (fc5::fishing::line_count(count)) {
+        if (m_cur_ps && in_hand) {
+            bool known = false;
+            for (auto* ps : m_fline_ps) if (ps == m_cur_ps) known = true;
+            if (!known && m_fline_ps.size() < 4) {
+                m_fline_ps.push_back(m_cur_ps);
+                spdlog::info("[Fish] fishlinefix: the line's pixel shader {} learned from draw {} ({} known): its draws with other index counts are the line too",
+                             static_cast<const void*>(m_cur_ps), count, m_fline_ps.size());
+            }
+        }
+        return true;
+    }
+    if (!m_cur_ps || !in_hand) return false;
+    for (auto* ps : m_fline_ps) if (ps == m_cur_ps) return true;
+    return false;
+}
+
+// fishlinefix: every 10 s with the rod out, what became of the line's draws and of the uploads (round 5: in the author's 22:19-22:25 log only about 1
+// in 12 of the line's draws was moved, and the old line only told the ones that were).
+void FarCry5Stereo::fish_line_log()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_fline_log_t < std::chrono::seconds(10)) return;
+    uint64_t any = m_fline_draws + m_fline_uploads + m_fline_world_n + m_fline_world_up + m_rod_bent_n + m_rod_bent_miss;
+    for (auto n : m_fline_why) any += n;
+    for (auto n : m_fline_up_why) any += n;
+    if (any == 0) return;
+    m_fline_log_t = now;
+    const auto& w  = m_fline_why;
+    const auto& uw = m_fline_up_why;
+    spdlog::info("[Fish] fishlinefix {}, last 10 s: {} line draws moved to the drawn rod in the weapon pass, {} in the world pass ({} world uploads; {} from the line's own origin, {} from the straight rod's tip{}{}); the line's "
+                 "origin {} from the rod's origin and {} from the straight tip; the last move ({:.2f}, {:.2f}, {:.2f}) m. Not moved: {} switched off, {} skipped by "
+                 "the pass, {} glove/scope/flat screen, {} another swap on, {} no line camera for their buffer, {} buffer too big, {} no stand-in, {} move over 4 m, "
+                 "{} world-pass line draws with no line camera, {} with the line's shader too far off. Moved by the line's shader, not its count: {}{}{}. "
+                 "Uploads: {} kept; not kept {} switched off, {} scope, {} size, {} no rod mesh this frame. Anchor: the bent rod tip {} times, the straight "
+                 "tip {} ({} bent tips read, {} missed, bent up to {:.2f} m off the straight tip); check: the weapon-pass line's own origin {} from the tip used",
+                 fc5::fishing::line_fix() ? "on" : "off", m_fline_draws, m_fline_world_n, m_fline_world_up, m_fline_origin_n, m_fline_tip_n, fc5::fishing::line_anchor() ? "" : ", fishlineanchor off",
+                 "", m_fline_od_max > 0.0f ? fmt::format("{:.2f}-{:.2f} m", m_fline_od_min, m_fline_od_max) : std::string{ "not read" },
+                 m_fline_ot_max > 0.0f ? fmt::format("{:.2f}-{:.2f} m", m_fline_ot_min, m_fline_ot_max) : std::string{ "-" }, m_fline_shift.x, m_fline_shift.y,
+                 m_fline_shift.z, w[kFlOff], w[kFlSkip], w[kFlBusy], w[kFlOtherSwap], w[kFlNoSlot], w[kFlSize], w[kFlStandin], w[kFlShift], w[kFlWorld], w[kFlFar], m_fline_by_ps, [&] {
+                     std::string l;
+                     for (auto& pc : m_fline_ps_counts)
+                         l += fmt::format("{}{}:{}{}", l.empty() ? " (count:draws, origin from the rod " : " ", pc.count, pc.n,
+                                          pc.od_max > 0.0f ? fmt::format(" {:.1f}-{:.1f} m", pc.od_min, pc.od_max) : std::string{});
+                     return l.empty() ? l : l + ")";
+                 }(), m_fline_ps.empty() ? ", no line shader learned yet" : "", m_fline_uploads, uw[kFuOff],
+                 uw[kFuMode], uw[kFuSize], uw[kFuNoGun], m_fline_bent_used, m_fline_straight_used, m_rod_bent_n, m_rod_bent_miss, m_rod_bent_off_max,
+                 m_fline_ob_max > 0.0f ? fmt::format("{:.2f}-{:.2f} m", m_fline_ob_min, m_fline_ob_max) : std::string{ "not seen" });
+    m_fline_bent_used = m_fline_straight_used = m_rod_bent_n = m_rod_bent_miss = 0;
+    m_rod_bent_off_max = m_fline_ob_max = 0.0f;
+    m_fline_ob_min     = 1e9f;
+    m_fline_draws = m_fline_origin_n = m_fline_tip_n = m_fline_uploads = m_fline_world_n = m_fline_world_up = m_fline_by_ps = 0;
+    m_fline_ps_counts.clear();
+    for (auto& n : m_fline_why) n = 0;
+    for (auto& n : m_fline_up_why) n = 0;
+    m_fline_od_min = m_fline_ot_min = 1e9f;
+    m_fline_od_max = m_fline_ot_max = 0.0f;
+}
+
+// fishlinefix (round 4; FarCry5Fishing.h): at a weapon camera upload with the rod in hand, what the cast line's camera for this buffer is built
+// from at the line's draw (fish_line_cb_swap): the eye's own camera, moved by the one shift that puts a point p of the game's rod where the
+// pass's move draws it, D = A (p - cam) + off. So the line leaves the drawn rod's tip and runs where the game put it in the world, as
+// flameworld keeps flames (seen by the eye: view = eye_rot (world + shift - eye_cam)). Round 5: p is chosen at the draw (fishlineanchor).
+void FarCry5Stereo::fish_line_upload(const float* d, uint32_t size, int frame, const glm::mat3& eye_rot, const glm::vec3& eye_cam, const glm::vec3& cam,
+                                     const glm::mat3& w_full, const glm::vec3& w_off, const glm::mat4& proj)
+{
+    if (!fline_rod_now()) return;
+    fish_line_log();
+    if (!fc5::fishing::line_fix()) { m_fline_up_why[kFuOff]++; return; }
+    // Round 7: AFW too (the author's 30 Nov log: 900-1564 uploads a 10 s window not kept for AFW): the fresh eye's pass gets the line camera;
+    // the held eye's second pass (the mod's own buffer) keeps the game's.
+    // Round 9: not left out while "slung" (the author's 30 Nov 11:47 log: 760-1273 uploads a 10 s window refused so while the rod and its line
+    // were drawn on the controller after the fishing state dropped the rod; a rod really on the sling draws no line).
+    if (m_scope_call) { m_fline_up_why[kFuMode]++; return; }
+    if (size < 4 * (kTanHalfFov + 1) || size > 8192) { m_fline_up_why[kFuSize]++; return; }
+    const uint32_t  sig = m_weapon_sig.load();
+    const GunWorld* g   = nullptr;
+    for (const auto& w : m_gun_world) if (!g || w.frame > g->frame) g = &w;
+    if (!g || frame - g->frame > 4 || frame < g->frame) { m_fline_up_why[kFuNoGun]++; return; }
+    glm::vec3 axis{ 0.0f, 1.0f, 0.0f }, tip{ 0.0f, 1.6f, 0.0f };
+    rod_shape(sig, axis, tip);
+    int slot = -1;
+    for (int i = 0; i < kFlameSlots && slot < 0; ++i) if (m_fline_cb[i].res == m_unmap_res) slot = i;
+    if (slot < 0) {
+        slot = 0;
+        for (int i = 1; i < kFlameSlots; ++i) if (m_fline_cb[i].frame < m_fline_cb[slot].frame) slot = i;
+    }
+    auto& c   = m_fline_cb[slot];
+    c.res     = m_unmap_res;
+    c.frame   = frame;
+    c.data.assign(d, d + size / 4);
+    c.eye_rot = eye_rot;
+    c.eye_cam = eye_cam;
+    c.cam     = cam;
+    c.w_full  = w_full;
+    c.w_off   = w_off;
+    c.proj    = proj;
+    c.tip     = glm::vec3{ g->Om * glm::vec4{ tip, 1.0f } };
+    c.rod_o   = glm::vec3{ g->Om[3] };
+    if (frame - m_rod_bent.frame <= 4 && frame >= m_rod_bent.frame) {   // round 9: the bent tip, where the game ties the line
+        c.tip = m_rod_bent.p;
+        m_fline_bent_used++;
+    } else {
+        m_fline_straight_used++;
+    }
+    m_fline_uploads++;
+    // For the world uploads (fish_line_world_upload): the pass's move is the same for both eyes.
+    m_fline_T.frame  = frame;
+    m_fline_T.cam    = cam;
+    m_fline_T.w_full = w_full;
+    m_fline_T.w_off  = w_off;
+    m_fline_T.tip    = c.tip;
+    m_fline_T.rod_o  = c.rod_o;
+}
+
+// fishlinefix (round 7): at a world camera upload with the rod out, what the line's world-pass draws are moved with: this upload (the eye's
+// camera as written, view = view_rot (x - view_cam)) and the weapon pass's last move (one frame old at most: the world pass comes first).
+void FarCry5Stereo::fish_line_world_upload(const float* d, uint32_t size, int frame, const glm::mat3& view_rot, const glm::vec3& view_cam, const glm::mat4& proj)
+{
+    if (!fline_rod_now() || !fc5::fishing::line_fix() || m_scope_call) return;
+    if (size < 4 * (kTanHalfFov + 1) || size > 8192 || frame - m_fline_T.frame > 6 || frame < m_fline_T.frame) return;
+    int slot = -1;
+    for (int i = 0; i < kFlameSlots && slot < 0; ++i) if (m_flinew_cb[i].res == m_unmap_res) slot = i;
+    if (slot < 0) {
+        slot = 0;
+        for (int i = 1; i < kFlameSlots; ++i) if (m_flinew_cb[i].frame < m_flinew_cb[slot].frame) slot = i;
+    }
+    auto& c   = m_flinew_cb[slot];
+    c         = m_fline_T;
+    c.res     = m_unmap_res;
+    c.frame   = frame;
+    c.data.assign(d, d + size / 4);
+    c.eye_rot = view_rot;
+    c.eye_cam = view_cam;
+    c.proj    = proj;
+    m_fline_world_up++;
+}
+
+// fishlinefix, at a weapon-pass draw with the rod in hand: a draw of fishlinecounts (the cast line) gets the line camera of its buffer, built
+// here. Put back after the draw by flame_cb_restore (the swap state is flameworld's: no draw has both). fishlineanchor (round 5): the point
+// moved onto the drawn rod is the line's own object origin (cb1) when it lies 0.3-2.5 m from the rod's origin (the game ties the line to its
+// bent rod's tip), else the straight rod's tip. No motion vectors for the line (its previous camera is this one).
+bool FarCry5Stereo::fish_line_cb_swap(ID3D11DeviceContext* ctx, UINT count, bool world)
+{
+    const uint32_t sig = m_weapon_sig.load();
+    if (count == 0 || sig == 0 || count == sig_mesh(sig) || !fish_line_draw(count)) return false;
+    const bool by_count = fc5::fishing::line_count(count);   // else by the line's pixel shader (round 8)
+    if (!fc5::fishing::line_fix()) { m_fline_why[kFlOff]++; return false; }
+    if (m_fp_draw_glove || m_scope_call || m_menu_screen_on) { m_fline_why[kFlBusy]++; return false; }
+    if (m_hand_cb_swapped || m_streak_cb_swapped || m_flame_cb_swapped) { m_fline_why[kFlOtherSwap]++; return false; }
+    // Round 7: the line is also drawn in the world pass (the author's 30 Nov log: 20-264 line draws per 10 s there, and only during the cast's
+    // swing in the weapon pass), from the game's rod tip: moved there with the eye's world camera by the same shift.
+    FlineCb*       cbs     = world ? m_flinew_cb : m_fline_cb;
+    ID3D11Buffer** standin = world ? m_flinew_standin : m_fline_standin;
+    UINT*          ssize   = world ? m_flinew_standin_size : m_fline_standin_size;
+    const int frame = m_frame.load();
+    int       slot  = -1;
+    for (int i = 0; i < kFlameSlots && slot < 0; ++i) if (cbs[i].res == m_vs_cb0 && cbs[i].frame == frame) slot = i;
+    if (slot < 0) { m_fline_why[world ? kFlWorld : kFlNoSlot]++; return false; }
+    auto& c = cbs[slot];
+    // The point of the game's line to put on the drawn rod.
+    glm::vec3 p      = c.tip;
+    bool      origin = false;
+    {
+        ID3D11Buffer* c1 = nullptr;
+        ctx->VSGetConstantBuffers(1, 1, &c1);
+        if (c1) {
+            glm::vec3 o{ 0.0f };
+            bool      have = false;
+            {
+                std::lock_guard _{ m_obj_mtx };
+                if (auto it = m_obj_consts.find(c1); it != m_obj_consts.end() && it->second.size >= 48) {
+                    o    = glm::vec3{ it->second.f[3], it->second.f[7], it->second.f[11] };
+                    have = std::isfinite(o.x + o.y + o.z);
+                }
+            }
+            c1->Release();
+            if (have) {
+                const float od = glm::length(o - c.rod_o), ot = glm::length(o - c.tip);
+                m_fline_od_min = std::min(m_fline_od_min, od);
+                m_fline_od_max = std::max(m_fline_od_max, od);
+                m_fline_ot_min = std::min(m_fline_ot_min, ot);
+                m_fline_ot_max = std::max(m_fline_ot_max, ot);
+                if (fc5::fishing::line_anchor() && od >= 0.3f && od <= 3.0f) {   // round 7: up to 3 m (2.63 m in the cast's swing)
+                    p      = o;
+                    origin = true;
+                }
+                if (!by_count && od > 60.0f) { m_fline_why[kFlFar]++; return false; }   // round 8: another object with the line's shader
+                if (by_count && !world) {   // round 9: the check: the weapon-pass line's own origin against the tip used
+                    m_fline_ob_min = std::min(m_fline_ob_min, ot);
+                    m_fline_ob_max = std::max(m_fline_ob_max, ot);
+                }
+                if (!by_count) {
+                    for (auto& pc : m_fline_ps_counts)
+                        if (pc.count == count) { pc.od_min = std::min(pc.od_min, od); pc.od_max = std::max(pc.od_max, od); }
+                }
+            } else if (!by_count) {
+                m_fline_why[kFlFar]++;
+                return false;
+            }
+        } else if (!by_count) {
+            m_fline_why[kFlFar]++;
+            return false;
+        }
+    }
+    if (!by_count) {
+        m_fline_by_ps++;
+        bool seen = false;
+        for (auto& pc : m_fline_ps_counts) if (pc.count == count) { pc.n++; seen = true; break; }
+        if (!seen && m_fline_ps_counts.size() < 12) m_fline_ps_counts.push_back({ count, 1u });
+    }
+    const glm::vec3 D     = c.w_full * (p - c.cam) + c.w_off;
+    const glm::vec3 shift = D - p;
+    if (!std::isfinite(shift.x + shift.y + shift.z) || glm::length(shift) > 4.0f) { m_fline_why[kFlShift]++; return false; }
+    ID3D11Buffer* orig = nullptr;
+    ctx->VSGetConstantBuffers(0, 1, &orig);
+    if (!orig) { m_fline_why[kFlNoSlot]++; return false; }
+    D3D11_BUFFER_DESC bd{};
+    orig->GetDesc(&bd);
+    if (bd.ByteWidth > c.data.size() * 4 || c.data.size() < size_t(kTanHalfFov + 1)) {
+        orig->Release();
+        m_fline_why[kFlSize]++;
+        return false;
+    }
+    if (!standin[slot] || ssize[slot] != bd.ByteWidth) {
+        if (standin[slot]) standin[slot]->Release();
+        standin[slot] = nullptr;
+        D3D11_BUFFER_DESC sd{};
+        sd.ByteWidth = bd.ByteWidth;
+        sd.Usage     = D3D11_USAGE_DEFAULT;
+        sd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        if (dev) {
+            dev->CreateBuffer(&sd, nullptr, &standin[slot]);
+            dev->Release();
+        }
+        ssize[slot] = bd.ByteWidth;
+    }
+    if (!standin[slot]) {
+        orig->Release();
+        m_fline_why[kFlStandin]++;
+        return false;
+    }
+    const glm::mat3 vr = c.eye_rot;
+    const glm::vec3 vc = c.eye_cam - shift;
+    glm::mat4       view{ vr };
+    view[3]             = glm::vec4{ -(vr * vc), 1.0f };
+    const glm::mat4 vrp = c.proj * glm::mat4{ vr };
+    auto&           f   = m_fline_scratch;
+    f.assign(c.data.begin(), c.data.end());
+    store_rows(glm::inverse(view), f.data() + kInvView);
+    store_rows(view, f.data() + kView);
+    store_rows(c.proj * view, f.data() + kViewProj);
+    store_rows(vrp, f.data() + kViewRotProj);
+    store_rows(vrp, f.data() + kViewRotProjPv);
+    store3(vc, f.data() + kCameraPosPv);
+    store3(vc, f.data() + kCameraPos);
+    store3(vc, f.data() + kViewPoint);
+    const glm::mat4 er{ vr };
+    store3(glm::vec3{ glm::row(er, 0) }, f.data() + kCameraRight);
+    store3(glm::vec3{ glm::row(er, 1) }, f.data() + kCameraUp);
+    store3(-glm::vec3{ glm::row(er, 2) }, f.data() + kCameraDir);
+    call_orig<void>(m_update_sub_hook, 48, ctx, static_cast<ID3D11Resource*>(standin[slot]), 0u, static_cast<const D3D11_BOX*>(nullptr),
+                    static_cast<const void*>(f.data()), 0u, 0u);
+    ID3D11Buffer* b = standin[slot];
+    call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&b));
+    m_flame_cb_orig    = orig;   // released at the restore (flame_cb_restore)
+    m_flame_cb_swapped = true;
+    (world ? m_fline_world_n : m_fline_draws)++;
+    (origin ? m_fline_origin_n : m_fline_tip_n)++;
+    m_fline_shift = shift;
+    return true;
+}
+
+// fishdraws (log only, round 4): each weapon-pass draw with the rod in hand, once per index count (again when its object moves 0.5 m on the
+// rod), with its object's place in the rod's axes and against the rod's tip: which draws are the line, the float, the lure (fishlinecounts).
+void FarCry5Stereo::fish_draw_note(ID3D11DeviceContext* ctx, UINT count, bool swapped)
+{
+    if (m_fish_draws_lines >= 60 || count == 0 || m_fp_draw_glove || !fc5::sessionlogs::on()) return;
+    const uint32_t sig = m_weapon_sig.load();
+    if (sig == 0 || !fc5::fishing::is_rod(sig)) return;
+    const GunWorld* g = nullptr;
+    for (const auto& w : m_gun_world) if (!g || w.frame > g->frame) g = &w;
+    if (!g || m_frame.load() - g->frame > 4) return;
+    ID3D11Buffer* cbs[4]{};
+    ctx->VSGetConstantBuffers(0, 4, cbs);
+    bool      skinned = false, have = false;
+    glm::vec3 pos{ 0.0f };
+    if (cbs[3]) {
+        D3D11_BUFFER_DESC bd{};
+        cbs[3]->GetDesc(&bd);
+        skinned = bd.ByteWidth == 12288;
+    }
+    if (cbs[1]) {
+        std::lock_guard _{ m_obj_mtx };
+        if (auto it = m_obj_consts.find(cbs[1]); it != m_obj_consts.end() && it->second.size >= 48) {
+            pos  = glm::vec3{ it->second.f[3], it->second.f[7], it->second.f[11] };
+            have = std::isfinite(pos.x + pos.y + pos.z);
+        }
+    }
+    for (auto* c : cbs) if (c) c->Release();
+    if (skinned && count != sig_mesh(sig)) return;   // round 5: the body and arms (skinned) filled the 60 lines before the line was drawn
+    const glm::vec3 rel = have ? glm::vec3{ glm::inverse(g->Om) * glm::vec4{ pos, 1.0f } } : glm::vec3{ 0.0f };
+    auto&           k   = m_fish_draws_seen[count];
+    if (k.n > 0 && glm::length(rel - k.rel) < 0.5f) return;
+    k.rel = rel;
+    k.n++;
+    m_fish_draws_lines++;
+    glm::vec3 axis{ 0.0f, 1.0f, 0.0f }, tip{ 0.0f, 1.6f, 0.0f };
+    const bool measured = rod_shape(sig, axis, tip);
+    spdlog::info("[Fish] fishdraws: frame {} eye {}: weapon-pass draw {} ({}{}) with rod {} in hand: its object {}, {:.2f} m from the rod's tip ({}){}", m_frame.load(),
+                 m_frame.load() & 1, count, skinned ? "skinned" : "rigid", count == sig_mesh(sig) ? ", the rod mesh" : "", sig,
+                 have ? fmt::format("at ({:.2f}, {:.2f}, {:.2f}) m in the rod's axes", rel.x, rel.y, rel.z) : std::string{ "not kept" }, have ? glm::length(rel - tip) : -1.0f,
+                 measured ? "read" : "assumed", swapped ? ": drawn from the drawn rod's tip (fishlinefix)" : "");
 }
 
 // afwfpeye, at a weapon camera upload (written for this frame's eye): the gun's placement for this eye, and, in AFW, the
@@ -14509,7 +15888,8 @@ void FarCry5Stereo::on_viewport_constants(float* d, uint32_t size)
     const int frame = m_frame.load();
     if (m_scope_call) {
         // The scope's render call: the scope camera (no eye, no motion update, no eye history).
-        scope_viewport(d, size, frame);
+        if (m_quad_call) quad_viewport(d, size, frame);   // quadviews stage 2: an eye's centre view
+        else scope_viewport(d, size, frame);
         return;
     }
     glm::mat4 rel{ 1.0f };
@@ -14520,6 +15900,7 @@ void FarCry5Stereo::on_viewport_constants(float* d, uint32_t size)
         return;
     }
     if (headset_fov) fc5::dlss::set_eye_fov(frame % 2, tan.x, tan.y, tan.z, tan.w);   // dlssfovea: where each eye looks straight ahead
+    if (headset_fov) { m_quad_tan[frame & 1] = tan; m_quad_tan_frame[frame & 1] = frame; }   // quadviews: each eye's view for its centre view
     // Discovery: move only the view with this index in the frame (which upload draws the weapon?).
     const int view_index = late ? m_gst_late_cam.view_index : int(m_player_views_this_frame) - 1;
     if (census_now() && size >= 4 * (53 * 4 + 3)) {
@@ -15266,6 +16647,8 @@ void FarCry5Stereo::on_viewport_constants(float* d, uint32_t size)
     }
     if (weapon_view) fp_eye_upload(d, size, frame, base, base_cam, w_axes, cam, w_floating, w_full, w_off, game_proj, proj, headset_fov, view_rot, view_cam);
     if (weapon_view && w_floating) flame_upload(d, size, frame, eye_rot, eye_cam, cam, w_full, w_off, proj);   // flameworld
+    if (weapon_view && w_floating) fish_line_upload(d, size, frame, eye_rot, eye_cam, cam, w_full, w_off, proj);   // fishlinefix (round 4)
+    if (!weapon_view && motion) fish_line_world_upload(d, size, frame, view_rot, view_cam, proj);                  // fishlinefix (round 7)
     if (!weapon_view) {
         // For the tracer-from-the-gun draws (streak_cb_swap): this upload as written, and the game camera.
         const uint32_t n = std::min<uint32_t>(size / 4, 2048);
@@ -15302,6 +16685,14 @@ void FarCry5Stereo::on_viewport_constants(float* d, uint32_t size)
         }
         store_rows(uv_space(glm::inverse(vrp)), mats().repl[10]);
         store_rows(prev_vrp * glm::translate(glm::mat4{ 1.0f }, -prev_cam), mats().prev_vp);
+        // glowfix: the lamp glows' constants for this eye: c0-c52 as written for the eye, c0-c7 back to the game camera's own
+        // InvProjection and InvView (the camera whose screen the game placed each glow quad on).
+        mats().lglow_ok = size >= sizeof(mats().lglow) && orig_mats[1][15] != 0.0f;
+        if (mats().lglow_ok) {
+            std::memcpy(mats().lglow, d, sizeof(mats().lglow));
+            std::memcpy(mats().lglow, orig_mats[0], 64);
+            std::memcpy(mats().lglow + 16, orig_mats[1], 64);
+        }
         mats().frame = frame;
         if (!m_scope_call) lake_shared_note(frame);   // lakeshared
         m_ssr.valid     = d_orig_ok;
@@ -15563,6 +16954,318 @@ void FarCry5Stereo::scope_viewport(float* d, uint32_t size, int frame)
     }
 }
 
+// quadviews stage 2: with DLAA (no upscaling) the eye image is the game's own back buffer: its picture before the HUD is the SMAA
+// target once DLSS has written into it (this draw). Kept for the left eye of a deferred pair; with upscaling the compose site's
+// DLSS output (fc5::dlss::eye_hi, at present) replaces it.
+void FarCry5Stereo::quad_keep_pre_smaa(ID3D11DeviceContext* ctx)
+{
+    static auto vr = VR::get();
+    if (!ctx || !m_quad_inset.load() || !vr->m_fc5_defer_submit.load()) return;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ctx->OMGetRenderTargets(1, &rtv, nullptr);
+    if (!rtv) return;
+    ID3D11Resource* r = nullptr;
+    rtv->GetResource(&r);
+    rtv->Release();
+    D3D11_RESOURCE_DIMENSION dim{};
+    if (r) r->GetType(&dim);
+    if (r && dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) fc5::quad::keep_pre(ctx, static_cast<ID3D11Texture2D*>(r), m_frame.load() & 1);
+    if (r) r->Release();
+}
+
+// quadviews stage 2: a camera upload, then each eye call's uploads kept as sent (by view index) for its centre view.
+void FarCry5Stereo::viewport_constants_noted(float* d, uint32_t size)
+{
+    const uint32_t modified = m_modified_this_frame;
+    on_viewport_constants(d, size);
+    if (m_quad_views.load() && !m_scope_call && (g_frame_call.load() == 1 || g_frame_call.load() == 2) && m_modified_this_frame != modified) quad_record(d, size);
+}
+
+void FarCry5Stereo::quad_record(const float* d, uint32_t size)
+{
+    const int frame = m_frame.load();
+    if (size < kMinBytes || size > 8192) return;
+    const int idx = m_gst_late_reupload ? m_gst_late_cam.view_index : int(m_player_views_this_frame) - 1;
+    if (idx < 0 || idx >= 8) return;
+    QuadRec& r = m_quad_rec[frame & 1][idx];
+    r.frame    = frame;
+    r.weapon   = d[kWorldZOffset] != 0.0f;
+    r.d.assign(d, d + size / 4);
+}
+
+// quadviews stage 2: a camera upload of the centre view's call (frame = its eye's). That eye call's same upload as it was
+// sent (quad_record), with its projection narrowed to the centre: the share quadinner of the way from the eye's straight-ahead point
+// to each edge, without the DLSS jitter (the call keeps the game's SMAA). World and weapon views alike, so the gun and hands are
+// where the left eye drew them. The previous-frame matrices are the left eye's, narrowed the same way. Its camera set (m_mats_eye[2])
+// and the compose rectangle come from the first world view.
+void FarCry5Stereo::quad_viewport(float* d, uint32_t size, int frame)
+{
+    const bool weapon_view = d[kWorldZOffset] != 0.0f;
+    const int  view_index  = m_gst_late_reupload ? m_gst_late_cam.view_index : int(m_player_views_this_frame) - 1;
+    if (weapon_view) {
+        m_weapon_cb = m_unmap_res;
+        if (!is_weapon_cb(m_unmap_res) && m_weapon_cb_n < 4) m_weapon_cbs[m_weapon_cb_n++] = m_unmap_res;
+    } else {
+        m_world_cb = m_unmap_res;
+        if (!is_world_cb(m_unmap_res) && m_world_cb_n < 4) m_world_cbs[m_world_cb_n++] = m_unmap_res;
+    }
+    if (view_index < 0 || view_index >= 8) { m_quad_rec_miss++; return; }
+    const QuadRec& rec = m_quad_rec[frame & 1][view_index];
+    if (rec.frame != frame || rec.weapon != weapon_view || rec.d.size() * 4 < size) {
+        m_quad_rec_miss++;   // the game's own camera stays (the log counts these)
+        return;
+    }
+    float orig_mats[kMatCount][16]{};
+    if (!weapon_view) {
+        const glm::mat4 vp_g  = load_rows(d + kViewProj);
+        const glm::mat4 vrp_g = load_rows(d + kViewRotProj);
+        const glm::mat4 pv_g  = load_rows(d + kViewRotProjPv);
+        std::memcpy(orig_mats[0], d + kInvProj, 64);
+        std::memcpy(orig_mats[1], d + kInvView, 64);
+        std::memcpy(orig_mats[2], d + kProj, 64);
+        std::memcpy(orig_mats[3], d + kView, 64);
+        std::memcpy(orig_mats[4], d + kViewProj, 64);
+        std::memcpy(orig_mats[5], d + kViewRotProj, 64);
+        store_rows(glm::inverse(vp_g), orig_mats[6]);
+        store_rows(glm::inverse(vrp_g), orig_mats[7]);
+        store_rows(pv_g * glm::inverse(vrp_g), orig_mats[8]);
+        store_rows(uv_space(pv_g * glm::inverse(vrp_g)), orig_mats[9]);
+        store_rows(uv_space(glm::inverse(vrp_g)), orig_mats[10]);
+    }
+    std::memcpy(d, rec.d.data(), size);
+    glm::mat4 P = load_rows(d + kProj);
+    if (m_quad_tan_frame[frame & 1] == frame) {
+        // The DLSS jitter the left eye's projection carries (its tangents give the projection without it).
+        const glm::vec4& t = m_quad_tan[frame & 1];
+        if (t.y - t.x > 1e-4f && t.z - t.w > 1e-4f) {
+            P[2][0] -= P[2][0] - (t.y + t.x) / (t.y - t.x);
+            P[2][1] -= P[2][1] - (t.z + t.w) / (t.z - t.w);
+        }
+    }
+    // The straight-ahead point in clip space, then the centre rectangle around it.
+    glm::vec4 c = P * glm::vec4{ 0.0f, 0.0f, -1.0f, 1.0f };
+    if (c.w <= 1e-6f) c = P * glm::vec4{ 0.0f, 0.0f, 1.0f, 1.0f };
+    if (c.w <= 1e-6f) { m_quad_rec_miss++; return; }
+    const float cx = std::clamp(c.x / c.w, -0.9f, 0.9f), cy = std::clamp(c.y / c.w, -0.9f, 0.9f);
+    const float s  = std::clamp(m_quad_inner.load(), 0.15f, 0.9f);
+    const float x0 = cx + s * (-1.0f - cx), x1 = cx + s * (1.0f - cx), y0 = cy + s * (-1.0f - cy), y1 = cy + s * (1.0f - cy);
+    // Onto the whole target, or (stage 3a, quadcorner) onto its top-left corner of m_quad_corner_w x m_quad_corner_h pixels.
+    float       X0 = -1.0f, X1 = 1.0f, Y0 = -1.0f, Y1 = 1.0f;
+    const float VW = d[kViewportSize], VH = d[kViewportSize + 1];
+    if (m_quad_corner_w > 0 && VW >= float(m_quad_corner_w) && VH >= float(m_quad_corner_h)) {
+        X1 = -1.0f + 2.0f * float(m_quad_corner_w) / VW;
+        Y0 = 1.0f - 2.0f * float(m_quad_corner_h) / VH;
+    }
+    glm::mat4   S{ 1.0f };
+    S[0][0]            = (X1 - X0) / (x1 - x0);
+    S[1][1]            = (Y1 - Y0) / (y1 - y0);
+    S[3][0]            = X0 - S[0][0] * x0;
+    S[3][1]            = Y0 - S[1][1] * y0;
+    const glm::mat4 Pc = S * P;
+    const glm::mat4 view     = load_rows(d + kView);
+    const glm::mat4 view_rot = glm::mat4{ glm::mat3{ view } };
+    const glm::mat4 vrp      = Pc * view_rot;
+    const glm::mat4 vp       = Pc * view;
+    const glm::mat4 prev_vrp = S * load_rows(d + kViewRotProjPv);
+    store_rows(glm::inverse(Pc), d + kInvProj);
+    store_rows(Pc, d + kProj);
+    store_rows(vp, d + kViewProj);
+    store_rows(vrp, d + kViewRotProj);
+    store_rows(prev_vrp, d + kViewRotProjPv);
+    d[kNearPlane + 0] *= s;
+    d[kNearPlane + 1] *= s;
+    d[kNearPlane + 2] = std::sqrt(d[kNearPlane] * d[kNearPlane] + d[kNearPlane + 1] * d[kNearPlane + 1]);
+    d[kTanHalfFov] *= s;
+    d[kFovDeg] = glm::degrees(2.0f * std::atan(d[kTanHalfFov]));
+    m_modified_this_frame++;
+    if (weapon_view || m_quad_world_views++ != 0) return;
+    // The centre view in the eye image (shares; v down), for the compose.
+    float* qr        = m_quad_rect[frame & 1];
+    qr[0]            = 0.5f * (x0 + 1.0f);
+    qr[1]   = 0.5f * (1.0f - y1);
+    qr[2]   = 0.5f * (x1 + 1.0f);
+    qr[3]   = 0.5f * (1.0f - y0);
+    m_quad_rect_frame[frame & 1] = frame;
+    const glm::vec3 view_cam = load3(d + kCameraPos);
+    const glm::vec3 prev_cam = load3(d + kCameraPosPv);
+    MatSet& ms = mats();   // m_mats_eye[2]: the per-view copies in other buffers follow this camera
+    std::memcpy(ms.orig, orig_mats, sizeof(orig_mats));
+    std::memcpy(ms.repl[0], d + kInvProj, 64);
+    std::memcpy(ms.repl[1], d + kInvView, 64);
+    std::memcpy(ms.repl[2], d + kProj, 64);
+    std::memcpy(ms.repl[3], d + kView, 64);
+    std::memcpy(ms.repl[4], d + kViewProj, 64);
+    std::memcpy(ms.repl[5], d + kViewRotProj, 64);
+    store_rows(glm::inverse(vp), ms.repl[6]);
+    store_rows(glm::inverse(vrp), ms.repl[7]);
+    store_rows(prev_vrp * glm::inverse(vrp), ms.repl[8]);
+    store_rows(uv_space(prev_vrp * glm::inverse(vrp)), ms.repl[9]);
+    store_rows(uv_space(glm::inverse(vrp)), ms.repl[10]);
+    ms.frame        = frame;
+    m_ssr.valid     = true;
+    m_ssr.game_vrp  = load_rows(orig_mats[5]);
+    m_ssr.game_pvrp = load_rows(orig_mats[8]) * load_rows(orig_mats[5]);
+    m_ssr.game_cam  = view_cam;
+    m_ssr.game_pcam = prev_cam;
+    m_ssr.eye_vrp   = vrp;
+    m_ssr.eye_pvrp  = prev_vrp;
+    m_ssr.eye_cam   = view_cam;
+    m_ssr.eye_pcam  = prev_cam;
+    {
+        // Tracers drawn from the gun (streak_cb_swap) in this call: from this camera.
+        const uint32_t n = std::min<uint32_t>(size / 4, 2048);
+        m_streak_cb.assign(d, d + n);
+        m_streak_cb_frame = frame;
+        m_streak_view_cam = view_cam;
+        m_streak_vp       = vp;
+        m_streak_view     = view;
+        m_streak_vrp      = vrp;
+    }
+}
+
+// quadviews stage 2: before an eye's centre view call (render thread, after the pair's eye calls, before they are sent). False =
+// no centre view this pair (m_quad_skip_why says why).
+bool FarCry5Stereo::quad_call_begin(int left_frame)   // left_frame: the eye's frame (even left, odd right)
+{
+    const auto skip = [&](const char* why) {
+        m_quad_skip_why = why;
+        fc5::quad::forget(left_frame & 1);
+        return false;
+    };
+    static auto vr = VR::get();
+    if (!m_smaa_ps) return skip("the game's SMAA shader not found yet");
+    const ScopeState& ds = m_scope_dom_st;
+    if (m_scope.load() && m_scope_pass.load() && ds.active && ds.full_mag > 1.01f) return skip("behind a scope (the scope's pass)");
+    if (m_cine_on || m_menu_screen_on) return skip("cinematic or menu");
+    const int qe = left_frame & 1;
+    if (m_quad_tan_frame[qe] != left_frame || m_quad_rec[qe][0].frame != left_frame) return skip("no eye camera kept this pair");
+    if (!vr->fc5_held_image(qe) || !vr->fc5_held_uav(qe)) return skip("no kept eye image to draw into");
+    auto* d3d  = g_framework->get_d3d11_hook().get();
+    auto  swap = d3d ? d3d->get_swap_chain() : nullptr;
+    auto  dev  = d3d ? d3d->get_device() : nullptr;
+    if (!swap || !dev) return skip("no swap chain");
+    if (!fc5::scope::mute_present(swap)) {
+        m_quad_broken = true;
+        spdlog::warn("[Quad] quadviews off for this run: the swap chain's Present could not be muted for the centre view");
+        return skip("present not muted");
+    }
+    // Stage 3a (quadcorner): the centre view at the eye's pixel density in the targets' top-left corner (scissored as scoperes).
+    // Stage 3b: the corner is sized from the EYE image (the kept one), not the render size: with a DLSS render scale below 1 (F11
+    // Display > Rendering > DLSS render scale) the eye calls draw the wide views smaller and DLSS scales them up, while the centre
+    // views keep the eye's own pixel density (clamped to the render size: then it is as dense as the render allows).
+    const float share = std::clamp(m_quad_inner.load(), 0.15f, 0.9f);
+    UINT        eye_w = m_main_w, eye_h = m_main_h;
+    if (ID3D11Texture2D* held = vr->fc5_held_image(qe)) {
+        D3D11_TEXTURE2D_DESC hd{};
+        held->GetDesc(&hd);
+        eye_w = hd.Width;
+        eye_h = hd.Height;
+    }
+    m_quad_corner_w  = m_quad_corner_on.load() && m_main_w >= 256 ? std::min(int(m_main_w), int(std::ceil(share * float(eye_w)))) : 0;
+    m_quad_corner_h  = m_quad_corner_on.load() && m_main_h >= 256 ? std::min(int(m_main_h), int(std::ceil(share * float(eye_h)))) : 0;
+    if (m_quad_corner_w < 128 || m_quad_corner_h < 128) m_quad_corner_w = m_quad_corner_h = 0;
+    m_scope_corner   = m_quad_corner_w > 0 ? std::max(m_quad_corner_w, m_quad_corner_h) : 0;   // turns the scissor on (scope_scissor)
+    m_cur_rt_w = m_cur_rt_h = 0;
+    ID3D11DeviceContext* ctx = nullptr;
+    dev->GetImmediateContext(&ctx);
+    if (ctx) {
+        fc5::scope::hist_before(ctx, m_quad_prev_frame[left_frame & 1] == left_frame - 2, 1 + (left_frame & 1));   // its own history slot
+        ctx->Release();
+    }
+    auto& s                 = m_quad_saved;
+    s.frame                 = m_frame.load();
+    s.views                 = m_views_this_frame;
+    s.player_views          = m_player_views_this_frame;
+    s.modified              = m_modified_this_frame;
+    s.weapon_draws          = m_weapon_draws_this_frame;
+    s.weapon_cb_n           = m_weapon_cb_n;
+    s.cine_wcb_n            = m_cine_wcb_n;
+    s.world_cb_n            = m_world_cb_n;
+    s.weapon_sig_frame      = m_weapon_sig_frame;
+    s.scene_cleared         = m_scene_cleared_this_frame;
+    s.hud_drawn             = m_hud_drawn;
+    s.weapon_cb             = m_weapon_cb;
+    s.world_cb              = m_world_cb;
+    s.ssr                   = m_ssr;
+    m_quad_presents_before  = m_presents;
+    m_quad_world_views      = 0;
+    m_quad_rect_frame[left_frame & 1] = -1;
+    m_views_this_frame      = 0;
+    m_player_views_this_frame = 0;
+    m_frame                 = left_frame;
+    m_scope_call            = true;
+    m_quad_call             = true;
+    if (m_quad_cull.load()) {
+        // quadcull: the main view culled to this centre (its edges from the eye call's own projection and view), not the whole eye.
+        const QuadRec&  rec  = m_quad_rec[qe][0];
+        const glm::mat4 P    = load_rows(rec.d.data() + kProj);
+        const glm::mat4 view = load_rows(rec.d.data() + kView);
+        const glm::mat4 inv  = glm::inverse(P * glm::mat4{ glm::mat3{ view } });
+        glm::vec4       c    = P * glm::vec4{ 0.0f, 0.0f, -1.0f, 1.0f };
+        if (c.w <= 1e-6f) c = P * glm::vec4{ 0.0f, 0.0f, 1.0f, 1.0f };
+        if (c.w > 1e-6f) {
+            const float cx = std::clamp(c.x / c.w, -0.9f, 0.9f), cy = std::clamp(c.y / c.w, -0.9f, 0.9f);
+            glm::vec3   dirs[8];
+            int         n = 0;
+            for (int iy = -1; iy <= 1; ++iy)
+                for (int ix = -1; ix <= 1; ++ix) {
+                    if (ix == 0 && iy == 0) continue;
+                    const float     x = cx + share * (float(ix) - cx * float(ix != 0)), y = cy + share * (float(iy) - cy * float(iy != 0));
+                    glm::vec4       p = inv * glm::vec4{ x, y, 0.5f, 1.0f };
+                    if (std::fabs(p.w) < 1e-9f) continue;
+                    const glm::vec3 dv = glm::vec3{ p } / p.w;
+                    if (glm::length(dv) > 1e-6f) dirs[n++] = glm::normalize(dv);
+                }
+            fc5::cullhead::set_centre(n == 8, view, dirs, n);
+        }
+    }
+    return true;
+}
+
+void FarCry5Stereo::quad_call_end(double cpu_ms)
+{
+    m_scope_call    = false;
+    m_quad_call     = false;
+    fc5::cullhead::set_centre(false);   // quadcull: the eyes' own culling again
+    const int muted = fc5::scope::unmute_present();
+    const int left  = m_frame.load();
+    auto*     d3d   = g_framework->get_d3d11_hook().get();
+    auto      dev   = d3d ? d3d->get_device() : nullptr;
+    if (dev) {
+        ID3D11DeviceContext* ctx = nullptr;
+        dev->GetImmediateContext(&ctx);
+        if (ctx) {
+            if (m_scope_corner > 0) scope_scissor_end(ctx);   // stage 3a: the game's own rasterizer state and scissor back
+            fc5::scope::hist_after(ctx, left, false, 1 + (left & 1));
+            ctx->Release();
+        }
+    }
+    m_scope_corner = 0;
+    const auto& s              = m_quad_saved;
+    m_views_this_frame         = s.views;
+    m_player_views_this_frame  = s.player_views;
+    m_modified_this_frame      = s.modified;
+    m_weapon_draws_this_frame  = s.weapon_draws;
+    m_weapon_cb_n              = s.weapon_cb_n;
+    m_cine_wcb_n               = s.cine_wcb_n;
+    m_world_cb_n               = s.world_cb_n;
+    m_weapon_sig_frame         = s.weapon_sig_frame;
+    m_scene_cleared_this_frame = s.scene_cleared;
+    m_hud_drawn                = s.hud_drawn;
+    m_weapon_cb                = s.weapon_cb;
+    m_world_cb                 = s.world_cb;
+    m_ssr                      = s.ssr;
+    m_frame                    = s.frame;
+    m_quad_inset_ms += cpu_ms;
+    if (m_presents != m_quad_presents_before) {
+        // A present reached the framework inside the call: the pair's order is gone.
+        m_quad_broken = true;
+        spdlog::warn("[Quad] quadviews off for this run: the centre view's call presented for real ({} presents; muted {})", m_presents - m_quad_presents_before, muted);
+    }
+    if (m_quad_world_views > 0) m_quad_prev_frame[left & 1] = left;
+    else m_quad_skip_why = "the centre view's call had no world camera";
+}
+
 // The camera of `eye` for `frame` over the game camera of `rec` (both eyes of one instant, or, for
 // the flat measurement, the next frame's simulated head over this frame's game camera).
 fc5::afw::Camera FarCry5Stereo::camera_for(const FrameCams& rec, int frame, int eye)
@@ -15614,6 +17317,7 @@ namespace
 
     void send_mouse(int dx, int dy, bool click_down, bool click_up)
     {
+        if (Framework::s_fc5_free_cursor.load()) return;   // ofxrmenu: OFXR's menu is open, the mouse is its own (FarCry5Stereo.h)
         INPUT in{};
         in.type = INPUT_MOUSE;
         if (dx != 0 || dy != 0) {
@@ -16112,9 +17816,24 @@ bool FarCry5Stereo::update_motion(int frame, const glm::mat3& game_rot, const gl
         }
         const uint32_t press = m_other_press.load();   // read before the grip: a newer press stays undecided
         const bool grip = m_other_grip.load() || m_dbg_other_grip.load();
+        // pistolsupport (FarCry5EmptyHands.cpp): with a handgun the other hand is only drawn on the grip; the gun stays on the weapon hand alone.
+        const bool psup_gun = have && m_two_hand_enabled.load() && !m_in_vehicle.load() && pistol_support_gun(m_weapon_sig.load());
+        if (m_psup.load() && (!grip || m_mo.slung || bow_now || mounted_now() || !psup_gun || fc5::reload::mag_in_left_hand())) {
+            m_psup = false;
+            spdlog::info("[Motion] pistolsupport: the left hand off the pistol's grip ({})", !grip ? "grip let go" : !psup_gun ? "no handgun in hand" : fc5::reload::mag_in_left_hand() ? "a magazine in it" : "the gun on the sling, a bow or a mount");
+        }
+        if (psup_gun && m_two_hand.load()) m_two_hand = false;   // (a two-handed hold carried over from another weapon: never on a handgun)
         if (!grip || m_mo.slung || bow_now || mounted_now()) {
             m_two_hand = false;   // a weapon on the sling is not held with two hands (nor the bow: it is in that hand; nor a mounted weapon: mountedweapon)
             m_two_hand_line_said = false;
+        } else if (!m_other_grip_was && psup_gun && have_other) {
+            m_two_hand        = false;   // never the two-handed hold with a handgun (it turned the gun toward the left hand)
+            const float d     = glm::length(other - glm::vec3{ k_ctrl[3] });
+            const bool  take  = d < m_psup_dist.load() && !fc5::reload::mag_in_left_hand();
+            m_psup            = take;
+            m_psup_said_noref = false;
+            spdlog::info("[Motion] pistolsupport: other hand grip pressed {:.2f} m from the pistol's grip (weapon {}, within {:.2f}): {}", d, m_weapon_sig.load(), m_psup_dist.load(),
+                         take ? "the left hand on its grip (drawn only: the gun follows the right hand alone)" : "no grab");
         } else if (!m_other_grip_was && have && have_other && m_two_hand_enabled.load() && !two_hand_blocked(m_weapon_sig.load())) {
             const glm::mat4 kd   = one_hand_drawn(k);   // reloadzonesfollow: the gun as drawn (the gunstock calibration's one-hand turn)
             const glm::vec3 fore = glm::vec3{ kd[3] } + glm::mat3{ kd } * glm::vec3{ 0.0f, 0.0f, -m_fore_grip.load() };
@@ -16132,7 +17851,7 @@ bool FarCry5Stereo::update_motion(int frame, const glm::mat3& game_rot, const gl
         if (!grip || !m_grip_near_weapon.load()) {
             m_other_near = false;
         } else if (!m_other_grip_was) {
-            bool is_near = m_two_hand.load();
+            bool is_near = m_two_hand.load() || m_psup.load();   // (pistolsupport: the left hand on a pistol's grip)
             // melee fix 17: not a melee weapon (held in one hand only): the other hand's grip near it is a free hand's (the D-pad modifier).
             if (!is_near && have && have_other && !m_mo.slung && !bow_now && !m_in_vehicle.load() && !m_unarmed && !mounted_now() && m_weapon_sig.load() != 0 &&
                 !melee_weapon(m_weapon_sig.load())) {
@@ -16913,6 +18632,15 @@ void FarCry5Stereo::motion_post_present(float dt)
     // the head, the mount's turn limit is not the game ignoring the mouse, and the trigger fires at once.
     const bool mounted      = mounted_aim_now();
     const bool mounted_hand = mounted && (m_mounted_aim.load() != 1 || mounted_twohand_aim());   // mountedtwohand: the aim the hands give (m_mo.aim_world; mortaraim: not on a mortar with no hand on a handle)
+    // fishing (FarCry5Fishing.h): a fishing rod in the hands (the pad poll's verdict). Its trigger is never held back, and a camera that stops
+    // answering the mouse is the game's fishing camera (a fish on), not a pop-up or a dead mouse: the fight below sends the right stick instead.
+    const bool fish_rod     = fc5::fishing::rod_in_hand();
+    if (fish_rod != m_fish_was) {
+        m_fish_was      = fish_rod;
+        m_fish_still    = 0;
+        m_fish_probe_dx = 0;
+        if (!fish_rod && m_fish_stick_on.exchange(false)) m_stick_x = m_stick_y = 0.0f;
+    }
     // Firing without culling (cmd firesplit): on foot, while the trigger is held (and until the aim is back on the
     // head), the game's AIM is steered to the barrel by the mouse and the game's Extended View turns the drawn and
     // culled camera back onto the head. Shots follow the barrel; what the eyes see is never culled.
@@ -16949,6 +18677,14 @@ void FarCry5Stereo::motion_post_present(float dt)
     if (m_aim_pause.load() && !head_look) {
         m_stick_x = m_stick_y = 0.0f;
         m_last_sent_x = 0;
+        return;
+    }
+    if (m_ofxr_menu_open.load()) {
+        // ofxrmenu (FarCry5Stereo.h): OFXR's own menu is open and the mouse is its pointer: nothing is sent (no unanswered sends counted
+        // toward the aim pause or the stick-aim fallback); the aim catches up with the head when it closes.
+        m_stick_x = m_stick_y = 0.0f;
+        m_last_sent_x = 0;
+        m_unanswered  = 0;
         return;
     }
     if (fc5::firstgun::showing() && !head_look) {
@@ -17081,7 +18817,7 @@ void FarCry5Stereo::motion_post_present(float dt)
         // The game's aim measured once per game update: the camera minus the Extended View offset it carries (3 updates
         // back; 0 when Extended View is not in use). Used by firemeasure, the mouse scale and the firing log.
         const float my = yaw_c - m_mo.ev_l[1][0], mp = pit_c - m_mo.ev_l[1][1];
-        if (m_fire_measure.load() && m_mo.ev_seq == m_split_meas_seq + 1 && !mounted) {   // mountedweapon: not at a mount's limit
+        if (m_fire_measure.load() && m_mo.ev_seq == m_split_meas_seq + 1 && !mounted && !(fish_rod && fc5::fishing::aim_calm())) {   // mountedweapon: not at a mount's limit; fishaimcalm: not with the rod
             // The mouse scale: this update's camera holds the sends made firesplitmlag updates back. (The older way
             // compared each frame's camera move with the send just made, which had not landed yet: in the headset the
             // scale wandered between 0.07 and 0.16 deg/count, and the firing aim added up from it went 3-15 deg off.)
@@ -17200,6 +18936,10 @@ void FarCry5Stereo::motion_post_present(float dt)
         m_aim_ease_last  = want;
         m_aim_ease_valid = glm::length(want) > 0.5f;
     }
+    // fishlinealign, fishaimcalm (FarCry5Fishing.h; author 28 Nov): with the rod in hand, the game's rod turned along the drawn one, and the
+    // rod's direction smoothed.
+    if (fish_rod && aim_barrel && !throwing && !meleeing) want = fish_aim_want(want, dt);
+    else m_fish_cr_ok = m_fish_want_ok = m_fish_catching = m_fish_cast_locked = false;
     const float     yaw_d = yaw_of(want), pit_d = std::asin(std::clamp(want.z, -1.0f, 1.0f));
     float           e_yaw = yaw_d - yaw_c;
     while (e_yaw > glm::pi<float>()) e_yaw -= glm::two_pi<float>();
@@ -17422,7 +19162,7 @@ void FarCry5Stereo::motion_post_present(float dt)
         return;
     }
     // Learn the game's degrees per mouse count from how far the camera moved after the last send.
-    if (!split && !mounted && !(m_fire_measure.load() && m_mo.ev_l_ok) && m_last_sent_x != 0 && std::abs(m_last_sent_x) >= (m_aim_once.load() ? 2 : 6)) {
+    if (!split && !mounted && !(fish_rod && fc5::fishing::aim_calm()) && !(m_fire_measure.load() && m_mo.ev_l_ok) && m_last_sent_x != 0 && std::abs(m_last_sent_x) >= (m_aim_once.load() ? 2 : 6)) {
         float moved = yaw_c - m_last_yaw;
         while (moved > glm::pi<float>()) moved -= glm::two_pi<float>();
         while (moved < -glm::pi<float>()) moved += glm::two_pi<float>();
@@ -17477,9 +19217,28 @@ void FarCry5Stereo::motion_post_present(float dt)
         popup_watch(0);   // popupesc: still watched (nothing sent)
         return;
     }
+    // fishing: the game's aim without the Extended View offset it carries (the offset follows the head, the aim may be held by the game).
+    const float fish_yaw = yaw_c - (m_mo.ev_ok ? m_mo.ev_oy : 0.0f);
     if (mounted) {
         // mountedweapon: at the mount's turn limit the game holds its camera whatever is sent; that is not the game ignoring the mouse.
         m_unanswered = 0;
+    } else if (fish_rod) {
+        // fishing: no aim pause and no stick-aim fallback with the rod in the hands. fishfightsends sends of 20+ counts in a row that the aim
+        // did not follow: the game holds its camera on the fish (the fight); the right stick from the rod's pointing then (below).
+        m_unanswered = 0;
+        if (!fc5::fishing::in_fight() && std::abs(m_last_sent_x) >= 20) {
+            if (std::abs(std::remainder(fish_yaw - m_fish_yaw_seen, glm::two_pi<float>())) < glm::radians(0.01f)) {
+                if (++m_fish_still >= fc5::fishing::fight_sends() && fc5::fishing::fight_on()) {
+                    fc5::fishing::note_fight(true, fmt::format("the game's aim followed none of {} mouse sends (rod {:.1f} deg off it)", m_fish_still,
+                                                               glm::degrees(std::sqrt(e_yaw * e_yaw + e_pit * e_pit))).c_str());
+                    m_fish_probe_t  = now_t;
+                    m_fish_probe_dx = 0;
+                }
+            } else {
+                m_fish_still = 0;
+            }
+        }
+        m_fish_yaw_seen = fish_yaw;
     } else if (std::abs(m_last_sent_x) >= 20 && std::abs(glm::degrees(yaw_c - m_prev_yaw_seen)) < 0.01f) {
         if (++m_unanswered > 20) {
             m_unanswered       = 0;
@@ -17537,6 +19296,20 @@ void FarCry5Stereo::motion_post_present(float dt)
         dx = std::clamp(dx, -mx, mx);
         dy = std::clamp(dy, -mx, mx);
     }
+    if (fish_rod && fc5::fishing::aim_calm() && !fc5::fishing::in_fight() && !m_fish_cast_locked) {   // fishcastaim: not while a cast is locked
+        // fishaimcalm: the game's aim stays put until the rod is fishaimhold deg off it, then follows until within a third of that; a send turns
+        // it at most fishaimmax deg (the mouse scale is the one from before the rod: not learned with it).
+        const float errd = glm::degrees(std::sqrt(e_yaw * e_yaw + e_pit * e_pit));
+        const float hold = fc5::fishing::aim_hold_deg();
+        if (hold > 0.0f) {
+            if (!m_fish_catching && errd < hold) { dx = 0; dy = 0; m_fish_held_n++; }
+            else m_fish_catching = errd > hold / 3.0f;
+        }
+        const int mx = std::max(1, int(fc5::fishing::aim_max_deg() / std::max(1e-4f, m_deg_per_count)));
+        if (std::abs(dx) > mx || std::abs(dy) > mx) m_fish_capped_n++;
+        dx = std::clamp(dx, -mx, mx);
+        dy = std::clamp(dy, -mx, mx);
+    }
     // F3 (cmd aimonce, F11 Debug): both eyes come from one game frame and read the same game camera, so a correction
     // sent at both Presents of a pair answered one game frame's error twice (the game camera rocked every frame on the
     // headset; only the left eye's render, the game's own, saw that as camera motion). One send per pair.
@@ -17567,6 +19340,45 @@ void FarCry5Stereo::motion_post_present(float dt)
             dy = sy;
         }
     }
+    if (fish_rod && fc5::fishing::in_fight()) {
+        // fishing, the fight: the pad's right stick from where the rod points against the game's aim (held on the fish by the game): fishstickdead
+        // deg off nothing, fishstickdeg a full push; the stick's signs as the stick aim's. No mouse sends but a probe of 30 counts towards the rod
+        // every 0.5 s: the aim following at least half of it, the right way, within 150 ms ends the fight.
+        const float dead = fc5::fishing::stick_dead(), full = std::max(dead + 1.0f, fc5::fishing::stick_deg());
+        auto        push = [&](float err_deg) {
+            const float a = std::abs(err_deg);
+            if (a < dead) return 0.0f;
+            const float v = std::min(1.0f, (a - dead) / (full - dead));
+            return err_deg > 0.0f ? v : -v;
+        };
+        m_stick_x       = push(-glm::degrees(e_yaw));
+        m_stick_y       = push(glm::degrees(e_pit));
+        m_fish_stick_on = true;
+        dx = dy = 0;
+        if (pair_end) {
+            if (m_fish_probe_dx != 0) {
+                if (now_t - m_fish_probe_t >= std::chrono::milliseconds(150)) {
+                    const float moved = std::remainder(fish_yaw - m_fish_probe_yaw, glm::two_pi<float>());
+                    const float want  = glm::radians(-float(m_fish_probe_dx) * m_deg_per_count);
+                    if (moved * want > 0.0f && std::abs(moved) >= 0.5f * std::abs(want)) {
+                        fc5::fishing::note_fight(false, fmt::format("the aim followed a probe ({:.2f} of {:.2f} deg)", glm::degrees(moved), glm::degrees(want)).c_str());
+                        m_fish_stick_on = false;
+                        m_stick_x = m_stick_y = 0.0f;
+                        m_fish_still    = 0;
+                    }
+                    m_fish_probe_dx = 0;
+                    m_fish_probe_t  = now_t;
+                }
+            } else if (now_t - m_fish_probe_t >= std::chrono::milliseconds(500)) {
+                m_fish_probe_dx  = e_yaw > 0.0f ? -30 : 30;   // dx turns the aim by -dx * deg_per_count: towards the rod
+                m_fish_probe_yaw = fish_yaw;
+                m_fish_probe_t   = now_t;
+                dx               = m_fish_probe_dx;
+            }
+        }
+    } else if (m_fish_stick_on.exchange(false)) {
+        m_stick_x = m_stick_y = 0.0f;
+    }
     if ((dx != 0 || dy != 0) && m_pop_hold.load() && m_pop_frozen.load()) {
         // popuphold: the paused game gets one probe send every 0.5 s (the first one it answers ends the hold), not one per pair.
         if (now_t < m_pop_probe_at) {
@@ -17578,7 +19390,7 @@ void FarCry5Stereo::motion_post_present(float dt)
         }
     }
     if (dx != 0 || dy != 0) m_aim_sends++;
-    if (pair_end) popup_watch(mounted ? 0 : dx);   // popupesc: did the camera answer the last send? (not at a mount's limit: mountedweapon)
+    if (pair_end) popup_watch((mounted || fish_rod) ? 0 : dx);   // popupesc: did the camera answer the last send? (not at a mount's limit: mountedweapon; fishing: nor the rod's camera)
     if (!m_mouse_drop.load()) send_mouse(dx, dy, false, false);   // mousedrop (test): the game "ignoring the mouse"
     m_mouse_sum_x += dx;
     record_send(dx, dy);
@@ -17641,7 +19453,7 @@ void FarCry5Stereo::motion_post_present(float dt)
     const auto held_ms     = std::chrono::duration_cast<std::chrono::milliseconds>(now_t - m_trigger_since).count();
     const bool waited_open = trigger && m_trigger_was && wait_max_ms > 0 && held_ms >= wait_max_ms && err < 5.0f;
     // mountedweapon: on a mount the trigger goes through at once (the camera may be held at the mount's limit, off the controller's pointing).
-    const bool fire      = trigger && (mounted || m_fire_open || fast_open || moving_open || waited_open || err < m_fire_gate_deg.load() * (m_stick_aim.load() ? 2.0f : 1.0f));   // bulletaim: no gate
+    const bool fire      = trigger && (mounted || fish_rod || m_fire_open || fast_open || moving_open || waited_open || err < m_fire_gate_deg.load() * (m_stick_aim.load() ? 2.0f : 1.0f));   // bulletaim: no gate
     if (fire && !m_fire_open) {
         const float     hit = fc5::aim::last_hit();
         const glm::vec3 p   = m_mo.aim_origin + m_mo.barrel_dir * (hit > 0 ? hit : m_mo.converge);
@@ -17993,6 +19805,156 @@ fc5::gesture::Output FarCry5Stereo::gesture_poll(bool weapon_grip, bool other_gr
     return out;
 }
 
+// fishlinealign, fishaimcalm (FarCry5Fishing.h; author 28 Nov): the direction the game's aim is steered to with the rod in hand (aim loop).
+// fishlinealign: the weapon pass draws a game point q (in the game's aim axes, as the game animates its rod) at w_pos + Wc Cr (q - grip): Wc the
+// controller with the model's correction, Cr gunstill's turn from the game's pose to the one held in the hand. The game puts the same q at
+// cam + A q, A its aim's axes. With A = Wc Cr the two rods are parallel and only the shift cam + Wc Cr grip - w_pos is left between them, so the
+// line the game draws from its rod's tip leaves next to the drawn tip instead of where the fishing animation raised the game's rod (the author's
+// picture: up into the sky). Cr is followed over fishlinems and held while casting (the cast's swing is the game's animation).
+// fishaimcalm: the result smoothed over fishaimsmooth ms.
+glm::vec3 FarCry5Stereo::fish_aim_want(const glm::vec3& want_in, float dt)
+{
+    glm::vec3   want = want_in;
+    const auto& hm   = m_hand_map;
+    float       turn = -1.0f;
+    if (fc5::fishing::line_align() && !hm.empty && m_frame.load() - hm.frame <= 4 && m_mo.ctrl_valid) {
+        glm::quat cr = glm::normalize(glm::quat_cast(hm.cr));
+        if (!m_fish_cr_ok) {
+            m_fish_cr_q  = cr;
+            m_fish_cr_ok = true;
+        } else if (!fc5::fishing::casting()) {
+            const float tau = 0.001f * float(fc5::fishing::line_ms());
+            const float k   = tau > 0.0f ? 1.0f - std::exp(-std::max(0.0f, dt) / tau) : 1.0f;
+            if (glm::dot(m_fish_cr_q, cr) < 0.0f) cr = -cr;
+            m_fish_cr_q = glm::normalize(glm::slerp(m_fish_cr_q, cr, k));
+        }
+        const glm::mat3 W = m_mo.ctrl_rot_world * hm.corr * hm.fix * glm::mat3_cast(m_fish_cr_q);
+        const glm::vec3 f = W * glm::vec3{ 0.0f, 0.0f, -1.0f };
+        if (glm::length(f) > 0.5f && std::isfinite(f.x) && std::isfinite(f.y) && std::isfinite(f.z)) {
+            const glm::vec3 fn = glm::normalize(f);
+            turn               = glm::degrees(std::acos(std::clamp(glm::dot(fn, glm::normalize(want)), -1.0f, 1.0f)));
+            want               = fn;
+            // What is left between the two rods once parallel: the game's hand (cam + W grip) against the drawn one (the controller, moved
+            // with the eyes' base by gunanchor). Logged only.
+            m_fish_off_cm = 100.0f * glm::length(m_mo.cam + W * hm.grip - (hm.w_pos + m_mo.draw_shift)) / std::max(1e-3f, m_world_scale.load());
+        }
+    } else {
+        m_fish_cr_ok = false;
+    }
+    // fishcastaim (round 5; FarCry5Fishing.h): the rod's direction kept over the last ~1.5 s; when a cast or strike begins, the one from
+    // 250 ms before (before the flick back swung the rod) is locked as the aim's target until it ends, not smoothed (the calm block in the
+    // aim loop lets its sends through whole meanwhile).
+    const auto now_w = std::chrono::steady_clock::now();
+    {
+        auto& h = m_fish_want_hist[m_fish_want_hist_i];
+        h.t     = now_w;
+        h.v     = want;
+        m_fish_want_hist_i = (m_fish_want_hist_i + 1) % kFishWantHist;
+        m_fish_want_hist_n = std::min(m_fish_want_hist_n + 1, kFishWantHist);
+    }
+    const bool cast_now = fc5::fishing::cast_aim() && fc5::fishing::casting();
+    if (cast_now && !m_fish_cast_locked) {
+        glm::vec3 v   = want;
+        float     age = 0.0f;
+        for (int k = 1; k <= m_fish_want_hist_n; ++k) {   // newest to oldest: the newest at least 250 ms old (or the oldest kept)
+            const auto& h = m_fish_want_hist[(m_fish_want_hist_i - k + kFishWantHist) % kFishWantHist];
+            v             = h.v;
+            age           = std::chrono::duration<float, std::milli>(now_w - h.t).count();
+            if (age >= 250.0f) break;
+        }
+        if (glm::length(v) > 0.5f && std::isfinite(v.x + v.y + v.z)) {
+            m_fish_cast_dir    = glm::normalize(v);
+            m_fish_cast_locked = true;
+            m_fish_cast_locks++;
+            const glm::vec3 a  = m_fish_want_ok ? glm::normalize(m_fish_want) : glm::normalize(want);
+            spdlog::info("[Fish] fishcastaim: cast {}: the aim's target locked on the rod's direction of {:.0f} ms ago (yaw {:.1f}, pitch {:.1f} deg), {:.1f} deg "
+                         "from the game's smoothed target, {:.1f} deg from where the rod points now",
+                         m_fish_cast_locks, age, glm::degrees(std::atan2(-m_fish_cast_dir.x, m_fish_cast_dir.y)), glm::degrees(std::asin(std::clamp(m_fish_cast_dir.z, -1.0f, 1.0f))),
+                         glm::degrees(std::acos(std::clamp(glm::dot(a, m_fish_cast_dir), -1.0f, 1.0f))),
+                         glm::degrees(std::acos(std::clamp(glm::dot(glm::normalize(want), m_fish_cast_dir), -1.0f, 1.0f))));
+        }
+    } else if (!cast_now && m_fish_cast_locked) {
+        m_fish_cast_locked = false;
+    }
+    if (m_fish_cast_locked) {
+        want           = m_fish_cast_dir;
+        m_fish_want    = want;   // the smoothing goes on from the cast's direction after it
+        m_fish_want_ok = true;
+    } else if (fc5::fishing::aim_calm() && fc5::fishing::aim_smooth_ms() > 0) {
+        if (!m_fish_want_ok) {
+            m_fish_want    = want;
+            m_fish_want_ok = true;
+        } else {
+            const float     tau = 0.001f * float(fc5::fishing::aim_smooth_ms());
+            const float     k   = 1.0f - std::exp(-std::max(0.0f, dt) / tau);
+            const glm::vec3 a   = glm::normalize(m_fish_want), b = glm::normalize(want);
+            const float     om  = std::acos(std::clamp(glm::dot(a, b), -1.0f, 1.0f));
+            m_fish_want         = (om > 1e-4f && om < 3.1f) ? (std::sin((1.0f - k) * om) * a + std::sin(k * om) * b) / std::sin(om) : b;
+            want                = m_fish_want;
+        }
+    } else {
+        m_fish_want_ok = false;
+    }
+    m_fish_n++;
+    if (turn >= 0.0f) {
+        m_fish_turn_sum += turn;
+        m_fish_turn_max = std::max(m_fish_turn_max, turn);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_fish_log_t >= std::chrono::seconds(5)) {
+        if (m_fish_n > 0)
+            spdlog::info("[Fish] aim, last 5 s: {} updates; fishlinealign {}: the game's aim turned {:.1f} deg on average (max {:.1f}) off the rod's pointing so "
+                         "its rod lies along the drawn one, the two rods' hands {:.0f} cm apart{}; fishaimcalm {}: held in the dead zone {} times, "
+                         "capped {} times, mouse scale {:.4f} deg/count (not learned with the rod)",
+                         m_fish_n, fc5::fishing::line_align() ? "on" : "off", m_fish_turn_sum / float(std::max(1, m_fish_n)), m_fish_turn_max, m_fish_off_cm,
+                         fc5::fishing::casting() ? " (casting: the game's rod pose held)" : "", fc5::fishing::aim_calm() ? "on" : "off", m_fish_held_n,
+                         m_fish_capped_n, m_deg_per_count);
+        m_fish_log_t = now;
+        m_fish_n = m_fish_held_n = m_fish_capped_n = 0;
+        m_fish_turn_sum = m_fish_turn_max = 0.0f;
+    }
+    return want;
+}
+
+// fishing (FarCry5Fishing.h; author 27 Nov): the rod's state on this pad poll, from the controllers as gesture_poll reads them. Active with a
+// fishing rod (the game's weapon data, class 18) in the hands, on foot with motion controls, not slung, no vehicle seat, menu, cutscene or mount.
+fc5::fishing::Out FarCry5Stereo::fish_poll(bool ltrig, bool rtrig)
+{
+    static auto        vr = VR::get();
+    fc5::fishing::In   in{};
+    const uint32_t     sig = m_weapon_sig.load();
+    const bool         armed = std::chrono::steady_clock::now() - m_armed_seen < std::chrono::milliseconds(500);
+    in.active = fc5::fishing::on() && m_motion.load() && !flat_screen_on() && !in_any_vehicle() && !m_cine_on && !mounted_now() && armed &&
+                !fc5::gesture::slung() && fc5::fishing::is_rod(sig);
+    in.sig    = sig;
+    in.ltrig  = ltrig;
+    in.rtrig  = rtrig;
+    auto valid = [](const glm::mat4& m) { return std::isfinite(m[3][0]) && (m[0][0] != 0.0f || m[1][1] != 0.0f || m[2][2] != 0.0f); };
+    if (in.active && vr->is_hmd_active() && !m_test_ctrl.load()) {
+        const bool mirror = m_left_handed.load();
+        const int  rod    = mirror ? vr->get_left_controller_index() : vr->get_right_controller_index();
+        const int  other  = mirror ? vr->get_right_controller_index() : vr->get_left_controller_index();
+        if (rod > 0) {
+            const glm::mat4 m = vr->get_transform(rod);
+            if (valid(m)) {
+                in.rod_pos = glm::vec3{ m[3] };
+                in.rod_rot = glm::mat3{ m };
+                in.rod_ok  = true;
+            }
+        }
+        if (other > 0) {
+            const glm::mat4 m = vr->get_transform(other);
+            if (valid(m)) {
+                in.other_pos = glm::vec3{ m[3] };
+                in.other_ok  = true;
+            }
+        }
+    }
+    fc5::fishing::Out out{};
+    fc5::fishing::update(in, out);
+    return out;
+}
+
 // dpadear (author 7 Nov 14:08):
 // at each new press of the physical left grip, whether the left controller is within dpadeardist of the left side of the head: the line from
 // just ahead of the left eye to the left ear, in the head's axes (x right, y up, +z back, metres). The answer holds until the grip is let go,
@@ -18249,15 +20211,18 @@ void FarCry5Stereo::probe_tick()
     // capf6 (14 Nov, black squares in the shade that last about a second; author): F6 also starts the shadow evidence capture (shadow
     // mask, AO, depth of the lighting pass and the shadow resolve's buffers, both eyes; about 0.5 GB), so the dump comes with the F6
     // that caught a square. Not saved; turns itself off below 25 GB free on D:.
-    if (f6 && m_cap_f6.load() && !afw_mode()) {
+    if (f6 && (m_cap_f6.load() || m_cap_f6_water.load()) && !afw_mode()) {
         std::error_code ec;
         const auto      sp = std::filesystem::space("fc5vr_probes", ec);
         if (!ec && sp.available < (25ull << 30)) {
             m_cap_f6 = false;
+            m_cap_f6_water = false;
             spdlog::warn("[Capture] capf6: not started, only {:.1f} GB free on D: (25 GB needed); capf6 turned off", sp.available / 1073741824.0);
         } else if (m_capture_step == 0 && m_capture_at.load() == 0) {
-            m_capture_step = 1;
-            spdlog::info("[Capture] capf6: the F6 at present {} also saves the lighting inputs (cap_{})", m_presents, m_capture_n + 1);
+            m_capture_water = m_cap_f6_water.load();   // capf6water: the water and reflection layers instead
+            m_capture_step  = 1;
+            spdlog::info("[Capture] capf6: the F6 at present {} also saves the {} ({}_{})", m_presents, m_capture_water ? "water and reflection layers" : "lighting inputs",
+                         m_capture_water ? "capw" : "cap", m_capture_n + 1);
         } else spdlog::info("[Capture] capf6: a capture is still running, this F6 saves the pictures only");
     }
     {
@@ -18371,8 +20336,9 @@ void FarCry5Stereo::probe_tick()
                  "too late {} (lakeview {}, fogeye {}, foglate {}); identity CurToPrev left alone {} (ctpident {}); sun disks moved to the eye {} (sunview {}), fog off-centre added twice {}; fog history reprojected from the eye's previous view {} (fogprev {}); fog volume axes moved to the eye {} (fogaxes {}); sky view rays from the eye {} + projection {}, already the eye's {} (skyview {}); star dome from the eye {} (starview {})", tag, m_lake_view_fixes, m_lake_vista_fixes, m_lake_data_fixes,
                  m_lake_fixes, m_lake_view_stale, m_fog_late_fixes, m_fog_late_missed, m_lake_view.load(), m_fog_eye.load(), m_fog_late.load(), m_ctp_ident_skips,
                  m_ctp_ident_guard.load(), m_sun_view_fixes, m_sun_view.load(), m_fog_zfix.load(), m_fog_prev_fixes, m_fog_prev.load(), m_fog_axes_fixes, m_fog_axes.load(), m_sky_view_fixes, m_sky_proj_fixes, m_sky_already, m_sky_view.load(), m_star_view_fixes, m_star_view.load());
-    spdlog::info("{} lake: shared view used {} times (lakeshared {}), lake buffers given the eye's own camera {} (lakepixel {})", tag, m_lake_shared_uses,
-                 m_lake_shared.load(), m_lake_pixel_fixes, m_lake_pixel.load());
+    spdlog::info("{} lake: shared view used {} times (lakeshared {}), lake buffers given the eye's own camera {} (lakepixel {}); frames kept on the game camera {} "
+                 "(later lake buffers left {}, write-backs dropped {}; lakeearly {})", tag, m_lake_shared_uses,
+                 m_lake_shared.load(), m_lake_pixel_fixes, m_lake_pixel.load(), m_lake_early_frames, m_lake_early_kept, m_lake_late_dropped, m_lake_early.load());
     spdlog::info("{} F11 pointer: {}", tag, vr->get_overlay_component().fc5_probe_pointer());
     if (m_moon_probe.load()) {
         auto& a = m_moon_probe_stat[0];
@@ -18492,8 +20458,10 @@ void FarCry5Stereo::probe_tick()
         spdlog::info("{} per-eye history: own history used L {} R {} ({} of them older than last frame, histage {}), too old to use (game's kept) L {} R {}{}", tag,
                      std::exchange(m_swaps_eye[0], 0), std::exchange(m_swaps_eye[1], 0), std::exchange(m_hist_aged, 0), m_hist_max_age.load(),
                      std::exchange(m_stale_eye[0], 0), std::exchange(m_stale_eye[1], 0), stale_by.empty() ? std::string{} : " |" + stale_by);
-        spdlog::info("{} tracers: {} tracer shader(s), {} weapon-pass + {} other-pass tracer draws hidden in the last second, {} world-pass spark draws hidden (hide {})", tag,
-                     m_tracer_shaders.size(), std::exchange(m_tracer_hidden, 0), std::exchange(m_tracer_hidden_other, 0), std::exchange(m_world_tracer_hidden, 0), m_hide_tracers.load());
+        spdlog::info("{} tracers: {} tracer shader(s), {} weapon-pass + {} other-pass tracer draws hidden in the last second, {} world-pass spark draws hidden (hide {}); "
+                     "tracerlamps {}: {} lamp draws with the streak's shader left alone, {} taken as streaks", tag,
+                     m_tracer_shaders.size(), std::exchange(m_tracer_hidden, 0), std::exchange(m_tracer_hidden_other, 0), std::exchange(m_world_tracer_hidden, 0), m_hide_tracers.load(),
+                     m_tracer_lamps.load() ? "on" : "off", std::exchange(m_tl_lamps, 0), std::exchange(m_tl_streaks, 0));
         spdlog::info("{} body: player body draws hidden {} in the last second (hide body {}, radius {:.2f} m), others near the player kept {} (bodymatch {}, root ({:.2f},{:.2f},{:.2f}) "
                      "from the camera, {} frames ago); first-person clothing hidden {} (glovemesh {}, {} meshes scanned); bare-hand draws with the forearm folded {} (barehands {})",
                      tag, m_body_draws_hidden.exchange(0), m_hide_body.load(), m_body_radius.load(), std::exchange(m_body_spared, 0), m_body_match.load(), m_body_rel.x, m_body_rel.y,
@@ -18923,7 +20891,168 @@ void FarCry5Stereo::popup_watch(int dx)
 bool FarCry5Stereo::popup_esc_now() const
 {
     return m_popup_esc.load() && m_pop_frozen.load() && m_frame.load() - m_pop_frame.load() < 30 && !m_menu_screen_on && !m_cine_on && !m_cine_world && !m_cine_armed &&
-           !m_in_vehicle.load() && m_motion.load();   // cineworld: a scene's locked camera is not a pop-up
+           !m_in_vehicle.load() && m_motion.load() && !fc5::fishing::rod_in_hand();   // cineworld: a scene's locked camera is not a pop-up; fishing: nor the rod's
+}
+
+// ofxrmenu (FarCry5Stereo.h): OFXR Bridge's own menu.
+namespace
+{
+    // OFXR's menu key from its settings ([tray] interface_hotkey = f1..f24); F10 (its default) if not found.
+    int ofxr_menu_key_from_ini()
+    {
+        wchar_t base[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH) == 0) return VK_F10;
+        const std::wstring ini = std::wstring{ base } + L"\\ofxr-bridge\\ofxr-bridge.ini";
+        wchar_t v[32]{};
+        GetPrivateProfileStringW(L"tray", L"interface_hotkey", L"f10", v, 32, ini.c_str());
+        if ((v[0] == L'f' || v[0] == L'F') && v[1] >= L'1' && v[1] <= L'9') {
+            const int n = _wtoi(v + 1);
+            if (n >= 1 && n <= 24) return VK_F1 + n - 1;
+        }
+        return VK_F10;
+    }
+
+    // OFXR Bridge's OpenXR layer loaded in the game (v773 and v994: XR_APILAYER_XRFrameBridge_diagnostic.dll).
+    bool ofxr_layer_loaded()
+    {
+        return GetModuleHandleW(L"XR_APILAYER_XRFrameBridge_diagnostic.dll") != nullptr || GetModuleHandleW(L"XR_APILAYER_XRFrameBridge.dll") != nullptr ||
+               GetModuleHandleW(L"XR_APILAYER_XRFrameBridge_x64.dll") != nullptr;
+    }
+
+    // Straight to Windows (send_mouse sends nothing while OFXR's menu is open).
+    void ofxr_mouse(int dx, int dy, DWORD flags)
+    {
+        INPUT in{};
+        in.type       = INPUT_MOUSE;
+        in.mi.dx      = dx;
+        in.mi.dy      = dy;
+        in.mi.dwFlags = flags;
+        SendInput(1, &in, sizeof(INPUT));
+    }
+
+    // A key tapped (virtual key, held 60 ms so a menu reading once a frame sees it).
+    void ofxr_tap(WORD vk)
+    {
+        std::thread([vk] {
+            const bool ext = vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN;
+            INPUT      k{};
+            k.type       = INPUT_KEYBOARD;
+            k.ki.wVk     = vk;
+            k.ki.wScan   = WORD(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+            k.ki.dwFlags = ext ? KEYEVENTF_EXTENDEDKEY : 0;
+            SendInput(1, &k, sizeof(INPUT));
+            Sleep(60);
+            k.ki.dwFlags |= KEYEVENTF_KEYUP;
+            SendInput(1, &k, sizeof(INPUT));
+        }).detach();
+    }
+}
+
+void FarCry5Stereo::ofxr_menu_set(bool open, const char* why)
+{
+    std::scoped_lock lk{ m_ofxr_pad_mtx };
+    if (m_ofxr_menu_open.load() == open) return;
+    m_ofxr_menu_open             = open;
+    Framework::s_fc5_free_cursor = open;
+    Framework::s_fc5_hold_cursor = open && m_ofxr_hold_cursor.load();   // ofxrmenu cursor (test)
+    if (open) {
+        m_ofxr_px = m_ofxr_py = 0.0f;
+        m_ofxr_a = m_ofxr_b = true;   // a button already held when the menu opens does nothing until let go
+        m_ofxr_arrow  = 0;
+        m_ofxr_pad_t  = {};
+        m_ofxr_clip_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        if (Framework::s_fc5_hold_cursor.load()) ClipCursor(nullptr);
+        m_ofxr_opens++;
+    } else if (m_ofxr_click) {
+        ofxr_mouse(0, 0, MOUSEEVENTF_LEFTUP);
+        m_ofxr_click = false;
+    }
+    spdlog::info("[OFXRMenu] OFXR's menu {} ({}): {}", open ? "open" : "closed", why,
+                 open ? (Framework::s_fc5_hold_cursor.load() ? "game's cursor centring held off (ofxrmenu cursor on), no mouse sent to the game, game pad neutral; right stick pointer, right trigger click, left stick arrows, A Enter, B Esc"
+                                                             : "cursor left to OFXR, no mouse sent to the game, game pad neutral; right stick pointer, right trigger click, left stick arrows, A Enter, B Esc")
+                      : "aim, cursor and pad back to the game");
+}
+
+void FarCry5Stereo::ofxr_menu_poll()
+{
+    if (!m_ofxr_key_read) {
+        m_ofxr_key_read = true;
+        m_ofxr_menu_vk  = ofxr_menu_key_from_ini();
+        spdlog::info("[OFXRMenu] OFXR's menu key F{} (ofxrmenu {}, OFXR layer {})", m_ofxr_menu_vk - VK_F1 + 1, m_ofxr_menu_free.load() ? "on" : "off",
+                     ofxr_layer_loaded() ? "loaded" : "not loaded yet");
+    }
+    // The key's down state, not GetAsyncKeyState's "pressed since" bit (OFXR reads the same key and may take that bit first).
+    const bool fg  = foreground_is_game() && !Framework::s_fc5_test_mode.load();
+    const bool key = fg && (GetAsyncKeyState(m_ofxr_menu_vk) & 0x8000) != 0;
+    const bool esc = fg && (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    if (key && !m_ofxr_key_down && m_ofxr_menu_free.load()) {
+        if (m_ofxr_menu_open.load()) {
+            ofxr_menu_set(false, "menu key");
+        } else if (ofxr_layer_loaded()) {
+            ofxr_menu_set(true, "menu key");
+        } else if (m_ofxr_not_loaded_said < 3) {
+            m_ofxr_not_loaded_said++;
+            spdlog::info("[OFXRMenu] F{} pressed, but OFXR Bridge's layer is not loaded in the game: nothing changed", m_ofxr_menu_vk - VK_F1 + 1);
+        }
+    }
+    if (esc && !m_ofxr_esc_down && m_ofxr_menu_open.load()) ofxr_menu_set(false, "Esc");
+    m_ofxr_key_down = key;
+    m_ofxr_esc_down = esc;
+    if (m_ofxr_menu_open.load() && Framework::s_fc5_hold_cursor.load()) {
+        // ofxrmenu cursor on: a clip the game set before the menu opened, or set since through another path: released twice a second.
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= m_ofxr_clip_at) {
+            ClipCursor(nullptr);
+            m_ofxr_clip_at = now + std::chrono::milliseconds(500);
+        }
+    }
+}
+
+void FarCry5Stereo::ofxr_menu_pad(float rx, float ry, float lx, float ly, bool click, bool a, bool b)
+{
+    std::scoped_lock lk{ m_ofxr_pad_mtx };
+    if (!m_ofxr_menu_open.load()) return;
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = m_ofxr_pad_t == std::chrono::steady_clock::time_point{} ? 0.0f : std::clamp(std::chrono::duration<float>(now - m_ofxr_pad_t).count(), 0.0f, 0.05f);
+    m_ofxr_pad_t = now;
+    // Right stick: the pointer, up to 1000 pixels a second at full push (squared past a 15 % dead zone, for fine moves). Timed, so a pad read
+    // from two threads does not move it twice as fast.
+    auto curve = [](float v) {
+        const float m = std::clamp((std::abs(v) - 0.15f) / 0.85f, 0.0f, 1.0f);
+        return (v < 0.0f ? -m : m) * m;
+    };
+    m_ofxr_px += curve(rx) * 1000.0f * dt;
+    m_ofxr_py -= curve(ry) * 1000.0f * dt;   // stick up: pointer up
+    const int dx = int(m_ofxr_px), dy = int(m_ofxr_py);
+    if (dx != 0 || dy != 0) {
+        ofxr_mouse(dx, dy, MOUSEEVENTF_MOVE);
+        m_ofxr_px -= float(dx);
+        m_ofxr_py -= float(dy);
+    }
+    // Right trigger: the left button (held: a drag, as OFXR's "drag empty space to move").
+    if (click != m_ofxr_click) {
+        ofxr_mouse(0, 0, click ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
+        m_ofxr_click = click;
+    }
+    // Left stick: the arrow keys (one at the push, then every 150 ms after 400 ms held).
+    WORD vk = 0;
+    if (std::max(std::abs(lx), std::abs(ly)) > 0.6f) vk = std::abs(lx) > std::abs(ly) ? (lx > 0.0f ? VK_RIGHT : VK_LEFT) : (ly > 0.0f ? VK_UP : VK_DOWN);
+    else if (m_ofxr_arrow != 0 && std::max(std::abs(lx), std::abs(ly)) > 0.3f) vk = m_ofxr_arrow;   // held until back under 30 %
+    if (vk != m_ofxr_arrow) {
+        m_ofxr_arrow = vk;
+        if (vk != 0) {
+            ofxr_tap(vk);
+            m_ofxr_arrow_next = now + std::chrono::milliseconds(400);
+        }
+    } else if (vk != 0 && now >= m_ofxr_arrow_next) {
+        ofxr_tap(vk);
+        m_ofxr_arrow_next = now + std::chrono::milliseconds(150);
+    }
+    // Right A: Enter (selects the item the arrows reached; not Space, the game's jump key). Right B: Esc, OFXR's close key (ofxr_menu_poll sees it and takes the menu as closed).
+    if (a && !m_ofxr_a) ofxr_tap(VK_RETURN);
+    m_ofxr_a = a;
+    if (b && !m_ofxr_b) ofxr_tap(VK_ESCAPE);
+    m_ofxr_b = b;
 }
 
 void FarCry5Stereo::popup_esc_tap()
@@ -20367,12 +22496,12 @@ void FarCry5Stereo::poll_commands()
         const float fv = arg.empty() ? 0.0f : std::strtof(arg.c_str(), nullptr);
         static const std::unordered_set<std::string> kPersistent{ "hidmask", "hidmaskturn", "fastlights", "helipitch", "stickview", "stickspeed", "rumble", "rumblegain", "shotbuzz", "hapticthread", "shotbuzzamp", "shotbuzzms", "snapturn", "snapdeg", "turnspeed", "scale", "hudmode", "huddist", "hudscale", "hudheight", "dlss", "dlsssharp", "dlsspreset",
                                                                    "upright", "lensdirt", "skipps", "keeprunning", "mapflat", "mapsticky", "binoczoom", "grip", "grippitch", "modelyaw", "modelpitch",
-                                                                   "aimdotsize", "twohand", "foregrip", "hidetracers", "tracersfromgun", "vehtracers", "framedouble", "reflections", "cinematics", "vehicles", "wheelstick", "wheelmouse", "hipspread", "norecoil", "nosway", "vehrecenter", "aircraftguard", "headlook", "menulevel", "weaponsmooth", "fovexact", "fovsize", "dlsscammv", "afw", "aniso", "mipbias", "mipbiasauto",
+                                                                   "aimdotsize", "twohand", "foregrip", "hidetracers", "tracersfromgun", "vehtracers", "framedouble", "reflections", "cinematics", "vehicles", "wheelstick", "wheelmouse", "hipspread", "norecoil", "nosway", "vehrecenter", "aircraftguard", "headlook", "menulevel", "weaponsmooth", "fovexact", "fovsize", "dlsscammv", "afw", "aniso", "mipbias", "mipbiasauto", "clampbias",
                                                                    "gputime", "probeoff", "logbuffered", "snapresetfix", "pairjumps", "vehicleperpair", "fovmargin", "fovnarrow", "dlsstrim", "aimstickretry", "hudscreen", "hudsize", "hudfullres", "f11image", "hudpanel", "foreignpass", "hudmask", "firesplit", "firemeasure", "snapsync", "snapready", "snapstick", "vehstick", "vehentryfollow", "vehcullheads", "airfollow", "airroll", "vehplayerfov", "cullnarrow", "chutelook", "chutemin", "chuteland", "chuteopen", "chuteground", "chuteprobe", "downedfoot", "vehscript", "gamestate", "soundwatch", "lakeoverscan", "dlssmvbest", "dlssmvcheck", "dlssmvsway",
-                                                                   "aoexact", "decaleye", "taamv", "taaskip", "fingerswap", "dlssjitgate", "dlssoffres", "hudmul", "hudmarkdist", "hudmarksize", "hudmarksmooth", "hudmarkmax", "hudmarkicon", "hudmarkaim", "nodof", "afwgunown", "afwhandfresh", "afwpereye", "hidmaskafw", "lodfov", "shadowres",
+                                                                   "aoexact", "frameprofile", "decaleye", "taamv", "taaskip", "fingerswap", "dlssjitgate", "dlssoffres", "hudmul", "hudmarkdist", "hudmarksize", "hudmarksmooth", "hudmarkmax", "hudmarkicon", "hudmarkaim", "nodof", "afwgunown", "afwhandfresh", "afwpereye", "hidmaskafw", "lodfov", "shadowres",
                                                                    "perfdrawflags", "perfdlss12", "perfdlss12thread", "ofxrdlss11", "sunshare", "sunstagger",
                                                                    "contactshadows", "contactleaf", "sunsize", "sunsizemax", "sunranges", "lowsuncsm", "ssrrough", "vehmv", "menutabs",
-                                                                   "menufastback", "menuscreen", "menufade", "menuproj", "dlssmenurelease", "vehcontrol", "weaponpair", "weaponrest", "weaponrestplay", "dlssfovea" };
+                                                                   "menufastback", "menuscreen", "menufade", "menuproj", "menuminview", "dlssmenurelease", "vehcontrol", "weaponpair", "weaponrest", "weaponrestplay", "dlssfovea", "quadviews" };
         // gputime passes N (F11 Debug > Performance > Measure) is a one-off capture, not the gputime switch: it no longer replaces the saved
         // "gputime on|off" line, and an old saved "gputime passes N" line is not run at every start (F11 audit, 13 Nov: the author settings
         // held in place of "gputime on"). It is dropped at the next save.
@@ -20540,6 +22669,29 @@ void FarCry5Stereo::poll_commands()
             spdlog::info("[Census] firecensusauto {}", on ? "on" : "off");
             continue;
         }
+        if (cmd == "tracerlamps" || cmd == "tracerwindow") {
+            // tracerlamps on|off (default on, not saved): lamps drawn with the streak's shader are not tracers.
+            // tracerwindow S (test): seconds after the trigger a streak may be drawn.
+            // Outside the else-if chain below (MSVC C1061: it is at the compiler's nesting limit).
+            if (cmd == "tracerlamps") m_tracer_lamps = on;
+            else m_tracer_window = std::clamp(fv, 0.0f, 10.0f);
+            spdlog::info("[FC5 cmd] {} {}", cmd, arg);
+            continue;
+        }
+        if (cmd == "menuminview") {
+            // menuminview N (saved, no F11 row; VR.hpp): no menu panel smaller than that share of the headset's view; 0 = off.
+            // Outside the else-if chain below (MSVC C1061: it is at the compiler's nesting limit).
+            VR::s_fc5_menu_min_share = std::clamp(fv, 0.0f, 0.9f);
+            spdlog::info("[FC5 cmd] menuminview {:.2f}: the flat screen and the F11 panel at least {:.0f}% of the headset's view{}", VR::s_fc5_menu_min_share.load(),
+                         100.0f * VR::s_fc5_menu_min_share.load(), VR::s_fc5_menu_min_share.load() > 0.0f ? "" : " (off)");
+            continue;
+        }
+        if (cmd == "clampbias") {
+            // clampbias on|off (saved, F11 Display > Image quality): also sharpen anisotropic/biased CLAMP samplers (foliage/decals).
+            m_clamp_bias = on;
+            spdlog::info("[Samplers] clampbias {}", on ? "on" : "off");
+            continue;
+        }
         if (cmd == "firecensus") {
             // firecensus [N] [S]: the census for N frames (default 8, at most 16) from each of the next S shots (default 1, at most 10).
             // Outside the else-if chain below (MSVC C1061: it is at the compiler's nesting limit).
@@ -20649,6 +22801,18 @@ void FarCry5Stereo::poll_commands()
             // roomscale, roomscalestart, turnhead (saved), roomscalestop / stick / brake / log / status (tests; FarCry5RoomScale.cpp): own block (nesting limit).
             bool keep_it = false;
             if (fc5::roomscale::command(cmd, arg, fv, ls, keep_it)) {
+                if (keep_it) {
+                    if (!from_settings) persist_changed = true;
+                    m_persist[cmd] = line;
+                }
+                spdlog::info("[FC5 cmd] {}", line);
+                continue;
+            }
+        }
+        {
+            // fishing, fish* (FarCry5Fishing.cpp; fishlog not saved): own block (nesting limit).
+            bool keep_it = false;
+            if (fc5::fishing::command(cmd, arg, fv, ls, keep_it)) {
                 if (keep_it) {
                     if (!from_settings) persist_changed = true;
                     m_persist[cmd] = line;
@@ -20820,6 +22984,47 @@ void FarCry5Stereo::poll_commands()
         }
         if (cmd == "firefastwait") { m_fire_fast_wait = std::clamp(arg.empty() ? 2 : std::atoi(arg.c_str()), 0, 6); continue; }   // test: updates between the swing and the shot
         if (cmd == "aimclean") { m_aim_clean = on; continue; }   // test: the aim march on the depth copied at the weapon pass's first draw
+        if (cmd == "ofxrmenu") {   // ofxrmenu on|off (saved, default on) | open | closed (the state set by hand): see FarCry5Stereo.h
+            if (arg == "open" || arg == "closed") {
+                ofxr_menu_set(arg == "open", "command");
+                continue;
+            }
+            if (arg == "cursor") {   // ofxrmenu cursor on|off (test, not saved): the game's SetCursorPos/ClipCursor held off too while OFXR's menu is open
+                std::istringstream t{ line };
+                std::string        w0, w1, w2;
+                t >> w0 >> w1 >> w2;
+                m_ofxr_hold_cursor           = w2 == "on" || w2 == "1";
+                Framework::s_fc5_hold_cursor = m_ofxr_menu_open.load() && m_ofxr_hold_cursor.load();
+                spdlog::info("[OFXRMenu] ofxrmenu cursor {}", m_ofxr_hold_cursor.load() ? "on (the game's SetCursorPos/ClipCursor held off while OFXR's menu is open)" : "off (the cursor left to OFXR)");
+                continue;
+            }
+            m_ofxr_menu_free = on;
+            if (!on) ofxr_menu_set(false, "ofxrmenu off");
+            if (!from_settings) persist_changed = true;
+            m_persist[cmd] = line;
+            spdlog::info("[OFXRMenu] ofxrmenu {}", on ? "on" : "off");
+            continue;
+        }
+        if (cmd == "glowfix") {   // glowfix on|off (saved, default on): lamp glows placed from the game camera, drawn for each eye (glows off their lamps)
+            m_light_glow_fix = on;
+            if (!from_settings) persist_changed = true;
+            m_persist[cmd] = line;
+            spdlog::info("[LightGlow] glowfix {}", on ? "on" : "off");
+            continue;
+        }
+        // waterguard and watercatch (FarCry5WaterGuard.cpp) removed 30 Nov (author: the catcher never caught the blink; research\2026-11-28_waterblink
+        // README.md "Round 11"): retired, an old settings line is dropped at the next save.
+        if (cmd == "waterguard" || cmd == "waterguardrefl" || cmd == "waterguarddark" || cmd == "waterguardratio") {
+            if (m_persist.erase(cmd) > 0 && !from_settings) persist_changed = true;
+            continue;
+        }
+        if (cmd == "giwater") {   // giwater on|off (saved, default on): the light grid's hidden-tile mask also gets the depth before the water (black blinking on the river)
+            m_gi_water = on;
+            if (!from_settings) persist_changed = true;
+            m_persist[cmd] = line;
+            spdlog::info("[GIWater] giwater {}", on ? "on" : "off");
+            continue;
+        }
         if (cmd == "gilayered") { m_gi_layered = on; spdlog::info("[GILayered] gilayered {}", on ? "on" : "off"); continue; }   // gilayered on|off (not saved, default on): the light grid's hidden-tile test in the eye's view (black squares)
         if (cmd == "firemoving") { m_fire_moving = on; continue; }   // saved
         if (cmd == "firemovingk") { m_fire_moving_k = std::clamp(arg.empty() ? 1.0f : fv, 0.0f, 4.0f); continue; }   // test: game updates of barrel turn allowed as aim error
@@ -21172,6 +23377,33 @@ void FarCry5Stereo::poll_commands()
             spdlog::info("[FC5 cmd] {} -> dlssfovea {}", line, fc5::dlss::fovea() > 0.0f ? fmt::format("{:.0f}% of each eye's view", fc5::dlss::fovea()) : std::string("off"));
             continue;
         }
+        if (cmd == "quadinset" || cmd == "quadinner" || cmd == "quadband" || cmd == "quadshow" || cmd == "quadcorner" || cmd == "quadskip" || cmd == "quadcull") {
+            // Tests for quadviews stage 2 (not saved): quadinset on|off (each eye's centre view, default on), quadinner S (its share
+            // of the eye's view, 0.40), quadband B (its feathered edge, a share of its half size, 0.10), quadshow 0|1 (tinted green).
+            if (cmd == "quadinset") m_quad_inset = on;
+            else if (cmd == "quadinner") m_quad_inner = std::clamp(fv, 0.15f, 0.9f);
+            else if (cmd == "quadband") m_quad_band = std::clamp(fv, 0.01f, 1.0f);
+            else if (cmd == "quadskip") m_quad_skip = std::clamp(int(fv), 0, 15);   // what the centre view calls leave out (scopeskip bits)
+            else if (cmd == "quadcull") m_quad_cull = on;   // the main view culled to the centre in its call
+            else if (cmd == "quadcorner") m_quad_corner_on = on;   // stage 3a: the centre view in a corner at the eye's pixel density (default on)
+            else m_quad_show = fv > 0.5f || on;
+            spdlog::info("[FC5 cmd] {} -> quadinset {}, quadinner {:.2f}, quadband {:.2f}, quadshow {}", line, m_quad_inset.load() ? "on" : "off", m_quad_inner.load(),
+                         m_quad_band.load(), m_quad_show.load() ? 1 : 0);
+            continue;
+        }
+        if (cmd == "quadviews" || cmd == "quadstat") {
+            // quadviews off|on (saved, default off; F11 Experimental; author 27 Nov 13:46Z): quad views, stage 1 so far: each stereo pair's
+            // two eye images go to the headset after both eye calls instead of inside them (research 2026-11-27_quadviews). quadstat: one
+            // [Quad] line. Rendering only: the view, aim, culling and firing are unchanged in stage 1.
+            if (cmd == "quadviews") {
+                m_quad_views = on;
+                if (on) { m_quad_broken = false; m_quad_fail_run = 0; }
+                spdlog::info("[FC5 cmd] {} -> quadviews {} (stage 1: the eyes sent after both eye calls)", line, on ? "on" : "off");
+            } else {
+                spdlog::info("[Quad] {}", quad_stat_line());
+            }
+            continue;
+        }
         if (cmd == "dlssfoveaouter") {
             // dlssfoveaouter native|quality|balanced|performance|ultraperformance|<scale> (saved, default native; author 12 Nov): the outer area's anti-aliasing at that share of the render
             // size, stretched into the eye image. The centre's level is DLSS's render scale (F11 "DLSS render scale", next start).
@@ -21377,6 +23609,9 @@ void FarCry5Stereo::poll_commands()
         else if (cmd == "taaskip") { m_taa_skip = on; spdlog::info("[TAA] taaskip {}", on ? "on" : "off"); }
         else if (cmd == "dlssjitgate") { m_dlss_jit_gate = on; spdlog::info("[DLSS] dlssjitgate {}", on ? "on" : "off"); }
         else if (cmd == "dlssoffres") { g_dlss_off_res = on; spdlog::info("[Res] dlssoffres {} (from the next start)", on ? "on" : "off"); }
+        // frameprofile on|off (saved, default on; Steam Frame tester 27 Nov): the Steam Frame controllers' own OpenXR binding (OpenXR.hpp
+        // s_frame_bindings, the layout SteamVR's Touch remap gave them); off: SteamVR remaps the Touch binding. Read at start.
+        else if (cmd == "frameprofile") { runtimes::OpenXR::s_fc5_frame_profile = on; spdlog::info("[VR] frameprofile {} (from the next start)", on ? "on" : "off"); }
             else if (cmd == "aimholdexit") m_aim_hold_exit = fv;
             else if (cmd == "pairbody") m_pair_body = on;
             else if (cmd == "tobii") {
@@ -21462,9 +23697,15 @@ void FarCry5Stereo::poll_commands()
                     }
                 }
             }
-            else if (cmd == "capture" || cmd == "capturein") {   // one branch (else-if nesting limit)
-                if (cmd == "capture") { if (m_capture_step == 0) m_capture_step = 1; }
-                else {   // capturein S: close the F11 menu, capture S seconds later (default 3)
+            else if (cmd == "capture" || cmd == "capturein" || cmd == "capwater" || cmd == "capwaterin" || cmd == "capwaterstride" || cmd == "capf6water") {   // one branch (else-if nesting limit)
+                // capwater / capwaterin S: the same capture of every water and reflection layer (FarCry5WaterDump.cpp); capwaterstride N
+                // (1-8, default 2): textures 1024 px wide or more saved every Nth texel; capf6water on|off: F6 also starts a capwater.
+                if (cmd == "capwaterstride") { m_capwater_stride = std::clamp(arg.empty() ? 2 : (int)fv, 1, 8); spdlog::info("[WaterDump] capwaterstride {}", m_capwater_stride.load()); }
+                else if (cmd == "capf6water") { m_cap_f6_water = on; spdlog::info("[WaterDump] capf6water {}", on ? "on" : "off"); }
+                else if (m_capture_step != 0 || m_capture_at.load() != 0) spdlog::info("[Capture] {}: a capture is already running or armed", cmd);
+                else if (cmd == "capture" || cmd == "capwater") { m_capture_water = cmd == "capwater"; m_capture_step = 1; }
+                else {   // capturein / capwaterin S: close the F11 menu, capture S seconds later (default 3)
+                    m_capture_water = cmd == "capwaterin";
                     const float s = std::clamp(fv > 0.0f ? fv : 3.0f, 0.5f, 30.0f);
                     m_capture_at  = std::chrono::steady_clock::now().time_since_epoch().count() + int64_t(s * 1e9f);
                     g_framework->set_draw_ui(false, false);
@@ -21624,6 +23865,7 @@ void FarCry5Stereo::poll_commands()
                 std::memset(m_upload_stat, 0, sizeof m_upload_stat);
             }
             else if (cmd == "fovmargin") m_fov_margin = std::clamp(fv, 0.0f, 10.0f);
+            else if (cmd == "glowhunt") m_glow_hunt = on;   // glowhunt on|off (default on, not saved): the 5 s [GlowHunt] draw census
             else if (cmd == "histslot") m_hist_by_slot = on;
             else if (cmd == "histout") m_hist_from_output = on;
             else if (cmd == "histshape") m_hist_key_shape = on;
@@ -21753,6 +23995,7 @@ void FarCry5Stereo::poll_commands()
         else if (cmd == "lakedata") m_lake_data = on;
         else if (cmd == "lakeview") m_lake_view = on;
         else if (cmd == "reflhist") m_refl_hist = on;
+        else if (cmd == "lakeearly") { m_lake_early = on; spdlog::info("[LakeEarly] lakeearly {}", on ? "on" : "off"); }
         else if (cmd == "fogtrace") m_fog_trace = arg.empty() ? 4 : (int)fv;
         else if (cmd == "foglate") m_fog_late = on;
         else if (cmd == "hist3dshape") m_hist3d_shape = on;
@@ -22646,6 +24889,10 @@ void FarCry5Stereo::on_post_present()
     }
 
     { fc5::hitch::Timer ht{ fc5::hitch::kPollCommands }; poll_commands(); }
+    if (m_psup_save.exchange(false)) {   // pistolsupport: a hold learnt from the game's two hands on a pistol, kept in the settings
+        m_persist["pistolsupportref"] = pistol_support_ref_line();
+        save_settings();
+    }
     {
         // bodyikcalibrate's clock and result, and bodyikintro's welcome after the first seconds of play (FarCry5BodyIkDraw.cpp).
         static auto vr_p = VR::get();
@@ -22669,15 +24916,23 @@ void FarCry5Stereo::on_post_present()
     // The next frame: even = left eye, odd = right eye.
     const int next = m_frame.load() + 1;
     vr->m_engine_frame_count = next;
-    vr->on_begin_rendering(next);
-    if (vr->get_runtime()->loaded) {
-        vr->update_hmd_state(next);
-        store_xr_views(next);
-        // The controllers' buttons, sticks and poses (xrSyncActions). Nothing else in Far Cry 5 drives
-        // this: without it the virtual gamepad, the F11 pointer and the hand poses stay dead.
-        if (vr->is_hmd_active()) {
-            vr->update_action_states();
-            update_virtual_pad();
+    // quadviews stage 1: the right eye's image waits for the pair's end (hk_frame); the next headset frame's wait, begin and poses
+    // come after its xrEndFrame there (quad_finish_submit), in the same order as here.
+    const bool quad_wait = (next & 1) == 0 && vr->fc5_submit_deferred();
+    if (quad_wait) {
+        m_quad_begin_frame   = next;
+        m_quad_right_present = now;
+    } else {
+        vr->on_begin_rendering(next);
+        if (vr->get_runtime()->loaded) {
+            vr->update_hmd_state(next);
+            store_xr_views(next);
+            // The controllers' buttons, sticks and poses (xrSyncActions). Nothing else in Far Cry 5 drives
+            // this: without it the virtual gamepad, the F11 pointer and the hand poses stay dead.
+            if (vr->is_hmd_active()) {
+                vr->update_action_states();
+                update_virtual_pad();
+            }
         }
     }
     vr->m_render_frame_count    = next;
@@ -22720,6 +24975,7 @@ void FarCry5Stereo::on_post_present()
         m_body_valid       = false;
         spdlog::info("[Motion] headset active: motion controls on");
     }
+    ofxr_menu_poll();   // ofxrmenu: OFXR's own menu key and Esc (FarCry5Stereo.h)
     if (hotkey(VK_F7)) {
         m_motion     = !m_motion.load();
         m_body_valid = false;
@@ -22761,6 +25017,11 @@ void FarCry5Stereo::on_post_present()
     if (now - m_last_stats > std::chrono::seconds(5)) {
         fc5::hitch::Timer ht{ fc5::hitch::kStats5s };
         m_last_stats = now;
+        if (m_lglow_vs_n.load(std::memory_order_relaxed) > 0) {   // glowfix round 3 (moved here in round 4: this block always runs)
+            const std::string lg = lglow_stats();
+            if (!lg.empty()) spdlog::info("[LightGlow] last 5 s: {}", lg);
+        }
+        if (m_glow_hunt.load(std::memory_order_relaxed)) glowhunt_report();   // glowhunt
         spdlog::info("[FC5 stats] presents={} frame={} views/frame={} rewritten/frame={} main={}x{} unmaps={} viewports={} hmd={} ref={} stereo={}", m_presents,
                      m_frame.load(), m_views_last_frame, m_modified_last_frame, m_main_w, m_main_h, m_unmaps_total, m_viewports_total, vr->is_hmd_active(), m_have_ref,
                      m_stereo_enabled.load());
@@ -23511,6 +25772,15 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                                  "cache, changes at the next game start. Too sharp shimmers on fine patterns (fences, gravel) or costs video memory. "
                                  "Distant ground now: {:+.1f}.", vb_now).c_str());
                 if (std::abs(vb_next - vb_now) > 0.01f) ImGui::TextColored(kAccent, "Restart the game to apply the distant ground's texture detail");
+                if (level >= 1) {
+                    bool cb = m_clamp_bias.load();
+                    if (ImGui::Checkbox("Sharpen clamped foliage / decal textures", &cb)) {
+                        m_clamp_bias = cb;
+                        keep("clampbias", cb ? "clampbias on" : "clampbias off");
+                        spdlog::info("[Samplers] F11 clampbias {}", cb ? "on" : "off");
+                    }
+                    hint("Also applies anisotropic filtering and texture mip bias to clamped 3D material samplers (foliage cards, decals) that already use anisotropy or negative LOD bias. Live, saved.");
+                }
             }
             if (level >= 2) {
                 section("Shadow smoothing");
@@ -23693,6 +25963,18 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
         // Author 13 Nov 19:24Z), so that section is gone.
         if (ImGui::CollapsingHeader("Loading popup")) fc5::loadpopup::draw_menu(m_ui_cmds, hint);   // loadpopup (FarCry5LoadPopup.cpp)
         if (ImGui::CollapsingHeader("Weapon tips popup")) fc5::firstgun::draw_menu(m_ui_cmds, hint);   // firstguntip (FarCry5FirstGun.cpp)
+        if (ImGui::CollapsingHeader("OFXR menu")) {   // ofxrmenu (FarCry5Stereo.h; author 30 Nov)
+            bool om = m_ofxr_menu_free.load();
+            if (ImGui::Checkbox("Free the mouse while OFXR's menu is open", &om)) m_ui_cmds += om ? "ofxrmenu on\n" : "ofxrmenu off\n";
+            ImGui::SameLine();
+            ImGui::TextDisabled("(menu key F%d, %s)", m_ofxr_menu_vk - VK_F1 + 1, m_ofxr_menu_open.load() ? "open now" : "closed");
+            bool hc = m_ofxr_hold_cursor.load();
+            if (ImGui::Checkbox("Test: also stop the game re-centring the cursor", &hc)) m_ui_cmds += hc ? "ofxrmenu cursor on\n" : "ofxrmenu cursor off\n";
+            hint("For testing (not saved). Off: OFXR handles the cursor itself. On: the 21F939FF behaviour, where the pointer drifted to a corner.");
+            hint("While OFXR's menu is open (its key, F10; Esc closes it), the cursor is free and the controllers drive that menu: right stick moves "
+                 "the pointer, right trigger clicks (hold to drag), left stick sends the arrow keys, A selects, B closes. The game gets no "
+                 "controller or mouse input meanwhile. Command ofxrmenu open|closed if the mod got out of step with OFXR.");
+        }
         // At every menu level since the F11 reorganisation (author 13 Nov 19:24Z).
         if (ImGui::CollapsingHeader("Menus, map and loading screens")) {
             v = m_menu_screen.load();
@@ -24641,6 +26923,13 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                     keep("smoothmotion", v ? "smoothmotion on" : "smoothmotion off");
                 }
                 hint("Walking and running glide smoothly instead of juddering. Your head's own movement isn't smoothed.");
+                v = m_stop_rock.load();
+                if (ImGui::Checkbox("Stopping: no rocking##stoprock", &v)) {
+                    bool saved = false;
+                    pivot_command("stoprock", v ? "on" : "off", saved);
+                    keep("stoprock", v ? "stoprock on" : "stoprock off");
+                }
+                hint("When you stop walking or running, the view stops where your body stops instead of running a few centimetres past it and rocking back.");
                 v = m_body_view.load();
                 if (ImGui::Checkbox("Body-based view##bodyview", &v)) {
                     bool saved = false;
@@ -24981,6 +27270,7 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
         // stickjump, footbuttons (FarCry5FootPad.cpp; author 11 Nov): the on-foot buttons.
         section("On foot: switches");
         fc5::footpad::draw_menu(m_ui_cmds, hint);
+        fc5::fishing::draw_menu(m_ui_cmds, hint);   // fishing (FarCry5Fishing.cpp; author 27 Nov)
         // menutabs (FarCry5Stereo.h; author 7 Nov 13:56): the triggers switch the game menus' tabs.
         section("Game menus and the map: switches");
         {
@@ -25061,6 +27351,14 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                              "little softer. A smaller centre saves a little more. The centre's DLSS level is Display > Rendering > DLSS render scale. Now: {}.",
                              fc5::dlss::fovea_status()).c_str());
             // Fix 5: no "Outer area level" any more (13 Nov: lower levels cost as much as native and blurred the view; dlssfoveaouter is a test)
+            // quadviews (author 27 Nov 20:10Z; research 2026-11-27_quadviews):
+            // next to dlssfovea, saved, default off; its tests (quadshow, quadcorner, quadinner, quadband, quadskip, quadcull) stay commands.
+            bool qv = m_quad_views.load();
+            if (ImGui::Checkbox("Quad views: a sharper centre for each eye (costs frames)##quadviews", &qv)) m_ui_cmds += qv ? "quadviews on\n" : "quadviews off\n";
+            hint(fmt::format("Experimental. The middle of each eye's view is drawn a second time at the eye's full sharpness and laid into the "
+                             "image. It costs frames on PCs whose processor is the limit: about 22 instead of 38 eye pairs a second on the "
+                             "builder's test PC (27 Nov). With a lower DLSS render scale the rest of the view is drawn smaller. Now: {}.",
+                             m_quad_broken ? "turned off for this run after failures" : m_quad_views.load() ? "on" : "off").c_str());
         }
         ImGui::EndChild();
         ImGui::EndTabItem();
@@ -25165,6 +27463,14 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
             ImGui::SameLine();
             if (ImGui::SmallButton("Log the lamps once")) fc5::locallights::dump_next();
             hint("Indoor lamps and their shadows show the same in both eyes.");
+            {
+                // glowfix (28 Nov, the author's stair and cage lamp shots): research\2026-11-28_lightglow\README.md
+                bool gf = m_light_glow_fix.load();
+                if (ImGui::Checkbox("Lamp glows sit on their lamps", &gf)) { m_light_glow_fix = gf; keep("glowfix", gf ? "glowfix on" : "glowfix off"); spdlog::info("[F11] glowfix {}", gf ? "on" : "off"); }
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%llu glow draws seen, %llu placed)", (unsigned long long)m_lglow_seen, (unsigned long long)m_lglow_swaps);
+                hint("The glow around bulbs and tube lights is drawn on the lamp itself. Off: the glows float below or beside their lamps. Command glowfix.");
+            }
             v = m_ao_exact.load();
             if (ImGui::Checkbox("Indoor shading in corners keeps building while you move", &v)) { m_ao_exact = v; keep("aoexact", v ? "aoexact on" : "aoexact off"); }
             ImGui::SameLine();
@@ -25271,6 +27577,12 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                 bool rv = m_reflections.load();
                 if (ImGui::Checkbox("Screen-space reflections on water", &rv)) set_reflections(rv, true);
                 hint("Sharp reflections on water and glossy floors. Costs about 5%.");
+            }
+            {
+                // giwater (28 Nov, the author's river capture): research\2026-11-28_waterblink\README.md
+                bool gw = m_gi_water.load();
+                if (ImGui::Checkbox("No black patches on river and lake beds", &gw)) { m_gi_water = gw; keep("giwater", gw ? "giwater on" : "giwater off"); spdlog::info("[F11] giwater {}", gw ? "on" : "off"); }
+                hint("The shade light under the water is kept up to date, so the bed seen through the water no longer blinks black. Command giwater.");
             }
             {
                 // ssrrough (7 Nov): 0 = the game's threshold.
@@ -25776,6 +28088,15 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                     }
                     hint("Machine pistols are held in one hand only.");
                 }
+                v = m_psup_on.load();
+                if (ImGui::Checkbox("Pistols: the left hand holds the grip as on the 1911 (only drawn: the gun follows your right hand alone)##pistolsupport", &v)) {
+                    m_psup_on = v;
+                    if (!v) m_psup = false;
+                    keep("pistolsupport", v ? "pistolsupport on" : "pistolsupport off");
+                }
+                hint("With a pistol or revolver in your right hand, press the left grip near your right hand: the left hand is drawn on the gun's grip as the game "
+                     "holds the 1911, until you let go. The gun keeps your right hand's angle. Off: the left grip on the fore-end turns a pistol toward the left hand "
+                     "as before. Command pistolsupport.");
                 v = m_two_hand_line.load();
                 if (ImGui::Checkbox("Two hands on a gun: the gun's own hand positions line up with your hands", &v)) {
                     m_two_hand_line = v;
@@ -26043,6 +28364,16 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
             if (const int64_t at = m_capture_at.load(); at != 0)
                 ImGui::TextDisabled("capture in %.1f s", std::max(0.0, double(at - std::chrono::steady_clock::now().time_since_epoch().count()) / 1e9));
             hint("For testing: press, then look where the brief shadows appear; they are captured a moment later.");
+            {
+                // capwater (28 Nov, black flicker on the water): research\2026-11-28_waterblink\README.md "capwater"
+                if (ImGui::Button("Capture the water and reflection layers now") && m_capture_step == 0 && m_capture_at.load() == 0) m_ui_cmds += "capwater\n";
+                hint("For testing: saves every water and reflection layer of both eyes, two pictures in a row (2-4 GB, a few seconds' stall).");
+                if (ImGui::Button("Capture the water and reflection layers in 3 s (closes this menu)") && m_capture_step == 0 && m_capture_at.load() == 0) m_ui_cmds += "capwaterin 3\n";
+                hint("For testing: press, then look at the water where it flickers; it is captured a moment later.");
+                bool fw = m_cap_f6_water.load();
+                if (ImGui::Checkbox("F6 also saves the water and reflection layers", &fw)) m_ui_cmds += fw ? "capf6water on\n" : "capf6water off\n";
+                hint("For testing: every F6 also saves the water and reflection layers (2-4 GB). Not saved.");
+            }
             if (ImGui::Button("Write the AFW record (last 1024 presents)")) afw_dump();
             hint("For testing: writes the AFW record to a file.");
             if (ImGui::Button("Log 300 game updates of the gun and the eyes' base")) m_gunq_log = 300;
@@ -26257,10 +28588,32 @@ void FarCry5Stereo::fog_late_check()
     if (names.find("CVolumetricFogProvider") == std::string::npos) return;
     std::lock_guard _{ m_fog_late_mtx };
     for (auto& fl : m_fog_late_list) {
-        if (!fl.done && !fl.sky && fl.frame == m_frame.load()) {   // a star dome copy is rewritten whoever read it first
+        if (!fl.done && !fl.sky && !fl.lake && fl.frame == m_frame.load()) {   // a star dome copy is rewritten whoever read it first; a lake copy is not a fog pass's (lakeearly: they were dropped here too)
             fl.done = true;
             m_fog_late_missed++;
         }
+    }
+}
+
+// lakeearly: a lake view or far water view of this frame came before this eye's camera. The frame's lake stays on the game camera:
+// lake buffers of it still waiting for a write-back at the camera keep the game's matrices, and the frame's later lake uploads
+// are left as the game made them (lakepixel's buffers over the eye's own screen excepted), so the lake meshes, far water, lake
+// data and lake normals of the frame all agree.
+void FarCry5Stereo::lake_early_note(int frame, const char* what)
+{
+    if (!m_lake_early.load()) return;
+    int dropped = 0;
+    {
+        std::lock_guard _{ m_fog_late_mtx };
+        for (auto& fl : m_fog_late_list) if (fl.lake && !fl.done && fl.frame == frame) { fl.done = true; ++dropped; }
+    }
+    m_lake_late_dropped += dropped;
+    if (m_lake_game_frame != frame) m_lake_early_frames++;
+    m_lake_game_frame = frame;
+    if (m_lake_early_log < 300) {
+        m_lake_early_log++;
+        spdlog::info("[LakeEarly] frame {} eye {}: {} before this eye's camera; the frame's lake stays on the game camera ({} waiting write-backs dropped; "
+                     "frames so far {}, later lake buffers kept {})", frame, frame & 1, what, dropped, m_lake_early_frames, m_lake_early_kept);
     }
 }
 
@@ -26309,6 +28662,10 @@ void FarCry5Stereo::lake_shared_note(int frame)
             u = std::max(u, c.y / -c.z);
         }
     }
+    // Add a small parallax margin for near water (inter-eye baseline cr) so lakeoverscan 1.00 does not clip close surfaces at the outer edges.
+    const double pad = std::min(0.06, 0.5 * glm::length(cr));
+    l -= pad; r += pad;
+    d -= pad * 0.5; u += pad * 0.5;
     std::memcpy(m_lake_shared_p, ms.repl[2], sizeof(m_lake_shared_p));   // the left eye's depth rows
     m_lake_shared_p[0] = float(2.0 / (r - l));
     m_lake_shared_p[2] = float((r + l) / (r - l));
@@ -26462,6 +28819,8 @@ bool FarCry5Stereo::pd_write_texture(ID3D11DeviceContext* ctx, ID3D11Resource* r
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS: ch = 4; break;
         case DXGI_FORMAT_R11G11B10_FLOAT: ch = 3; break;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS: ch = 4; break;   // capwater
+        case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_TYPELESS: ch = 2; break;               // capwater
         case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_TYPELESS: ch = 2; break;
         case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UNORM:
         case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT:
@@ -26472,13 +28831,19 @@ bool FarCry5Stereo::pd_write_texture(ID3D11DeviceContext* ctx, ID3D11Resource* r
         if (ch == 0) {
             spdlog::info("[PassDump] {}: format {} not handled", path, (int)d.Format);
         } else if (FILE* f = std::fopen(path.c_str(), "wb")) {
-            const int32_t hdr[4]{ 0x50354346, (int32_t)d.Width, (int32_t)d.Height, ch };
+            // capwater: textures 1024 px wide or more written every m_pd_stride-th texel (1 = all, as before).
+            const UINT    st_n = (m_pd_stride > 1 && d.Width >= 1024) ? UINT(m_pd_stride) : 1u;
+            // capwater (29 Nov): a 16-bit TYPELESS texture read through a UNORM view (shadow maps, UV textures) is UNORM data, not half floats.
+            const bool    un16 = m_pd_view_fmt == DXGI_FORMAT_R16_UNORM || m_pd_view_fmt == DXGI_FORMAT_D16_UNORM || m_pd_view_fmt == DXGI_FORMAT_R16G16_UNORM ||
+                                 m_pd_view_fmt == DXGI_FORMAT_R16G16B16A16_UNORM;
+            const UINT    ow = (d.Width + st_n - 1) / st_n, oh = (d.Height + st_n - 1) / st_n;
+            const int32_t hdr[4]{ 0x50354346, (int32_t)ow, (int32_t)oh, ch };
             std::fwrite(hdr, 4, 4, f);
-            std::vector<float> row(size_t(d.Width) * ch);
-            for (UINT y = 0; y < d.Height; ++y) {
+            std::vector<float> row(size_t(ow) * ch);
+            for (UINT y = 0; y < d.Height; y += st_n) {
                 const auto* src = static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch;
-                for (UINT x = 0; x < d.Width; ++x) {
-                    float* o = &row[size_t(x) * ch];
+                for (UINT x = 0; x < d.Width; x += st_n) {
+                    float* o = &row[size_t(x / st_n) * ch];
                     switch (d.Format) {
                     case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
                         for (int c = 0; c < 4; ++c) o[c] = src[x * 4 + c] / 255.0f;
@@ -26487,7 +28852,7 @@ bool FarCry5Stereo::pd_write_texture(ID3D11DeviceContext* ctx, ID3D11Resource* r
                         o[0] = src[x * 4 + 2] / 255.0f; o[1] = src[x * 4 + 1] / 255.0f; o[2] = src[x * 4] / 255.0f; o[3] = src[x * 4 + 3] / 255.0f;
                         break;
                     case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-                        for (int c = 0; c < 4; ++c) { uint16_t h; std::memcpy(&h, src + x * 8 + c * 2, 2); o[c] = glm::unpackHalf1x16(h); }
+                        for (int c = 0; c < 4; ++c) { uint16_t h; std::memcpy(&h, src + x * 8 + c * 2, 2); o[c] = un16 ? h / 65535.0f : glm::unpackHalf1x16(h); }
                         break;
                     case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS: {
                         uint32_t v; std::memcpy(&v, src + x * 4, 4);
@@ -26502,13 +28867,15 @@ bool FarCry5Stereo::pd_write_texture(ID3D11DeviceContext* ctx, ID3D11Resource* r
                     }
                     case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_TYPELESS: o[0] = src[x * 2] / 255.0f; o[1] = src[x * 2 + 1] / 255.0f; break;
                     case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_TYPELESS:
-                        for (int c = 0; c < 2; ++c) { uint16_t h; std::memcpy(&h, src + x * 4 + c * 2, 2); o[c] = glm::unpackHalf1x16(h); }
+                        for (int c = 0; c < 2; ++c) { uint16_t h; std::memcpy(&h, src + x * 4 + c * 2, 2); o[c] = un16 ? h / 65535.0f : glm::unpackHalf1x16(h); }
                         break;
                     case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_TYPELESS: o[0] = src[x] / 255.0f; break;
-                    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_TYPELESS: { uint16_t h; std::memcpy(&h, src + x * 2, 2); o[0] = glm::unpackHalf1x16(h); break; }
+                    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_TYPELESS: { uint16_t h; std::memcpy(&h, src + x * 2, 2); o[0] = un16 ? h / 65535.0f : glm::unpackHalf1x16(h); break; }
                     case DXGI_FORMAT_R16_UNORM: { uint16_t h; std::memcpy(&h, src + x * 2, 2); o[0] = h / 65535.0f; break; }
                     case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: { uint32_t v; std::memcpy(&v, src + x * 4, 4); o[0] = (v & 0xFFFFFF) / 16777215.0f; break; }
                     case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: std::memcpy(o, src + x * 8, 4); break;
+                    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS: std::memcpy(o, src + x * 16, 16); break;   // capwater
+                    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_TYPELESS: std::memcpy(o, src + x * 8, 8); break;                 // capwater
                     default: std::memcpy(o, src + x * 4, 4); break;
                     }
                 }
@@ -26516,7 +28883,7 @@ bool FarCry5Stereo::pd_write_texture(ID3D11DeviceContext* ctx, ID3D11Resource* r
             }
             std::fclose(f);
             ok = true;
-            spdlog::info("[PassDump] {} {}x{} format {} ({} channels)", path, d.Width, d.Height, (int)d.Format, ch);
+            spdlog::info("[PassDump] {} {}x{} format {} ({} channels){}", path, d.Width, d.Height, (int)d.Format, ch, st_n > 1 ? fmt::format(", every {}th texel: {}x{}", st_n, ow, oh) : std::string{});
         }
         call_orig<void>(m_unmap_hook, 15, ctx, st, 0);
     }
@@ -26572,12 +28939,14 @@ void FarCry5Stereo::pd_dispatch(ID3D11DeviceContext* ctx, bool after)
     const int span = m_pd_temporal ? (m_pd_temporal_right ? 4 : 3) : 2;
     if (frame > m_pd_frame0 + span) {
         m_pd_state = 0;
+        if (m_pd_water && !m_capture_water) pdw_end();   // a capwater capture's own end (capture_tick) restores it: the next pair keeps the stride
         spdlog::info("[PassDump] {} done (frames {} and {})", m_pd_tag, m_pd_frame0, m_pd_frame0 + 1);
         return;
     }
     if (frame > m_pd_frame0 + span - 1 || !m_cur_cs) return;
     if (m_pd_temporal && ((frame & 1) != (m_pd_temporal_right ? 1 : 0))) return;
     const char* eye = m_pd_temporal ? (frame <= m_pd_frame0 + 1 ? "L" : "R") : ((frame & 1) ? "R" : "L");
+    if (m_pd_water) { pd_water(ctx, after, frame, eye); return; }   // capwater: every water and reflection pass (FarCry5WaterDump.cpp)
     std::string hash;
     std::vector<std::tuple<std::string, int, UINT>> res;
     std::vector<std::pair<std::string, UINT>>       cbs;
@@ -27336,29 +29705,44 @@ void FarCry5Stereo::capture_tick()
         m_pd_temporal       = temporal;
         m_pd_temporal_right = right;
         m_pd_tag            = tag;
-        m_pd_specs.assign(std::begin(kSpecs), std::end(kSpecs));
+        m_pd_water          = m_capture_water;   // capwater: every water and reflection pass instead of the shadow list
+        if (m_capture_water) m_pd_specs.clear();
+        else m_pd_specs.assign(std::begin(kSpecs), std::end(kSpecs));
         m_pd_state          = 1;
     };
     if (m_pd_state.load() != 0) return;   // a dump is running
-    const std::string base = fmt::format("cap_{}", m_capture_n);
+    const char*       pre  = m_capture_water ? "capw" : "cap";
+    const std::string base = fmt::format("{}_{}", pre, m_capture_n);
     switch (m_capture_step) {
     case 1:
+        if (m_capture_water && !pdw_begin()) { m_capture_step = 0; m_capture_water = false; return; }
         m_capture_n++;
-        start(fmt::format("cap_{}", m_capture_n), false, false);
+        start(fmt::format("{}_{}", pre, m_capture_n), false, false);
         m_pd_snap      = true;   // the eye pictures with the dump's first pair (pd_dispatch arms snappair there)
         m_capture_step = 2;
-        spdlog::info("[Capture] cap_{}: both eyes...", m_capture_n);
+        spdlog::info("[Capture] {}_{}: both eyes{}...", pre, m_capture_n, m_capture_water ? " (water and reflection layers)" : "");
         break;
     case 2:
         if (m_pd_snap.load() || m_snap_pair.load() != 0) return;   // the picture pair is still being saved
         m_capture_step = 3;
         break;
-    case 3: start(base + "t", true, false); m_capture_step = 4; break;
+    case 3:
+        // capwater: the next pair, both eyes again ("n"), to compare two pictures in a row (a flicker shows in one, not the other).
+        if (m_capture_water) { start(base + "n", false, false); m_capture_step = 5; break; }
+        start(base + "t", true, false); m_capture_step = 4; break;
     case 4: start(base + "r", true, true); m_capture_step = 5; break;
     default:
         m_capture_step = 0;
         m_pd_snap      = false;
         capture_buzz(0.25f);   // a longer pulse: saved
+        if (m_capture_water) {
+            spdlog::info("[Capture] {} done: fc5vr_probes/pd_{}_*.f32 (this pair) and pd_{}n_*.f32 (the next pair), {:.2f} GB, and the snapshot pair "
+                         "taken with pd_{}_L; pass order in the [WaterDump] lines; read with tools\\waterdump\\wd_sheet.py",
+                         base, base, base, m_pdw_bytes / 1073741824.0, base);
+            pdw_end();
+            m_capture_water = false;
+            break;
+        }
         spdlog::info("[Capture] {} done: fc5vr_probes/pd_{}*_*.f32 and the snapshot pair taken with pd_{}_L (its frame is in the [Probe SNAPSHOT] lines)", base, base, base);
         break;
     }

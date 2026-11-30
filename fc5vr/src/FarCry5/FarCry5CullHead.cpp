@@ -513,6 +513,17 @@ namespace
         s.t0 = now;
     }
 
+    // quadviews (set_centre): the centre view's culling, render thread only.
+    struct Centre
+    {
+        bool      on{ false };
+        glm::mat4 view{ 1.0f };
+        glm::vec3 dirs[16]{};
+        int       n{ 0 };
+        uint64_t  calls{ 0 };
+        float     narrowed_max{ 0.0f };
+    } g_centre;
+
     uintptr_t hk_derive(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
     {
         const uintptr_t ret  = reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -587,6 +598,18 @@ namespace
         const auto  age    = std::chrono::steady_clock::now() - up.t;
         const float age_ms = std::chrono::duration<float, std::milli>(age).count();
         const bool  main_v = cam == g_main_cam;
+        if (g_centre.on && main_v && ok && mode == 1) {
+            // quadviews (quadcull): a centre view's call: the main view culled from that eye, side planes fitted to the centre.
+            const uintptr_t rc = g_hook.call<uintptr_t>(a, b, c, d);
+            s.planes += repose(cam, g_centre.view, true);
+            Frame fr{};
+            float opened = 0.0f, narrowed = 0.0f;
+            if (read_frame(cam, fr)) widen(fr, g_centre.dirs, g_centre.n, kMarginDeg, opened, false, true, &narrowed);
+            g_centre.calls++;
+            g_centre.narrowed_max = std::max(g_centre.narrowed_max, narrowed);
+            tick_log();
+            return rc;
+        }
         int         how    = kDriven;
         float       snap_rad = 0.0f;
         if (ok && mode == 1) {
@@ -856,6 +879,20 @@ void on_main_upload(const glm::mat4& game_view, const glm::mat4& eye_view, int f
         g_turned[(frame & 1) ^ 1] = 0.0f;
         other.rate_deg = other.turn_deg = 0.0f;
         for (auto& v : other.dirs) v.x = -v.x;
+    }
+}
+
+void set_centre(bool on, const glm::mat4& eye_view, const glm::vec3* dirs, int n)
+{
+    g_centre.on = on && dirs && n > 0;
+    if (!g_centre.on) return;
+    g_centre.view = eye_view;
+    g_centre.n    = std::min(n, 16);
+    for (int i = 0; i < g_centre.n; ++i) g_centre.dirs[i] = dirs[i];
+    static uint64_t told = 0;
+    if (g_centre.calls >= told + 3000) {
+        told = g_centre.calls;
+        spdlog::info("[CullHead] quadcull: {} centre view calls culled to the centre so far, side planes closed in up to {:.1f} deg", g_centre.calls, g_centre.narrowed_max);
     }
 }
 

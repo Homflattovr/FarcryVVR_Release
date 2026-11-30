@@ -56,6 +56,7 @@
 #include "FarCry5Stereo.h"
 #include "FarCry5Reload.h"
 #include "FarCry5Gesture.h"
+#include "FarCry5GameWeapon.h"
 
 #include <spdlog/spdlog.h>
 
@@ -205,7 +206,8 @@ void FarCry5Stereo::empty_hands_frame()
     const float out_s    = std::chrono::duration<float>(now - e.off_sig_t).count();
     const bool  reload   = gun_still_busy(true);
     const bool  off_align_sw = m_off_align.load();
-    const bool  free_hand = !m_unarmed && !m_mo.slung && !m_mo.bow && m_mo.other_valid && !m_two_hand.load() && on_foot && !throwing && wsig != 0;
+    const bool  free_hand = !m_unarmed && !m_mo.slung && !m_mo.bow && m_mo.other_valid && !m_two_hand.load() && on_foot && !throwing && wsig != 0 &&
+                            m_frame.load() - m_psup_drawn_frame.load() > 2;   // pistolsupport: the left glove drawn on the pistol's grip is not free
     const bool  off_on   = free_hand && (off_mode != 0 || off_align_sw);
     if (off_on != e.off_active)
         spdlog::info("[Motion] offhandstill: {}", off_on ? (off_align_sw ? "a weapon in hand, the other hand free: its palm at the grip pose on its controller (offhandalign)"
@@ -254,6 +256,73 @@ void FarCry5Stereo::empty_hands_frame()
 }
 
 bool FarCry5Stereo::off_hand_active() const { return m_ehs && m_ehs->off_active; }
+bool FarCry5Stereo::off_hand_calm() const { return m_ehs && m_ehs->off_calm; }
+
+// pistolsupport (FarCry5Stereo.h): a handgun by the game's data (class 1: pistols, revolvers), right-handed play.
+bool FarCry5Stereo::pistol_support_gun(uint32_t sig) const
+{
+    if (sig == 0 || !m_psup_on.load() || m_left_handed.load()) return false;
+    const auto* w = fc5::gameweapon::info(sig);
+    return w && w->cls == 1 && !fc5::gameweapon::bare_hands(sig);
+}
+
+// pistolsupport: one draw of the game's own two hands on a handgun (palms: rest pose -> game camera axes; centres in the game camera's
+// space), standing calm. Its left hand on the grip (within 9 cm of the right) is learnt: its palm's turn and its centre in the weapon palm's
+// axes, a running mean over 90 frames that starts again if a draw strays from it (an animation); a 1911's replaces any other pistol's.
+void FarCry5Stereo::pistol_support_learn(uint32_t sig, const glm::quat& qw, const glm::vec3& cw, const glm::quat& qs, const glm::vec3& cs)
+{
+    const int fr = m_frame.load();
+    if (fr == m_psup_learn_frame) return;   // once a frame (both eyes, every piece of the glove)
+    m_psup_learn_frame = fr;
+    if (glm::length(cs - cw) > 0.09f) return;
+    const bool      is1911 = sig == 24417u || sig == 26043u;
+    const glm::quat qi     = glm::inverse(qw);
+    glm::quat       q      = glm::normalize(qi * qs);
+    const glm::vec3 t      = glm::mat3_cast(qi) * (cs - cw);
+    if (!std::isfinite(q.w + q.x + q.y + q.z + t.x + t.y + t.z)) return;
+    std::lock_guard _{ m_psup_mtx };
+    const bool ref1911 = m_psup_ref.sig == 24417u || m_psup_ref.sig == 26043u;
+    if (m_psup_ref.ok && (ref1911 || !is1911)) return;   // learnt already (only a 1911 replaces another pistol's)
+    auto& a = m_psup_acc;
+    if (m_psup_acc_n > 0 && glm::dot(a.q, q) < 0.0f) q = -q;
+    const bool strays = m_psup_acc_n > 0 && (angle_deg(a.q, q) > 12.0f || glm::length(a.t - t) > 0.025f);
+    if (a.sig != sig || m_psup_acc_n == 0 || strays) {
+        a            = PsupRef{ false, sig, q, t };
+        m_psup_acc_n = 1;
+        return;
+    }
+    const float w = 1.0f / float(++m_psup_acc_n);
+    a.q           = glm::normalize(glm::slerp(a.q, q, w));
+    a.t           = glm::mix(a.t, t, w);
+    if (m_psup_acc_n >= 90) {
+        const uint32_t was = m_psup_ref.ok ? m_psup_ref.sig : 0u;
+        m_psup_ref         = PsupRef{ true, sig, a.q, a.t };
+        m_psup_acc         = PsupRef{};
+        m_psup_acc_n       = 0;
+        m_psup_save        = true;
+        spdlog::info("[Motion] pistolsupport: the left hand's hold on a pistol's grip learnt from the game's weapon {} ({}): {:.1f} cm from the right hand, "
+                     "turned {:.1f} deg from its palm; saved as pistolsupportref",
+                     sig, was ? fmt::format("replaces weapon {}'s", was) : std::string{ "the first" }, 100.0f * glm::length(m_psup_ref.t),
+                     angle_deg(glm::quat{ 1.0f, 0.0f, 0.0f, 0.0f }, m_psup_ref.q));
+    }
+}
+
+// pistolsupport: where the support palm goes (game camera axes) for the weapon palm as the game draws it now.
+bool FarCry5Stereo::pistol_support_target(const glm::quat& qw, const glm::vec3& cw, glm::quat& qs, glm::vec3& cs)
+{
+    std::lock_guard _{ m_psup_mtx };
+    if (!m_psup_ref.ok) return false;
+    qs = glm::normalize(qw * m_psup_ref.q);
+    cs = cw + glm::mat3_cast(qw) * m_psup_ref.t;
+    return true;
+}
+
+std::string FarCry5Stereo::pistol_support_ref_line()
+{
+    std::lock_guard _{ m_psup_mtx };
+    const auto& r = m_psup_ref;
+    return fmt::format("pistolsupportref {} {:.5f} {:.5f} {:.5f} {:.5f} {:.5f} {:.5f} {:.5f}", r.sig, r.q.w, r.q.x, r.q.y, r.q.z, r.t.x, r.t.y, r.t.z);
+}
 
 // The free hand's turn this frame, from its palm h (game camera's axes, the game's pose): once per frame, so every mesh of that
 // hand (a glove piece and the bare skin under it) turns the same.
@@ -394,10 +463,50 @@ glm::quat FarCry5Stereo::empty_hand_turn(int side, const glm::quat& h, const glm
 // emptyhandgrip w x y z | default, emptyhandpose yaw pitch roll (all saved), emptyhandlearn, emptyhandpalmlog N.
 bool FarCry5Stereo::empty_hands_command(const std::string& cmd, const std::string& arg, std::istringstream& ls, bool from_settings, bool& persist_changed)
 {
-    if (cmd.rfind("emptyhand", 0) != 0 && cmd.rfind("offhand", 0) != 0) return false;
+    if (cmd.rfind("emptyhand", 0) != 0 && cmd.rfind("offhand", 0) != 0 && cmd.rfind("pistol", 0) != 0) return false;
     const bool  on = arg == "on" || arg == "1" || arg == "true";
     const float fv = arg.empty() ? 0.0f : std::strtof(arg.c_str(), nullptr);
-    if (cmd == "offhandstill") {
+    if (cmd == "pistolsupport") {   // pistolsupport on|off (saved, default on)
+        m_psup_on      = on;
+        if (!on) m_psup = false;
+        m_persist[cmd] = on ? "pistolsupport on" : "pistolsupport off";
+        if (!from_settings) persist_changed = true;
+        spdlog::info("[Motion] pistolsupport {}", on ? "on: with a handgun, the left grip near the right hand puts the left hand on its grip (drawn only, the gun follows the right hand)"
+                                                     : "off: a handgun's left grip near its fore-end holds it in two hands as before (the gun turned toward the left hand)");
+    } else if (cmd == "pistolgripdist") {   // pistolgripdist m (saved, default 0.20)
+        m_psup_dist    = std::clamp(fv, 0.05f, 0.50f);
+        m_persist[cmd] = fmt::format("pistolgripdist {:.2f}", m_psup_dist.load());
+        if (!from_settings) persist_changed = true;
+    } else if (cmd == "pistolsupportref") {   // pistolsupportref sig w x y z x y z (saved when learnt) | relearn
+        if (arg == "relearn") {
+            {
+                std::lock_guard _{ m_psup_mtx };
+                m_psup_ref   = PsupRef{};
+                m_psup_acc   = PsupRef{};
+                m_psup_acc_n = 0;
+            }
+            m_persist.erase(cmd);
+            if (!from_settings) persist_changed = true;
+            spdlog::info("[Motion] pistolsupportref: learnt again from the next pistol the game holds in two hands (a 1911 best)");
+            return true;
+        }
+        float v[7]{};
+        for (float& x : v) ls >> x;
+        glm::quat q{ v[0], v[1], v[2], v[3] };
+        const glm::vec3 t{ v[4], v[5], v[6] };
+        const uint32_t  sig = uint32_t(std::strtoul(arg.c_str(), nullptr, 10));
+        if (!(glm::length(q) > 0.5f) || !std::isfinite(t.x + t.y + t.z) || glm::length(t) > 0.15f) {
+            spdlog::info("[Motion] pistolsupportref: '{}' not taken (sig w x y z x y z)", arg);
+            return true;
+        }
+        {
+            std::lock_guard _{ m_psup_mtx };
+            m_psup_ref = PsupRef{ true, sig, glm::normalize(q), t };
+        }
+        m_persist[cmd] = pistol_support_ref_line();
+        if (!from_settings) persist_changed = true;
+        spdlog::info("[Motion] pistolsupportref: the left hand's hold on a pistol's grip from weapon {} ({:.1f} cm from the right hand)", sig, 100.0f * glm::length(t));
+    } else if (cmd == "offhandstill") {
         m_off_still    = arg == "always" ? 2 : on ? 1 : 0;
         m_persist[cmd] = arg == "always" ? "offhandstill always" : on ? "offhandstill on" : "offhandstill off";
         if (!from_settings) persist_changed = true;

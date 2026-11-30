@@ -45,7 +45,8 @@ namespace fc5::padglyph
             bool    keys{ true };
             Veh     veh{ Veh::Foot };
             bool    swapped{ false };
-            int     foot{ 0 };   // FrameIn::foot: 1 footbuttons (left X = LB), 2 stickjump (right stick down = B)
+            int     foot{ 0 };   // FrameIn::foot: 1 footbuttons (left X = LB), 2 stickjump (right stick down = B); 4 FrameIn::fish_lt (the left trigger reels);
+                                 // 8 FrameIn::fish_move (the fight's right stick: move the controller)
             bool operator==(const Layout& o) const { return mode == o.mode && letters == o.letters && keys == o.keys && veh == o.veh && swapped == o.swapped && foot == o.foot; }
         };
 
@@ -132,6 +133,9 @@ namespace fc5::padglyph
                 return trig_layout && sw ? Icon::TrigR : Icon::TrigL;
             case Pad::RB: return v == Veh::Menu ? Icon::TrigR : Icon::LGripB;   // menutabs: the right trigger is the tab to the right
             case Pad::LT:
+                // fishing (author 28 Nov: the reel prompt showed the right grip):
+                // with a rod in the hands and fishreeltrigger on, the left trigger is the game's LT (the reel).
+                if (v == Veh::Foot && (foot & 4)) return Icon::TrigL;
                 if (v == Veh::CarButtons) return Icon::FaceX;    // brake on X
                 if (v == Veh::Menu) return Icon::GripL;          // menutabs: the map zooms out on the left grip
                 return trig_layout && sw ? Icon::GripL : Icon::GripR;
@@ -140,7 +144,11 @@ namespace fc5::padglyph
                 if (v == Veh::Menu) return Icon::GripR;          // menutabs: the map zooms in on the right grip
                 return trig_layout && sw ? Icon::TrigL : Icon::TrigR;
             case Pad::LS: return Icon::StickL;
-            case Pad::RS: return Icon::StickR;
+            case Pad::RS:
+                // fishing (author 30 Nov showed the right stick; the mod sends that stick from where the rod points, so the
+                // prompt shows a controller to move around).
+                if (v == Veh::Foot && (foot & 8)) return Icon::MoveCtrl;
+                return Icon::StickR;
             case Pad::LSPress: return Icon::StickLPress;
             case Pad::RSPress: return Icon::StickRPress;
             case Pad::DPad: return Icon::LGripStick;
@@ -475,7 +483,7 @@ namespace fc5::padglyph
         }
         g_veh_now     = int(v);
         g_swapped_now = in.swapped && v != Veh::Foot;
-        g_foot_now    = !in.flat && v == Veh::Foot ? in.foot : 0;   // footbuttons, stickjump: on foot only
+        g_foot_now    = !in.flat && v == Veh::Foot ? (in.foot | (in.fish_lt ? 4 : 0) | (in.fish_move ? 8 : 0)) : 0;   // footbuttons, stickjump, the fishing reel: on foot only
         const std::string prof = in.profile ? in.profile : "";
         g_letters_now = int(prof.find("index_controller") != std::string::npos ? Letters::Index : Letters::Touch);
 

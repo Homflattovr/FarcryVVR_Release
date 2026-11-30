@@ -8,6 +8,8 @@ cutscenes.
 
 **[Download version 1.0.6](https://github.com/Homflattovr/FarcryVVR_Release/releases/latest)** (the `FC5VR_v1.0.6.zip` file)
 
+Testers: [1.1 nightly](https://github.com/Homflattovr/FarcryVVR_Release/releases/tag/v1.1-nightly) (a pre-release, mostly not tried in the headset yet).
+
 **Support this project**: https://ko-fi.com/homard47885
 
 > **Strongly recommended: Virtual Desktop with its OpenXR runtime (VDXR).** The mod is built and tested on

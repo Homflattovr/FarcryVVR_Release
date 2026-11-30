@@ -850,8 +850,25 @@ std::optional<std::reference_wrapper<XrCompositionLayerQuad>> OverlayComponent::
     const float adjusted_size_meters = size_meters * scale_factor;
 
     // Compute the new dimensions in meters.
-    const auto meters_w = (float)ui_swapchain.width / (float)ui_swapchain.height * adjusted_size_meters;
-    const auto meters_h = adjusted_size_meters;
+    auto meters_w = (float)ui_swapchain.width / (float)ui_swapchain.height * adjusted_size_meters;
+    auto meters_h = adjusted_size_meters;
+
+    // Far Cry 5 (menuminview, VR.hpp): the F11 panel at least that share of the headset's view high, whatever its size and distance
+    // settings (the controller pointer below maps onto this size too).
+    if (g_framework->is_ui_layer_shown() && meters_h > 0.0f) {
+        const float d    = m_parent->m_framework_distance->value();
+        const float need = VR::fc5_menu_min_size(vr->m_openxr->get_pipeline_state().stage_views, d, true);
+        if (need > meters_h) {
+            static float logged_h = 0.0f;
+            if (std::abs(need - logged_h) > 0.05f) {
+                spdlog::info("[Menu] menuminview: the F11 panel at {:.2f} m drawn {:.2f} m high, not {:.2f} m (at least {:.0f}% of the headset's view)",
+                             d, need, meters_h, 100.0f * VR::s_fc5_menu_min_share.load());
+                logged_h = need;
+            }
+            meters_w *= need / meters_h;
+            meters_h = need;
+        }
+    }
 
     layer.size = {meters_w, meters_h};
 

@@ -25,6 +25,66 @@ std::shared_ptr<VR>& VR::get() {
     return inst;
 }
 
+// Far Cry 5 (xrsystemwait, 27 Nov: a Pico 4 Ultra player on Virtual Desktop got a flat game for the whole session): VDXR (and the
+// Oculus runtime) answer xrGetSystem with XR_ERROR_FORM_FACTOR_UNAVAILABLE while no headset is connected (Virtual Desktop not
+// streaming yet, Link off, the headset asleep). The OpenXR spec says to ask again later; the framework asked once, at the first
+// present, and VR never started. Every 2 s (on the present thread, where the first try ran) xrGetSystem is asked again on the
+// kept instance; once the headset answers, OpenXR starts as at a normal start: a new instance, session, input and swapchains, and
+// the config values on_config_load gives a loaded runtime.
+void VR::fc5_wait_for_headset() {
+    if (!m_fc5_xr_wait || get_runtime()->loaded) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_fc5_xr_wait_last < std::chrono::seconds(2)) {
+        return;
+    }
+    m_fc5_xr_wait_last = now;
+    std::scoped_lock _{m_openvr_mtx};
+    if (!m_openxr || m_openxr->instance == XR_NULL_HANDLE) {
+        m_fc5_xr_wait = false;
+        return;
+    }
+    XrSystemGetInfo gi{XR_TYPE_SYSTEM_GET_INFO};
+    gi.formFactor        = m_openxr->form_factor;
+    XrSystemId     sys   = XR_NULL_SYSTEM_ID;
+    const XrResult r     = xrGetSystem(m_openxr->instance, &gi, &sys);
+    const double   waited = std::chrono::duration<double>(now - m_fc5_xr_wait_since).count();
+    if (r == XR_ERROR_FORM_FACTOR_UNAVAILABLE) {
+        if (++m_fc5_xr_wait_tries % 15 == 0) {
+            spdlog::info("[VR] xrsystemwait: still no headset after {:.0f} s (Virtual Desktop streaming? Link on? the headset awake?)", waited);
+        }
+        return;
+    }
+    m_fc5_xr_wait = false;
+    if (r != XR_SUCCESS) {
+        spdlog::error("[VR] xrsystemwait: xrGetSystem now answers {}: VR stays off this run", m_openxr->get_result_string(r));
+        return;
+    }
+    spdlog::info("[VR] xrsystemwait: the headset answered after {:.0f} s: starting VR", waited);
+    xrDestroyInstance(m_openxr->instance);   // the waiting instance; initialize_openxr makes the session's own
+    m_openxr->instance = XR_NULL_HANDLE;
+    m_controllers.clear();
+    m_controllers_set.clear();
+    initialize_openxr();
+    if (!m_openxr->loaded) {
+        spdlog::error("[VR] xrsystemwait: OpenXR did not start after the headset answered: {}", m_openxr->error.value_or("no reason given"));
+        return;
+    }
+    // The rest of on_initialize_d3d_thread and on_config_load for a loaded runtime.
+    if (const auto hw = utility::get_registry_dword(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", "HwSchMode")) {
+        m_has_hw_scheduling = *hw == 2;
+    }
+    m_init_finished            = true;
+    m_openxr->resolution_scale = m_resolution_scale->value();
+    initialize_openxr_swapchains();
+    *(int*)&get_runtime()->custom_stage = m_sync_interval->value();
+    get_runtime()->m_horizontal_fov_scale = m_horizontal_fov_scale->value();
+    get_runtime()->m_vertical_fov_scale   = m_vertical_fov_scale->value();
+    get_runtime()->m_extended_fov_range   = m_extended_fov_rage->value();
+    get_runtime()->m_flat_screen_distance = m_flat_screen_distance->value();
+}
+
 // Called when the mod is initialized
 std::optional<std::string> VR::on_initialize_d3d_thread() try {
     auto openvr_error = initialize_openvr();
@@ -331,6 +391,15 @@ std::optional<std::string> VR::initialize_openxr() {
                 m_openxr->enabled_extensions.insert(XR_KHR_VISIBILITY_MASK_EXTENSION_NAME);
             }
             spdlog::info("[VR] hidden-area mesh (XR_KHR_visibility_mask): {}", has_visibility_mask ? "yes" : "no");
+            // frameprofile (Far Cry 5): the Steam Frame controllers' own interaction profile (OpenXR.hpp s_frame_bindings), when offered.
+            const bool has_frame = std::any_of(ext_props.begin(), ext_props.end(), [](const XrExtensionProperties& p) {
+                return std::string_view{p.extensionName} == runtimes::OpenXR::kFrameExtension;
+            });
+            if (has_frame && runtimes::OpenXR::s_fc5_frame_profile) {
+                extensions.push_back(runtimes::OpenXR::kFrameExtension);
+                m_openxr->enabled_extensions.insert(runtimes::OpenXR::kFrameExtension);
+            }
+            spdlog::info("[VR] Steam Frame controller profile (XR_VALVE_frame_controller_interaction): {}", !has_frame ? "not offered" : runtimes::OpenXR::s_fc5_frame_profile ? "yes" : "offered, not used (frameprofile off)");
         }
 
         XrInstanceCreateInfo instance_create_info{XR_TYPE_INSTANCE_CREATE_INFO};
@@ -372,6 +441,15 @@ std::optional<std::string> VR::initialize_openxr() {
         if (result != XR_SUCCESS) {
             m_openxr->error = "Could not create openxr system: " + m_openxr->get_result_string(result);
             spdlog::error("[VR] {}", m_openxr->error.value());
+            // Far Cry 5 (xrsystemwait): no headset yet. The instance is kept and asked again from on_present (fc5_wait_for_headset).
+            if (result == XR_ERROR_FORM_FACTOR_UNAVAILABLE && !m_fc5_xr_wait) {
+                m_fc5_xr_wait       = true;
+                m_fc5_xr_wait_tries = 0;
+                m_fc5_xr_wait_since = m_fc5_xr_wait_last = std::chrono::steady_clock::now();
+                fc5_boot_step("OpenXR: waiting for the headset");
+                spdlog::warn("[VR] xrsystemwait: the OpenXR runtime has no headset yet (not connected, not streaming, or asleep): asking again "
+                             "every 2 s; VR starts as soon as it answers");
+            }
 
             return std::nullopt;
         }
@@ -936,6 +1014,7 @@ void VR::on_present() {
     auto runtime = get_runtime();
 
     if (!get_runtime()->loaded) {
+        fc5_wait_for_headset();   // xrsystemwait: the headset was not there at the start
         return;
     }
 
@@ -1030,6 +1109,27 @@ void VR::on_present() {
         runtime->needs_pose_update = true;
         m_submitted = false;
     }
+}
+
+// Far Cry 5 quadviews stage 1: the eye images kept by the pair's presents go to the swapchains, then xrEndFrame, as on_present does
+// for an undeferred right eye. 0 = no headset frame ended here, 1 = ended, 2 = ended but xrEndFrame failed.
+int VR::fc5_finish_deferred_submit() {
+    std::scoped_lock _{m_openvr_mtx};
+    auto runtime = get_runtime();
+    if (!runtime->loaded) {
+        return 0;
+    }
+    m_submitted = false;
+    const bool ended = m_d3d11.fc5_finish_deferred(this);
+    const bool ok    = m_submitted;
+    if (ended && (m_submitted || runtime->needs_pose_update)) {
+        if (m_submitted) {
+            m_overlay_component.on_post_compositor_submit();
+        }
+        runtime->needs_pose_update = true;
+        m_submitted = false;
+    }
+    return !ended ? 0 : ok ? 1 : 2;
 }
 
 void VR::on_post_present() {

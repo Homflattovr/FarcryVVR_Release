@@ -1188,6 +1188,7 @@ std::optional<std::string> OpenXR::initialize_actions(const std::string& json_st
 
                 if (this->action_set.action_map.contains(map_it.action_name)) {
                     for (const auto& controller : s_supported_controllers) {
+                        if (controller == kFrameProfile) continue;   // frameprofile: its own table (s_frame_bindings) below
                         if (attempt_add_binding(controller, { this->action_set.action_map[map_it.action_name], p })) {
                             this->hands[index].profiles[controller].path_map[map_it.action_name] = p;
                         }
@@ -1199,6 +1200,43 @@ std::optional<std::string> OpenXR::initialize_actions(const std::string& json_st
                 }
             }
         }
+    }
+
+    // frameprofile (Far Cry 5): the Steam Frame controllers' own binding (OpenXR.hpp s_frame_bindings), when the runtime offered
+    // XR_VALVE_frame_controller_interaction and it was enabled (VR.cpp). Each path is suggested on its own, as for the other profiles,
+    // and kept where the runtime accepts it.
+    if (this->enabled_extensions.contains(kFrameExtension)) {
+        int kept = 0, refused = 0;
+        for (const auto& b : s_frame_bindings) {
+            if (!this->action_set.action_map.contains(b.action_name)) {
+                ++refused;
+                spdlog::info("[VR] frameprofile: no action {} for {}", b.action_name, b.interaction_path_name);
+                continue;
+            }
+            for (auto i = 0; i < 2; ++i) {
+                auto       hand_string = b.interaction_path_name;
+                const auto star        = hand_string.find('*');
+                auto       index       = i;
+                if (star != std::string::npos) {
+                    hand_string.replace(star, 1, i == VRRuntime::Hand::LEFT ? "left" : "right");
+                } else {
+                    if (i == 1) break;
+                    index = hand_string.find("/left/") != std::string::npos ? VRRuntime::Hand::LEFT : VRRuntime::Hand::RIGHT;
+                }
+                XrPath p{XR_NULL_PATH};
+                if (xrStringToPath(this->instance, hand_string.c_str(), &p) != XR_SUCCESS || p == XR_NULL_PATH) {
+                    ++refused;
+                    continue;
+                }
+                if (attempt_add_binding(kFrameProfile, { this->action_set.action_map[b.action_name], p })) {
+                    this->hands[index].profiles[kFrameProfile].path_map[b.action_name] = p;
+                    ++kept;
+                } else {
+                    ++refused;
+                }
+            }
+        }
+        spdlog::info("[VR] frameprofile: Steam Frame controller binding suggested ({} paths kept, {} refused)", kept, refused);
     }
 
     if (!has_pose_action) {
@@ -2065,9 +2103,10 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                     l_quad_layers[i].pose.position = {flat_screen[3][0], flat_screen[3][1], flat_screen[3][2]};
                 }
 
-                // Set size (2m wide, maintain aspect ratio)
+                // Set size (2m wide, maintain aspect ratio; Far Cry 5 menuminview, VR.hpp: wider when too small a share of the view)
                 float aspect_ratio = (float)swapchain.width / (float)swapchain.height;
-                l_quad_layers[i].size = {2.0f, 2.0f / aspect_ratio};
+                const float quad_w = std::max(2.0f, VR::fc5_menu_min_size(current_pipeline->stage_views, m_flat_screen_distance, false));
+                l_quad_layers[i].size = {quad_w, quad_w / aspect_ratio};
 
                 layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&l_quad_layers[i]));
             }

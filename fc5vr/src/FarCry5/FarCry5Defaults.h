@@ -60,6 +60,9 @@
 // 17 Nov (hotfix 1.0.2, author 07:48Z): no scopecal,
 // scopeglassat, scopezoom or sightcal lines shipped any more; each gun learns its fitted optic, and sightoptic (FarCry5Sight.cpp) keeps
 // the learnt data with the optic it was learnt on.
+// 30 Nov (release 1.1 nightly, author 13:14Z): menulevel 1 (F11 opens at Advanced, was 2 = Debug), gputime off (a test log every 5 s), framelock auto
+// (even frame pacing), clampbias on (sharper clamped foliage and decal textures), and his learnt pistolsupportref (the support
+// hand on a 1911's grip, learnt from the game's own two-handed pistol hold, the same for every player).
 namespace fc5 {
 inline constexpr const char* kReleaseSettings = R"FC5VR(
 # Far Cry 5 VR settings: the same commands as fc5vr_cmd.txt, replayed at start (edited by the mod).
@@ -89,6 +92,7 @@ cinematics 3d
 cinesteer on
 cinesteerstart 41
 cinesteertime 1.5
+clampbias on
 contactleaf 1.00
 contactshadows on
 cullnarrow off
@@ -116,10 +120,10 @@ fovexact on
 fovmargin 0
 fovnarrow 1.00
 framedouble on
-framelock off
+framelock auto
 gesturebuzz on
 gestureshoulder 0.18 0.25 0.13
-gputime on
+gputime off
 grippitch -5.0
 groundfollow off
 gunanchor on
@@ -161,7 +165,7 @@ meleeswing off
 meleeweapons auto
 menufade 0.48
 menufastback on
-menulevel 2
+menulevel 1
 menuproj on
 menuscreen on
 mipbias -0.5
@@ -176,6 +180,7 @@ pairjumps on
 perfdlss12 on
 perfdlss12thread on
 perfdrawflags on
+pistolsupportref 24417 0.47761 -0.38899 -0.78372 0.07978 -0.00220 -0.01364 -0.02273
 postclean on
 queryvisible on
 recenterscreens on

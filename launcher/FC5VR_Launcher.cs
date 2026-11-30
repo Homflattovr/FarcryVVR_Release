@@ -56,6 +56,9 @@ static class Launcher
         new Headset("Meta Quest Pro", "questpro", 1800, 1920, "Virtual Desktop, Quest Link / Air Link or Steam Link.", VDXR, Link, SteamVR),
         new Headset("Pico 4 / 4 Ultra", "pico4", 2160, 2160, "Virtual Desktop, Pico Connect or SteamVR.", VDXR, Pico, SteamVR),
         new Headset("Valve Index", "index", 2016, 2240, "SteamVR.", SteamVR),
+        // Steam Frame (27 Nov, a tester's "headset other" run): 2160x2160 panels; SteamVR picks its own size (3036x3036 on an RTX 5080).
+        // A square size is rendered a little less tall by the mod (noeyesquare), and its controllers get their own binding (frameprofile).
+        new Headset("Valve Steam Frame", "steamframe", 2160, 2160, "Steam Link from this PC into SteamVR (SteamVR set as the OpenXR runtime).", SteamVR),
         new Headset("HTC Vive Pro 2", "vivepro2", 2448, 2448, "SteamVR.", SteamVR),
         new Headset("HP Reverb G2", "reverbg2", 2160, 2160, "SteamVR, or Windows Mixed Reality on Windows versions that still have it.", WMR, SteamVR),
         new Headset("Bigscreen Beyond", "beyond", 2560, 2560, "SteamVR.", SteamVR),
@@ -184,10 +187,10 @@ static class Launcher
         } catch { }
     }
 
-    // Rendering: fc5vr_settings.txt "render stereo|afw" (F11 Display "Rendering", F8). No line: AFW, the mod's start mode.
+    // Rendering: fc5vr_settings.txt "render stereo|afw" (F11 Display "Rendering"). No line: Stereo, matching FarCry5Defaults.h.
     public static bool ReadStereo()
     {
-        bool stereo = false;
+        bool stereo = true;
         try {
             if (File.Exists(SettingsFile))
                 foreach (var raw in File.ReadAllLines(SettingsFile)) {
@@ -386,6 +389,7 @@ static class Launcher
             new GameOption("RenderProfile", "DynamicResolutionEnabled", "0", "Dynamic resolution: Off"),
             new GameOption("VideoModeProfileWindow", "hdr", "0", "HDR: Off"),
             new GameOption("ProfileSpecificGameProfile", "HelpCrosshair", "0", "Crosshair (Interface > Reticle): Off"),
+            new GameOption("ProfileSpecificGameProfile", "MouseInvert_y", "0", "Invert mouse Y axis (Controls > Mouse): Off"),
         };
     }
 
@@ -612,6 +616,42 @@ static class Launcher
         } catch { return null; }
     }
 
+    // The protected Windows folder (Program Files, Program Files (x86), Windows) a path lies in, or null.
+    public static string ProtectedRoot(string path)
+    {
+        try {
+            var full = Path.GetFullPath(path).TrimEnd('\\') + "\\";
+            var roots = new List<string>();
+            foreach (var r in new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                                      Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                                      Environment.GetEnvironmentVariable("ProgramW6432"),
+                                      Environment.GetFolderPath(Environment.SpecialFolder.Windows) })
+                if (!string.IsNullOrEmpty(r) && !roots.Contains(r)) roots.Add(r);
+            foreach (var r in roots)
+                if (full.StartsWith(Path.GetFullPath(r).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return r;
+        } catch { }
+        return null;
+    }
+
+    // Whether a file can be made in a folder (a temporary one, deleted when closed).
+    public static bool FolderWritable(string dir)
+    {
+        try {
+            using (new FileStream(Path.Combine(dir, "fc5vr_writetest_" + Process.GetCurrentProcess().Id + ".tmp"), FileMode.CreateNew,
+                                  FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose)) { }
+            return true;
+        } catch { return false; }
+    }
+
+    // Whether this launcher runs as administrator (then it can write anywhere, and the game it starts too).
+    public static bool Elevated()
+    {
+        try {
+            using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        } catch { return false; }
+    }
+
     public static bool ViGEmBusInstalled()
     {
         try {
@@ -781,6 +821,30 @@ static class Launcher
                       "nvngx_dlss.dll (the DLSS runtime) is not in bin: VR starts, but DLSS cannot run. Copy it again from the release zip into bin, next to FarCry5.exe." + nested);
         } else files.Set(CheckState.Pass, "dxgi.dll, openxr_loader.dll and nvngx_dlss.dll next to FarCry5.exe",
                          "The mod (dxgi.dll), the OpenXR loader and the DLSS runtime are in " + Dir + ", next to FarCry5.exe." + nested);
+
+        // 1b. The game folder's place (author 30 Nov: a check that the game is not in a protected folder). Under Program
+        // Files or Windows only administrators may write, so the mod cannot save fc5vr_settings.txt or fc5vr_log.txt in bin: F11
+        // changes are lost at each start and a report has no log. Steam's own folder there is usually writable (Steam opens it to
+        // users), so the folder is also tried with a temporary file; an elevated launcher can write anywhere, so then the place alone counts.
+        var pf = new InstallCheck("Install folder");
+        all.Add(pf);
+        var root = ProtectedRoot(Dir);
+        if (root == null) pf.Set(CheckState.Pass, "not in a protected folder",
+                                 "The game is in " + Dir + ", outside Program Files and Windows: the mod can save its settings and log there.");
+        else if (!Elevated() && FolderWritable(Dir))
+            pf.Set(CheckState.Pass, "in " + root + ", but the mod can write there",
+                   "The game is in " + Dir + ", inside " + root + ", a folder Windows protects. Your account can write in the game's bin folder " +
+                   "(Steam usually allows it), so the mod can save its settings and log. If F11 changes are lost at the next start anyway, " +
+                   "move the game out of " + root + " (Steam: Properties > Installed Files > Move install folder).");
+        else
+            pf.Set(CheckState.Warn, "in a protected folder (" + root + "): settings and logs may not be saved",
+                   "The game is in " + Dir + ", inside " + root + ". Windows lets only administrators write there, so the mod cannot save its F11 " +
+                   "settings (fc5vr_settings.txt) or its log in bin: your F11 changes are lost at each start, and a report has no log.\n\n" +
+                   "Move the game to a folder outside " + root + ", for example D:\\Games or C:\\Games:\n" +
+                   "- Steam: Settings > Storage, add a library folder outside " + root + ", then Far Cry 5 > Properties > Installed Files > Move install folder.\n" +
+                   "- Ubisoft Connect: close it, move the Far Cry 5 folder, then in Ubisoft Connect Far Cry 5 > Properties > Locate installed game.\n" +
+                   "Then copy the mod's files into the new bin folder if they are missing, and start FC5VR_Launcher.exe from there." +
+                   (Elevated() ? "\n\nThis launcher runs as administrator, so it could not test whether the game itself can write there." : ""));
 
         // 2. The system's OpenXR runtime.
         var rt = new InstallCheck("OpenXR runtime");
@@ -1179,7 +1243,7 @@ class LauncherForm : Form
             var c = check;
             var badge = new Label {
                 Text = c.State == Launcher.CheckState.Pass ? "PASS" : c.State == Launcher.CheckState.Warn ? "WARN" : "FAIL",
-                AutoSize = false, Size = loaded ? new Size(Px(44), Px(18)) : new Size(44, 18), TextAlign = ContentAlignment.MiddleCenter, Margin = new Padding(0, 3, 8, 0),
+                AutoSize = false, Size = loaded ? new Size(Px(52), Px(18)) : new Size(52, 18), TextAlign = ContentAlignment.MiddleCenter, Margin = new Padding(0, 3, 8, 0),
                 Font = new Font(Font.FontFamily, 7.5f, FontStyle.Bold),
                 BackColor = c.State == Launcher.CheckState.Pass ? PassColor : c.State == Launcher.CheckState.Warn ? WarnColor : FailColor,
                 ForeColor = c.State == Launcher.CheckState.Warn ? Color.Black : Color.White,
@@ -1279,6 +1343,7 @@ class LauncherForm : Form
         upscaler.SelectedIndex = installed ? (select >= 0 ? select : Launcher.ReadUpscaler()) : 0;
         upscaler.Enabled = installed;
         fsrButton.Text = installed ? "Remove FSR" : "Add FSR...";
+        if (loaded) FitCombo(upscaler, 0, Px(190));
         upscalerInfo.Links.Clear();
         if (installed) {
             upscalerInfo.Text = "FSR uses the DLSS settings above, so choosing it ticks DLSS. The render scale drives FSR, the DLSS model does nothing. " +
@@ -1392,6 +1457,34 @@ class LauncherForm : Form
         t.RowCount++;
     }
 
+    // Lists as wide as their longest entry at the window's DPI (author 27 Nov: at 200 % "Meta Qu", "Pimax Cryst", "Ster" were
+    // cut, the widths set in the constructor did not grow with the font). The headset list shows 8 rows and scrolls.
+    void FitCombos()
+    {
+        FitCombo(render, 0, Px(300));
+        FitCombo(scale, 0, Px(300));
+        FitCombo(dlssMode, 0, Px(300));
+        FitCombo(upscaler, 0, Px(190));   // the Add FSR button beside it; its long FFX entry shows in the open list
+        FitCombo(cutscenes, 0, Px(300));
+        FitCombo(headset, 8, Px(300));
+    }
+
+    // c as wide as its longest entry (arrow and margins included) up to maxW, its open list as wide as the entry; rows > 0: at most
+    // that many rows, then a scroll bar.
+    void FitCombo(ComboBox c, int rows, int maxW)
+    {
+        int text = 0;
+        foreach (var item in c.Items) text = Math.Max(text, TextRenderer.MeasureText(c.GetItemText(item), c.Font).Width);
+        int w = text + SystemInformation.VerticalScrollBarWidth + Px(14);
+        c.Width = Math.Max(c.Width, Math.Min(w, maxW));
+        c.DropDownWidth = Math.Max(c.DropDownWidth, Math.Max(c.Width, w));
+        if (rows > 0 && c.Items.Count > rows) {
+            c.IntegralHeight = false;
+            c.MaxDropDownItems = rows;
+            c.DropDownHeight = c.ItemHeight * rows + 2;
+        }
+    }
+
     // Pixels at the window's DPI for a size given at 96 DPI (the controls made in the constructor are scaled by the form itself).
     int Px(int v)
     {
@@ -1412,6 +1505,7 @@ class LauncherForm : Form
     {
         base.OnLoad(e);   // DPI scaling of the controls happens here
         loaded = true;
+        FitCombos();
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
         int frameW = Width - ClientSize.Width, frameH = Height - ClientSize.Height;
         int side = LabelColumnWidth() + table.Padding.Horizontal + SystemInformation.VerticalScrollBarWidth;
@@ -1452,11 +1546,11 @@ class LauncherForm : Form
             }
             // Inside the box: its padding and border, the badge column, a little room.
             int boxW = wide ? chkW - Px(18) : col0 + setW;
-            checkTextWidth = Math.Max(Px(150), boxW - Px(16) - Px(52) - Px(14));
-            checkList.ColumnStyles[0].Width = Px(52);
+            checkTextWidth = Math.Max(Px(150), boxW - Px(16) - Px(60) - Px(14));
+            checkList.ColumnStyles[0].Width = Px(60);
             checkList.ColumnStyles[1].Width = checkTextWidth;
             foreach (var l in checkLabels) l.MaximumSize = new Size(checkTextWidth, 0);
-            checkHint.MaximumSize = new Size(checkTextWidth + Px(52), 0);
+            checkHint.MaximumSize = new Size(checkTextWidth + Px(60), 0);
             foreach (var l in infoLabels) l.MaximumSize = new Size(setW, 0);
             table.ResumeLayout(true);
         } finally { laying = false; }
@@ -1499,7 +1593,7 @@ class LauncherForm : Form
         bool isVr = vr.Checked;
         scale.Enabled = isVr;
         headset.Enabled = isVr;
-        modeInfo.Text = isVr ? "Stereo 3D in the headset with motion controls. F11 in game opens the mod's menu."
+        modeInfo.Text = isVr ? "Stereo 3D in the headset with motion controls. The start, menus and loading screens show on a flat screen in the dark; the 3D world starts once you are in the game (Continue or Load). F11 in game opens the mod's menu."
                              : "The game runs on the monitor without the mod (as if it was not installed).";
         int w, h;
         bool measured;
@@ -1578,8 +1672,9 @@ class LauncherForm : Form
         var watch = new Thread(delegate() {
             bool found;
             uint code;
-            GameWatch.WaitForGame(out found, out code);
-            try { BeginInvoke(new Action(delegate { GameClosed(started, found, code); })); } catch { }
+            List<GameWatch.Run> runs;
+            GameWatch.WaitForGame(out found, out code, out runs);
+            try { BeginInvoke(new Action(delegate { GameClosed(started, found, code, runs); })); } catch { }
         });
         watch.IsBackground = true;
         watch.Start();
@@ -1607,7 +1702,7 @@ class LauncherForm : Form
         return true;
     }
 
-    void GameClosed(DateTime started, bool found, uint code)
+    void GameClosed(DateTime started, bool found, uint code, List<GameWatch.Run> runs)
     {
         var bin = Launcher.GameDir;
         var log = Report.LogPath(bin);
@@ -1627,6 +1722,19 @@ class LauncherForm : Form
             // A log older than this run is the last run's: its steps say nothing about this one.
             bool logNew = File.Exists(log) && File.GetLastWriteTime(log) >= started;
             var step = logNew ? Report.LastBootStep(log) : null;
+            // The game ran from another folder (27 Nov report: Ubisoft Connect restarts the copy it has registered).
+            var other = runs.Find(r => !Report.SameGame(r.Path, bin));
+            // Only the short first start ran: it hands over to Steam / Ubisoft Connect, which never started the game again.
+            bool noRelaunch = runs.Count == 1 && runs[0].Seconds < 30 && code < 0xC0000000u;
+            if (other != null)
+                why.AppendLine("The game ran from " + Path.GetDirectoryName(other.Path) + ", not from this folder (" + bin + "), so the mod was not in it. " +
+                               "Ubisoft Connect starts the copy it has installed: install the mod in that bin folder, or in Ubisoft Connect use " +
+                               "Far Cry 5 > Properties > Locate installed game on this folder.");
+            else if (noRelaunch && logNew)
+                why.AppendLine("Only the game's short first start ran (" + runs[0].Seconds.ToString("0.0", CultureInfo.InvariantCulture) + " s, it hands over to " +
+                               (Launcher.FromSteam || bin.ToLowerInvariant().Contains(@"\steamapps\") ? "Steam and " : "") + "Ubisoft Connect), and the game was not started " +
+                               "again within 2 minutes. Look at Ubisoft Connect on the desktop: it may be waiting for you to sign in, for an update, or for a cloud save choice. " +
+                               "Once it is ready, press Play again.");
             if (!Launcher.ModDllPresent()) why.AppendLine("VR did not start: " + Launcher.ModDllMissing);
             else if (!logNew) why.AppendLine("VR did not start: the mod wrote no log in this run, so it did not load (dxgi.dll is in bin: another program may have kept it out).");
             else why.AppendLine("VR did not start" + (step != null ? ": the last start step in the log was " + step : " (no start steps in the log).") );
@@ -1637,7 +1745,8 @@ class LauncherForm : Form
                                "testers' PCs: turn them off and try again (Install checks > OpenXR layers shows how).");
         }
         var exitInfo = "Last game run: " + (found ? string.Format(CultureInfo.InvariantCulture, "exit code 0x{0:X8}", code) : "the game was not seen running") +
-                       ", Play at " + started.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + (vrRan ? ", VR ran" : ", VR did not start");
+                       ", Play at " + started.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + (vrRan ? ", VR ran" : ", VR did not start") +
+                       "\r\nGame processes after Play: " + GameWatch.Describe(runs);
         WindowState = FormWindowState.Normal;
         Activate();
         var title = vrRan ? "Far Cry 5 crashed" : "Far Cry 5 closed during start / VR did not start";

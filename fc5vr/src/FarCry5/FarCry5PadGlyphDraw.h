@@ -36,6 +36,7 @@ namespace fc5::padglyph
         LGripRight,
         StickRUp,     // right stick pushed up / down (stickjump: jump, crouch)
         StickRDown,
+        MoveCtrl,     // fishing (fishmoveglyph): move the controller around (the fight's right stick comes from the rod's direction)
         Count
     };
 

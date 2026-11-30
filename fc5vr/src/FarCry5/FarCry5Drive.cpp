@@ -436,7 +436,7 @@ namespace fc5::drive
         } else {
             C = glm::vec3{ 0.0f, -o.stick_down, -o.stick_fwd };
         }
-        float wheel_r = wheel_r, bars_w = bars_w;
+        float wheel_r = o.wheel_r, bars_w = o.bars_w;
         // drivehandsmodel: the vehicle's own control (set_model). From the game's hands: eased onto while no hand holds it, kept while one
         // does. From the vehicle's own bone (vehcontrol): on it at once, and with it while a hand holds it too (each holding hand's angle is
         // read about its own anchor, below).

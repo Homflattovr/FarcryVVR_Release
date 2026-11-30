@@ -241,6 +241,9 @@ constexpr RequiredGameOption kRequiredGameOptions[] = {
     { "RenderProfile", "DynamicResolutionEnabled", "0", false },
     { "VideoModeProfileWindow", "hdr", "0", false },
     { "ProfileSpecificGameProfile", "HelpCrosshair", "0", true },   // Interface > Reticle off
+    // Controls > Mouse > Invert Y axis off (tester 29 Nov: with it on, every mouse send that steers the game's aim pitch
+    // moved it the other way, so the pitch ran to the game's limit and stayed there; the trigger only fired with the gun at that limit)
+    { "ProfileSpecificGameProfile", "MouseInvert_y", "0", false },
 };
 
 struct GameOptNote {
@@ -668,11 +671,11 @@ BOOL APIENTRY DllMain( HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpRese
         fc5::crash::install_early(hModule);
         // The game's own options the mod needs, before the game's thread goes on (gamerprofile.xml; logged by the init thread).
         EnforceGameOptionsAtLoad();
-//        do {
-//            Sleep(250);
-//        } while (!IsDebuggerPresent());
-//        DisableThreadLibraryCalls(hModule);
-        CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)InitThread, NULL, 0, NULL);
+        DisableThreadLibraryCalls(hModule);
+        if (HANDLE hThread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)InitThread, hModule, 0, NULL)) {
+            CloseHandle(hThread);
+        }
+        break;
     case DLL_THREAD_ATTACH:
     case DLL_THREAD_DETACH:
         break;

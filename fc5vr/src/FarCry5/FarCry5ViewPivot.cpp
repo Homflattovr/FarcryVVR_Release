@@ -22,6 +22,10 @@
 //    body only (the offset turned with the head is added after it) and quick on starts and stops; smoothquick S (test, 0.025 s).
 //  - bodyview on|off (default on, saved; F11 Comfort > Smooth motion "Body-based view"; author 29 Oct 13:49): viewpivot, viewroot, viewrootsmooth, rootsteady and walkbob in one switch.
 //    Those five stay as test commands, no longer saved or in F11; viewpivotlag and walkbob's bob test knobs are retired.
+//  - stoprock on|off (default on, saved; F11 Comfort > Smooth motion "Stopping: no rocking"; author 30 Nov, headset: the view rocks
+//    back and forth a little right when he stops walking): the predicted body root no further ahead of its newest sample than the game
+//    camera has moved since that sample's update (stop_rock_root), and smoothmotion put back on its input when the input slows under
+//    half its pace while it stands ahead (motion_smooth). One [Motion] stoprock line per 5 s when either held anything back.
 //  - viewjumpcm N (log only, saved, default 4, 0 = off; 29 Oct, author): [ViewJump] lines for
 //    pairs whose eyes' base steps off a steady motion or whose horizon tilts (view_jump_note).
 //  - smoothlog N (test; sprint view jumps 13 Nov): N pictures of smoothmotion on foot, one [Motion] smoothlog line each: the wall and
@@ -63,6 +67,7 @@ bool FarCry5Stereo::pivot_command(const std::string& cmd, const std::string& arg
     if (cmd == "viewrootsmooth") { m_vr_smooth = on; return true; }
     if (cmd == "rootsteady") { m_root_steady = on; return true; }
     if (cmd == "smoothmotion") { m_smooth_motion = on; persist = true; return true; }   // smoothmotion on|off (saved)
+    if (cmd == "stoprock") { m_stop_rock = on; persist = true; return true; }   // stoprock on|off (saved)
     if (cmd == "smoothtau") { m_smooth_tau = std::clamp(float(std::atof(arg.c_str())), 0.01f, 0.5f); return true; }   // smoothtau S (test)
     if (cmd == "smoothquick") { m_smooth_quick = std::clamp(float(std::atof(arg.c_str())), 0.005f, 0.5f); return true; }   // smoothquick S (test)
     if (cmd == "aimease") { m_aim_ease_ms = std::clamp(std::atoi(arg.c_str()), 0, 1500); persist = true; return true; }   // aimease ms (saved)
@@ -179,6 +184,7 @@ glm::vec3 FarCry5Stereo::view_pivot_shift(int frame, const glm::vec3& cam)
             const glm::vec3 v    = (m_body_root - m_body_root_prev) / float(rf - pf);   // per frame
             glm::vec3       root = m_body_root + v * float(pair - rf);
             root_steady_at(float(pair), root);   // rootsteady: from the last three
+            stop_rock_root(pair, cam, root, true);   // stoprock: not past where the camera says the body is
             const float     hy   = m_pivot_head_yaw;
             const glm::vec2 f{ -std::sin(hy), std::cos(hy) }, r{ std::cos(hy), std::sin(hy) };
             hd                   = m_vr_ref_fwd * f + m_vr_ref_right * r;   // the camera's offset from the body, on the head's heading
@@ -225,6 +231,7 @@ glm::vec3 FarCry5Stereo::view_pivot_shift(int frame, const glm::vec3& cam)
         const glm::vec3 v    = (m_body_root - m_body_root_prev) / float(rf - pf);
         glm::vec3       root = m_body_root + v * float(pair - rf);
         root_steady_at(float(pair), root);
+        stop_rock_root(pair, cam, root, false);
         const glm::vec2 rel = glm::vec2{ cam } + (applied ? glm::vec2{ m_pivot_shift } : glm::vec2{ 0.0f }) - glm::vec2{ root };
         if (m_vr_rel_ok && dt < 0.5f) m_vr_step_max = std::max(m_vr_step_max, glm::length(rel - m_vr_prev_rel));
         m_vr_prev_rel = rel;
@@ -263,6 +270,37 @@ bool FarCry5Stereo::root_steady_at(float at, glm::vec3& out) const
     return true;
 }
 
+// stoprock: the root predicted for this pair (viewroot / rootsteady) is held, across the ground, no further ahead of its newest sample
+// than the game camera has itself moved since that sample's update along the same way. The root is seen one pair late and is moved on
+// by its pace; the camera is this frame's, so when the player stops it has stopped already while the pace still carries the root on
+// (14 Nov captures: up to 9 cm past where the body stood, then back). The camera's offset from the root is taken at the root's own
+// update (m_body_root_camoff); while the aim turns over 3 deg in the pair the camera swings about the neck: not used then. Only ever
+// pulls the prediction back toward the newest sample, never past it. True when it held something back.
+bool FarCry5Stereo::stop_rock_root(int pair, const glm::vec3& cam, glm::vec3& root, bool count)
+{
+    if (count) m_sr_root_cut = 0.0f;
+    if (!m_stop_rock.load() || !m_body_root_camoff_ok || m_body_root_frame < 0 || pair <= m_body_root_frame) return false;
+    float ya = 0.0f, yb = 0.0f;
+    if (!pivot_aim_at(pair, ya) || !pivot_aim_at(m_body_root_frame, yb)) return false;
+    if (std::abs(std::remainder(ya - yb, glm::two_pi<float>())) > glm::radians(3.0f)) return false;
+    const glm::vec2 ahead{ root.x - m_body_root.x, root.y - m_body_root.y };
+    const float     len = glm::length(ahead);
+    if (len < 1e-4f) return false;
+    const glm::vec2 d   = ahead / len;
+    const glm::vec2 was = glm::vec2{ m_body_root } + glm::vec2{ m_body_root_camoff };   // the camera at the root's update
+    const float     lim = std::max(0.0f, glm::dot(glm::vec2{ cam } - was, d));
+    if (len <= lim) return false;
+    const glm::vec2 held = glm::vec2{ m_body_root } + d * lim;
+    root.x = held.x;
+    root.y = held.y;
+    if (count) {
+        m_sr_root_cut = len - lim;
+        m_sr_root_n++;
+        m_sr_root_max = std::max(m_sr_root_max, len - lim);
+    }
+    return true;
+}
+
 // smoothmotion: the eyes' base z (on foot: the body-based position and walkbob's height) through an alpha-beta tracker, once per
 // picture, its time step the headset's display time between pictures (the pose sample's; the wall clock if there is none). The
 // prediction moves on by the pace times that step; the gain pulls it onto z over smoothtau and corrects the pace, so a steady pace
@@ -294,10 +332,10 @@ glm::vec3 FarCry5Stereo::motion_smooth(int frame, const glm::vec3& base)
         if (m_ms_trace.load() <= 0) return;
         m_ms_trace--;
         spdlog::info("[Motion] smoothlog pair {} wall {:.2f} disp {:.2f} ms{} | z {:.4f} {:.4f} {:.4f} | out {:.4f} {:.4f} {:.4f} | v {:.3f} {:.3f} {:.3f} | err {:.4f} {:.4f} {:.4f} {} | "
-                     "cam {:.4f} {:.4f} {:.4f} | root {:.4f} {:.4f} {:.4f} f {} {} {} | head {:.4f} {:.4f} | bob {:+.4f} | vr {:.2f}",
+                     "cam {:.4f} {:.4f} {:.4f} | root {:.4f} {:.4f} {:.4f} f {} {} {} | head {:.4f} {:.4f} | bob {:+.4f} | vr {:.2f} | sr {:.4f} {:.4f}",
                      pair, wall * 1000.0f, dt * 1000.0f, disp ? "" : " (wall)", z.x, z.y, z.z, out.x, out.y, out.z, m_ms_v.x, m_ms_v.y, m_ms_v.z, tr_err.x, tr_err.y, tr_err.z, tr_what,
                      m_mo.cam.x, m_mo.cam.y, m_mo.cam.z, m_body_root.x, m_body_root.y, m_body_root.z, m_body_root_frame, m_body_root_prev_frame, m_body_root_prev2_frame, head.x, head.y,
-                     m_bob_applied ? m_bob_out : 0.0f, m_vr_w);
+                     m_bob_applied ? m_bob_out : 0.0f, m_vr_w, m_sr_root_cut, m_sr_filt_cut);
     };
     // The log: steps off a steady motion (scaled to the step's time) before and after the filter, over 4 cm.
     auto off_steady = [&](const glm::vec3& step, const glm::vec3& last) { return glm::length(step - last * (dt / std::max(m_ms_dt, 1e-4f))); };
@@ -317,6 +355,7 @@ glm::vec3 FarCry5Stereo::motion_smooth(int frame, const glm::vec3& base)
         return base;
     }
     const glm::vec3 raw_step = z - m_ms_raw;
+    m_sr_filt_cut = 0.0f;
     if (!m_ms_ok) {   // just on foot: start on z, at the pace of the last step
         m_ms_x  = z;
         m_ms_v  = m_ms_raw_ok && glm::length(raw_step) < 0.75f ? raw_step / dt : glm::vec3{ 0.0f };
@@ -342,8 +381,38 @@ glm::vec3 FarCry5Stereo::motion_smooth(int frame, const glm::vec3& base)
             const float a = 1.0f - std::exp(-dt / std::max(tau, 0.005f));
             const float b = a * a / (2.0f - a);
             const glm::vec3 x_was = m_ms_x;
+            const glm::vec3 v_was = m_ms_v;
             m_ms_x = pred + a * err;
             m_ms_v += (b / dt) * err;
+            if (m_stop_rock.load()) {
+                // stoprock: the input's step under half the pace the prediction ran with, and the output ahead of the input along that
+                // pace: a stop (or a sharp slow-down) the tracker would run past and then swing back from. The output is put back on the
+                // input along the pace and the pace cut to the input's own. With the input still across the ground (under 0.1 m/s) no
+                // pace is kept. At a steady pace neither binds (the uneven steps are evened out as before).
+                const glm::vec2 vp{ v_was.x, v_was.y };
+                const float     sp = glm::length(vp);
+                if (sp > 0.3f) {
+                    const glm::vec2 d     = vp / sp;
+                    const float     ins   = glm::dot(glm::vec2{ raw_step.x, raw_step.y }, d);
+                    const float     ahead = glm::dot(glm::vec2{ m_ms_x.x - z.x, m_ms_x.y - z.y }, d);
+                    if (ins < 0.5f * sp * dt && ahead > 0.0f) {
+                        m_ms_x.x -= ahead * d.x;
+                        m_ms_x.y -= ahead * d.y;
+                        const float va = glm::dot(glm::vec2{ m_ms_v.x, m_ms_v.y }, d), vt = std::max(0.0f, ins / dt);
+                        if (va > vt) {
+                            m_ms_v.x -= (va - vt) * d.x;
+                            m_ms_v.y -= (va - vt) * d.y;
+                        }
+                        m_sr_filt_cut = ahead;
+                        m_sr_filt_n++;
+                        m_sr_filt_max = std::max(m_sr_filt_max, ahead);
+                    }
+                }
+                if (glm::length(glm::vec2{ raw_step.x, raw_step.y }) / dt < 0.1f && (m_ms_v.x != 0.0f || m_ms_v.y != 0.0f)) {
+                    m_ms_v.x = m_ms_v.y = 0.0f;
+                    m_sr_still_n++;
+                }
+            }
             if (glm::length(m_ms_v) > 30.0f) m_ms_v *= 30.0f / glm::length(m_ms_v);
             const glm::vec3 out_step = m_ms_x - x_was;
             m_ms_pairs++;
@@ -367,6 +436,12 @@ glm::vec3 FarCry5Stereo::motion_smooth(int frame, const glm::vec3& base)
                          "furthest from the game's position {:.1f} cm (the offset turned with the head now {:.1f} cm, kept out of the filter)",
                          m_smooth_motion.load() ? "on" : "off", m_ms_pairs, m_ms_disp, m_ms_resets, m_ms_quick_n, m_ms_raw_n, m_ms_raw_max * 100.0f, m_ms_out_n,
                          m_ms_out_max * 100.0f, m_ms_lag_max * 100.0f, glm::length(head) * 100.0f);
+        if (m_sr_root_n + m_sr_filt_n + m_sr_still_n > 0)
+            spdlog::info("[Motion] stoprock {} last 5 s: the predicted body root held back to the camera {} times (largest {:.1f} cm); smoothmotion put back on its input "
+                         "{} times (largest {:.1f} cm), its pace dropped with the body still {} times",
+                         m_stop_rock.load() ? "on" : "off", m_sr_root_n, m_sr_root_max * 100.0f, m_sr_filt_n, m_sr_filt_max * 100.0f, m_sr_still_n);
+        m_sr_root_n = m_sr_filt_n = m_sr_still_n = 0;
+        m_sr_root_max = m_sr_filt_max = 0.0f;
         m_ms_log_t = now;
         m_ms_pairs = m_ms_disp = m_ms_resets = m_ms_raw_n = m_ms_out_n = m_ms_quick_n = 0;
         m_ms_raw_max = m_ms_out_max = m_ms_lag_max = 0.0f;

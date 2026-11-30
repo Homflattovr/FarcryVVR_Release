@@ -46,6 +46,8 @@ namespace fc5::padglyph
         bool        buttons{ false };     // drive::buttons(): drivebuttons on
         bool        swapped{ false };     // veh_triggers_swapped()
         int         foot{ 0 };            // on foot (no seat, not flat): 1 footbuttons (left X = LB), 2 stickjump (right stick down = B)
+        bool        fish_lt{ false };     // fishing (FarCry5Fishing.h): a rod in the hands and fishreeltrigger on: the left trigger is the reel (LT)
+        bool        fish_move{ false };   // fishing: a rod in the hands, fishfight and fishmoveglyph on: the right stick's prompt is "move the controller"
         const char* profile{ "" };        // the OpenXR interaction profile
     };
     // Present thread: the icons follow the controllers and the vehicle layout; textures the game let go are released; probe lines.

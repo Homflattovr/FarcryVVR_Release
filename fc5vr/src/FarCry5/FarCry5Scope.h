@@ -81,13 +81,13 @@ namespace fc5::scope
     // The game's history textures (found by the per-eye history code): saved before the scope call and put back after
     // it; the scope keeps its own copies (loaded before its call when load_scope).
     void hist_note(ID3D11Resource* res);
-    void hist_before(ID3D11DeviceContext* ctx, bool load_scope);
+    void hist_before(ID3D11DeviceContext* ctx, bool load_scope, int slot = 0);   // slot 0 the scope, 1 and 2 quadviews' left and right centre views
     // scopehistswap: the texture each history slot binds in the eyes' calls (key: shader, slot and order in the call),
     // per eye. The game alternates most histories between two textures each call; the scope call is one call more, so
     // after it the next left call binds the texture the right call bound. With swap_pairs those pairs swap contents
     // after the call (returns how many), so each eye's call finds what it would have found without the scope call.
     void hist_role(uint64_t key, ID3D11Resource* res, int frame);
-    int  hist_after(ID3D11DeviceContext* ctx, int right_frame, bool swap_pairs);
+    int  hist_after(ID3D11DeviceContext* ctx, int right_frame, bool swap_pairs, int slot = 0);
     size_t hist_count();
     bool hist_has(ID3D11Resource* res);   // saved and put back around the scope call
     void hist_range(int lo, int hi);

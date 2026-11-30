@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -443,11 +444,11 @@ namespace
 
     NTSTATUS NTAPI hk_read(HANDLE h, HANDLE ev, PVOID apc, PVOID apc_ctx, PIO_STATUS_BLOCK iosb, PVOID buf, ULONG len, PLARGE_INTEGER at, PULONG key)
     {
-        // The read's place: the given offset, else the file's own position.
+        // The read's place: the given offset, else the file's own position (disk files only, skipping pipes/sockets).
         uint64_t off = 0;
         bool     known = false;
         if (at && at->QuadPart >= 0) { off = uint64_t(at->QuadPart); known = true; }
-        else {
+        else if (GetFileType(h) == FILE_TYPE_DISK) {
             LARGE_INTEGER zero{}, cur{};
             if (SetFilePointerEx(h, zero, &cur, FILE_CURRENT)) { off = uint64_t(cur.QuadPart); known = true; }
         }
@@ -455,14 +456,21 @@ namespace
         const NTSTATUS st = g_read_orig(h, ev, apc, apc_ctx, iosb, buf, len, at, key);
         if (!hit) return st;
         const int n = ++g_reads;
+        NTSTATUS final_st = st;
         if (st == STATUS_PENDING) {
             // Asynchronous: the bytes land later; the changed copy goes in as soon as the read is done (the IO status changes).
             spdlog::info("[LodFov] read {} of the render config is asynchronous ({} bytes at {}): waiting for it", n, len, off);
-            for (int i = 0; i < 2000000 && iosb->Status == STATUS_PENDING; ++i) YieldProcessor();
-            if (iosb->Status == STATUS_PENDING) { spdlog::warn("[LodFov] the read did not finish: the game's own config is used"); return st; }
+            volatile const NTSTATUS* vst = iosb ? &iosb->Status : nullptr;
+            for (int i = 0; vst && i < 2000000 && *vst == STATUS_PENDING; ++i) YieldProcessor();
+            final_st = vst ? *vst : STATUS_PENDING;
+            if (final_st == STATUS_PENDING) { spdlog::warn("[LodFov] the read did not finish: the game's own config is used"); return st; }
         }
-        if (NT_OK(st) || st == STATUS_PENDING) patch(static_cast<uint8_t*>(buf), off, len);
-        else spdlog::info("[LodFov] read {} of the render config failed ({:#x})", n, uint32_t(st));
+        if (NT_OK(final_st)) {
+            const uint64_t got = (iosb && iosb->Information > 0) ? std::min<uint64_t>(len, uint64_t(iosb->Information)) : uint64_t(len);
+            patch(static_cast<uint8_t*>(buf), off, got);
+        } else {
+            spdlog::info("[LodFov] read {} of the render config failed ({:#x})", n, uint32_t(final_st));
+        }
         return st;
     }
 
@@ -572,6 +580,7 @@ void install_early()
     f << fc5::kReleaseSettings << '\n';
     if (std::ifstream user{ fc5::mod_file("fc5vr_settings.txt") }; user) f << user.rdbuf();
     float         vt_mip = 0.0f, vt_old = 0.0f;
+    bool          dlss_on = true, mip_auto = true;
     for (std::string line; std::getline(f, line);) {
         std::istringstream ls{ line };
         std::string        cmd, arg;
@@ -582,8 +591,22 @@ void install_early()
         else if (cmd == "lowsuncsm") g_lowsun = arg == "on";
         else if (cmd == "mipbias") vt_mip = parse_vt(arg);
         else if (cmd == "vtbias") vt_old = parse_vt(arg);
+        else if (cmd == "dlss") dlss_on = (arg != "off" && arg != "0");
+        else if (cmd == "mipbiasauto") mip_auto = (arg != "off" && arg != "0");
     }
-    g_vt_bias = std::min(vt_mip, vt_old);
+    float vt_base = std::min(vt_mip, vt_old);
+    // Match material sampler mipbiasauto: when DLSS upscales from a lower internal render ratio, sharpen the terrain
+    // virtual texture by log2(ratio) as well (0 at DLAA 1.00).
+    if (dlss_on && mip_auto) {
+        if (std::ifstream rf{ fc5::mod_file("fc5vr_resolution.txt") }; rf) {
+            std::string tok;
+            float       ratio = 1.0f;
+            if ((rf >> tok) && tok == "auto" && (rf >> ratio) && ratio >= 0.25f && ratio < 0.99f) {
+                vt_base = std::clamp(vt_base + std::log2(ratio), -3.0f, 3.0f);
+            }
+        }
+    }
+    g_vt_bias = std::abs(vt_base) < 0.01f ? 0.0f : vt_base;
     float       s  = g_scale.load();
     const int   sh = g_shadow_res.load();
     const float vt = g_vt_bias.load();

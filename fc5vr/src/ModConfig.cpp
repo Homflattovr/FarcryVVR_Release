@@ -194,6 +194,17 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     }
     FarCry5Stereo::Get()->set_menu_input(0.0f, 0.0f, false);
     VR::s_fc5_menu_trigger = false;
+    if (FarCry5Stereo::Get()->ofxr_menu_open()) {
+        // ofxrmenu (FarCry5Stereo.h): OFXR Bridge's own menu is open: the pad stays all zero (as with the F11 menu open) and the controllers
+        // drive that menu (right stick the pointer, right trigger the left button, left stick the arrow keys, right A Enter, right B Esc).
+        const auto& b_right = !wants_swap ? m_action_b_button_right : m_action_b_button_left;
+        const auto  r_axis  = axis_of(right_joystick);
+        const auto  l_axis  = axis_of(left_joystick);
+        FarCry5Stereo::Get()->ofxr_menu_pad(r_axis.x, r_axis.y, l_axis.x, l_axis.y, is_action_active(m_action_trigger, right_joystick), is_right_a_button_down,
+                                            is_action_active_any_joystick(b_right));
+        FarCry5Stereo::Get()->set_turn_input(0.0f);
+        return;
+    }
     // firstguntip (FarCry5FirstGun.cpp): while the weapon tips popup shows (the game paused), nothing of the player's reaches the game (the pad
     // stays all zero, as with the F11 menu open); right A or the right trigger closes it (a press that starts 2 s or more after it showed), and
     // that press is held back until let go (A is the jump, the trigger fires).
@@ -333,6 +344,11 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
 
     const auto is_left_trigger_down = !load_block && is_action_active(m_action_trigger, left_joystick);
     const auto is_right_trigger_down = !load_block && (is_action_active(m_action_trigger, right_joystick) || fc5::drive::trig_test());   // drivetrigtest (test)
+    // fishing (FarCry5Fishing.h; author 27 Nov): with a fishing rod in the hands on foot, the left trigger (fishreeltrigger) or the other hand
+    // turning a crank near the rod (fishcrank) is the game's reel (LT), and a flick of the rod back then forward the cast (RT, fishcast). The left
+    // trigger is then neither the D-pad modifier (footbuttons) nor LB.
+    const auto fish        = FarCry5Stereo::Get()->fish_poll(is_left_trigger_down, is_right_trigger_down);
+    const bool fish_ltrig  = fish.active && fish.ltrig_taken;
     // Body gestures (FarCry5Gesture.cpp): a grip press that starts in a gesture's zone (the weapon hand at its shoulder:
     // switch weapon) taps the gesture's pad buttons, and that press is not the grip's usual action until released.
     const auto is_left_grip_raw  = !load_block && grip_of(left_joystick);
@@ -365,7 +381,7 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     // when the weapon wheel was open only work with the old left grip to head. Have all dpad work with the new left grip"; his 14:27:35 log: the
     // wheel open, the left grip at the ear + right B for RB), + right B (RB: the throw) and + the menu button (the map). Not the flat screen's
     // toggle (+ left stick click is sprint with a trigger held): that stays the grip's.
-    const bool lt_mod            = foot_now && is_left_trigger_down && !fb_lt_wait.load();
+    const bool lt_mod            = foot_now && is_left_trigger_down && !fb_lt_wait.load() && !fish_ltrig;   // fishing: the left trigger reels
     // reloadmanual (FarCry5Reload.cpp): right B and the throw's modifier (the left grip, or on foot the left trigger) go to the gestures too: a
     // quick B press with a listed weapon in hand drops its magazine and is not the pad's Y (gesture.y_off below).
     const auto gesture           = FarCry5Stereo::Get()->gesture_poll(lh ? is_left_grip_raw : is_right_grip_raw, lh ? is_right_grip_raw : is_left_grip_raw,
@@ -600,6 +616,7 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     if (right_grip_lt || left_grip_lt || menu_lt || mortar_lt || FarCry5Stereo::Get()->debug_lt() || FarCry5Stereo::Get()->scope_probe_lt()) {
         pXinputGamepad->bLeftTrigger = 255;
     }
+    if (fish.lt) pXinputGamepad->bLeftTrigger = 255;   // fishing: the reel
     FarCry5Stereo::Get()->note_lt(pXinputGamepad->bLeftTrigger > 128);
     FarCry5Stereo::Get()->note_grip(FarCry5Stereo::Get()->left_handed() ? is_left_grip_button_down : is_right_grip_down);
 
@@ -649,7 +666,7 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
             if (btn_shot) pXinputGamepad->wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         } else if (rbrake && right) {
             pXinputGamepad->bLeftTrigger = 255;
-        } else if (swapped ? right : (left && !foot_now)) {   // footbuttons: on foot the left trigger is the D-pad modifier, left X the wheel
+        } else if (swapped ? right : (left && !foot_now && !fish_ltrig)) {   // footbuttons: on foot the left trigger is the D-pad modifier, left X the wheel; fishing: the reel
             pXinputGamepad->wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         }
         const bool shot = (swapped && right && !rbrake && !btn_layout) || btn_shot;
@@ -658,6 +675,14 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
         // vehdrivegun: when the right trigger last sent LB while driving (a weapon view soon after is the driver's sidearm).
         if (shot) FarCry5Stereo::Get()->m_vt_lb_t = std::chrono::steady_clock::now().time_since_epoch().count();
         FarCry5Stereo::Get()->m_vt_lb_held = shot;
+        // fishing: the cast's flick holds RT (the fire gate lets the rod's RT through at once: FarCry5Stereo::motion_post_present).
+        if (fish.rt) pXinputGamepad->bRightTrigger = 255;
+    }
+    {
+        // fishing: the cast's, strike's and crank's buzzes; a firm one when a fish is on (the aim loop's fight).
+        const int fl = lh ? fc5::gesture::kWeaponHand : fc5::gesture::kOtherHand, fr = lh ? fc5::gesture::kOtherHand : fc5::gesture::kWeaponHand;
+        if (fish.buzz[fl] > 0.0f) trigger_haptic_vibration(0.0f, fish.buzz_s[fl], 1.0f, fish.buzz[fl], left_joystick);
+        if (fish.buzz[fr] > 0.0f) trigger_haptic_vibration(0.0f, fish.buzz_s[fr], 1.0f, fish.buzz[fr], right_joystick);
     }
 
 
@@ -1028,8 +1053,9 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
         }
         // stickview: the game's camera turned by the stick is not the aircraft's attitude (planelook does not learn its seat meanwhile).
         if (in_vehicle && (std::abs(pXinputGamepad->sThumbRX) > 3000 || pXinputGamepad->sThumbRY != 0)) FarCry5Stereo::Get()->note_veh_rstick();
-        if (FarCry5Stereo::Get()->stick_aim()) {
-            // The game camera is steered onto the barrel / head direction through the right stick.
+        if (FarCry5Stereo::Get()->stick_aim() || FarCry5Stereo::Get()->fish_stick_on()) {
+            // The game camera is steered onto the barrel / head direction through the right stick. fishing (the fight): the rod moved against
+            // the fish from where the real rod points.
             pXinputGamepad->sThumbRX = (int16_t)std::clamp(FarCry5Stereo::Get()->stick_x() * 32767.0f, -32767.0f, 32767.0f);
             pXinputGamepad->sThumbRY = (int16_t)std::clamp(FarCry5Stereo::Get()->stick_y() * 32767.0f, -32767.0f, 32767.0f);
         }

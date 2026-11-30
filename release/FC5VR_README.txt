@@ -1,6 +1,6 @@
 FAR CRY 5 VR MOD - {RELEASE}, build of {DATE} (commit {SHA})
 
-Version 1.0.6. Read KNOWN_ISSUES.txt before you report something.
+Version 1.1 (nightly). Read KNOWN_ISSUES.txt before you report something.
 It works with the Steam copy and the Ubisoft Connect copy of Far Cry 5. A copy bought on the Epic Games Store
 runs through Ubisoft Connect too: follow the Ubisoft Connect steps for it.
 
@@ -84,12 +84,20 @@ fc5vr_settings.txt.
 - Crosshair: Off (Options > Interface > Reticle: Off). The game's crosshair stays fixed in the middle of the HUD and
   does not follow the gun in your hand. To keep it, add the line "reticleoff off" to fc5vr_settings.txt.
 
+What you see first: the intro videos, the main menu and loading screens show on a flat screen in the dark in front of
+you (about 2 m wide, 2.5 m away). That is the mod working, not the game starting flat: the 3D world around you starts
+once you are in the game (Continue or Load a save). F11 > Menus, map and loading screens sets its distance.
+
 Tips: F11 opens the mod's menu (its Main tab has the common choices). If the hands or legs look wrong, change
 your skin (outfit) first. If the picture looks blurry on the very first start, restart the game once.
 When something looks wrong, send what you did, Stereo or AFW, a short video if you can, and fc5vr_log.txt from the
 bin folder (right after closing the game).
 
 IF THE GAME DOES NOT START IN VR (it closes, stays black, or starts flat)
+- A flat screen in the dark in the headset during the menus is normal (see "What you see first" above).
+- Ubisoft Connect copies: Ubisoft Connect restarts the game from the folder it has registered. The mod must be in
+  that copy's bin folder (Ubisoft Connect > Far Cry 5 > Properties shows it). Keep Ubisoft Connect open and signed in
+  before Play: when it waits for a sign-in, an update or a cloud save choice on the desktop, the game does not start.
 - Start it with FC5VR_Launcher.exe. After Play the launcher waits, minimised, until the game closes. If the game
   closed during the start, crashed, or VR never started, it says so and offers to save a report:
   FC5VR_report_<date>.zip in the bin folder (the folder opens with it selected). Send that zip.

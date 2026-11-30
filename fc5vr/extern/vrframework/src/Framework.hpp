@@ -233,6 +233,12 @@ private:
     // Far Cry 5 test mode (cmd testmode on, never saved): scripted runs ignore F11 and the mod's hotkeys.
 public:
     static inline std::atomic<bool> s_fc5_test_mode{false};
+    // ofxrmenu (FarCry5Stereo.h): OFXR Bridge's own menu is open: the game's SetCursorPos and ClipCursor are held off as with the F11 menu.
+    static inline std::atomic<bool> s_fc5_free_cursor{false};
+    // ofxrmenu cursor on (test, default off): with OFXR's menu open, the game's SetCursorPos and ClipCursor also held off as with the F11 menu.
+    // Off since 30 Nov (author 12:35 Paris: the pointer drifted to the bottom-left corner on its own): OFXR hooks SetCursorPos, GetCursorPos,
+    // ClipCursor and raw input itself, and the 0xC3 patch on SetCursorPos stopped its own cursor handling too.
+    static inline std::atomic<bool> s_fc5_hold_cursor{false};
 private:
     bool m_last_draw_ui{m_draw_ui};
     bool m_is_ui_focused{false};

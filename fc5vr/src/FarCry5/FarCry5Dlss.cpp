@@ -1,7 +1,9 @@
 #include "FarCry5Dlss.h"
+#include "FarCry5Quad.h"
 #include "FarCry5GpuTime.h"
 #include "FarCry5Hitch.h"
 #include "FarCry5PassTime.h"
+#include "../ModPath.h"
 
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -20,6 +22,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 
@@ -44,11 +47,11 @@ namespace fc5::dlss
         NVSDK_NGX_Parameter*  g_params     = nullptr;
         std::atomic<int>      g_preset{ 11 };   // preset K (author 13 Oct: preset M smeared the near ground)
         NVSDK_NGX_Handle*     g_feature[2]{};
-        UINT                  g_feature_w[2]{}, g_feature_h[2]{}, g_feature_ow[2]{};
+        UINT                  g_feature_w[2]{}, g_feature_h[2]{}, g_feature_ow[2]{}, g_feature_oh[2]{};
         // The previous size's feature per eye, kept: menus run DLSS at 1920x1080, the world at the eye size, and creating a
         // feature took 50-80 ms per eye at each switch (the author's 27 Oct 21:35 log: 10 creations, 86-114 ms frames).
         NVSDK_NGX_Handle*     g_spare[2]{};
-        UINT                  g_spare_w[2]{}, g_spare_h[2]{}, g_spare_ow[2]{};
+        UINT                  g_spare_w[2]{}, g_spare_h[2]{}, g_spare_ow[2]{}, g_spare_oh[2]{};
         std::atomic<int>      g_spare_reuses{ 0 };
 
         // OFXR Bridge's DLSS frame generation (and its FSR / hybrid routes) takes the motion vectors and depth of the DLSS
@@ -247,6 +250,7 @@ namespace fc5::dlss
         UINT g_out_w = 0, g_out_h = 0;
         std::atomic<UINT> g_render_w{ 0 };
         bool g_have_hi = false;
+        bool g_hi_sharpened = false;
         ID3D11ComputeShader* g_compose_cs = nullptr;
         ID3D11ComputeShader* g_compose_layer_cs = nullptr;
         ID3D11Buffer*        g_compose_cb       = nullptr;
@@ -316,6 +320,7 @@ namespace fc5::dlss
         };
         std::atomic<bool>          g_d12_thread{ true };   // default on since 6 Nov (A/B 35.9 -> 39.2-45.5 pairs/s; author 10:21)
         bool                       g_worker_started = false;   // render thread only
+        std::atomic<bool>          g_worker_stop{ false };
         std::mutex                 g_jm;
         std::condition_variable    g_jcv, g_jdone;
         std::deque<D12Job>         g_jobs;
@@ -359,7 +364,8 @@ namespace fc5::dlss
                 D12Job j;
                 {
                     std::unique_lock lk{ g_jm };
-                    g_jcv.wait(lk, [] { return !g_jobs.empty(); });
+                    g_jcv.wait(lk, [] { return !g_jobs.empty() || g_worker_stop.load(); });
+                    if (g_worker_stop.load() && g_jobs.empty()) return;
                     j = g_jobs.front();
                     g_jobs.pop_front();
                     g_jbusy = true;
@@ -406,11 +412,31 @@ namespace fc5::dlss
             g_d12.idles++;
         }
 
+        void d12_cleanup()
+        {
+            if (g_d12.params) { NVSDK_NGX_D3D12_DestroyParameters(g_d12.params); g_d12.params = nullptr; }
+            if (g_d12.event) { CloseHandle(g_d12.event); g_d12.event = nullptr; }
+            if (g_d12.to11_11) { g_d12.to11_11->Release(); g_d12.to11_11 = nullptr; }
+            if (g_d12.to11) { g_d12.to11->Release(); g_d12.to11 = nullptr; }
+            if (g_d12.to12_11) { g_d12.to12_11->Release(); g_d12.to12_11 = nullptr; }
+            if (g_d12.to12) { g_d12.to12->Release(); g_d12.to12 = nullptr; }
+            for (int i = 0; i < D12::kSlots; ++i) {
+                if (g_d12.list[i]) { g_d12.list[i]->Release(); g_d12.list[i] = nullptr; }
+                if (g_d12.alloc[i]) { g_d12.alloc[i]->Release(); g_d12.alloc[i] = nullptr; }
+            }
+            if (g_d12.queue) { g_d12.queue->Release(); g_d12.queue = nullptr; }
+            if (g_d12.dev) { g_d12.dev->Release(); g_d12.dev = nullptr; }
+            if (g_d12.ctx4) { g_d12.ctx4->Release(); g_d12.ctx4 = nullptr; }
+            if (g_d12.dev11) { g_d12.dev11->Release(); g_d12.dev11 = nullptr; }
+            g_d12.ctx11 = nullptr;
+        }
+
         bool d12_init(ID3D11DeviceContext* ctx)
         {
             if (g_d12.tried) return g_d12.ready && g_d12.ctx11 == ctx;
             g_d12.tried = true;
             auto fail = [](std::string why) {
+                d12_cleanup();
                 g_d12.why = why;
                 g_d12_done = true;
                 spdlog::error("[DLSS] perfdlss12: {}; DLSS stays on D3D11", why);
@@ -455,6 +481,7 @@ namespace fc5::dlss
             };
             if (!fence(g_d12.to12, g_d12.to12_11) || !fence(g_d12.to11, g_d12.to11_11)) return fail("shared fence failed");
             g_d12.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!g_d12.event) return fail("D3D12 fence event failed");
             wchar_t dir[MAX_PATH]{};
             GetCurrentDirectoryW(MAX_PATH, dir);
             auto r = NVSDK_NGX_D3D12_Init_with_ProjectID("6b3f5c2e-1d4a-4f7b-9c8e-2a1b3c4d5e6f", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", dir, g_d12.dev);
@@ -477,17 +504,22 @@ namespace fc5::dlss
         int d12_slot()
         {
             const int k = g_d12.slot;
-            g_d12.slot  = (k + 1) % D12::kSlots;
             if (g_d12.to11->GetCompletedValue() < g_d12.slot_done[k]) {
                 g_d12.slot_waits++;
-                if (SUCCEEDED(g_d12.to11->SetEventOnCompletion(g_d12.slot_done[k], g_d12.event))) WaitForSingleObject(g_d12.event, 2000);
+                for (int tries = 0; tries < 5 && g_d12.to11->GetCompletedValue() < g_d12.slot_done[k]; ++tries) {
+                    if (g_d12.event && SUCCEEDED(g_d12.to11->SetEventOnCompletion(g_d12.slot_done[k], g_d12.event))) WaitForSingleObject(g_d12.event, 2000);
+                    else break;
+                }
+                if (g_d12.to11->GetCompletedValue() < g_d12.slot_done[k]) return -1;
             }
+            g_d12.slot = (k + 1) % D12::kSlots;
             return k;
         }
 
         int d12_begin()
         {
             const int k = d12_slot();
+            if (k < 0) return -1;
             if (FAILED(g_d12.alloc[k]->Reset())) return -1;
             if (FAILED(g_d12.list[k]->Reset(g_d12.alloc[k], nullptr))) return -1;
             return k;
@@ -910,11 +942,12 @@ void main(uint2 tid : SV_DispatchThreadID)
     }
     g_out[tid] = float4(ui.rgb + base * (1.0f - saturate(ui.a)), 1.0f);
 })";
-        // Contrast-adaptive sharpening (after AMD CAS): neighbours weighted by local contrast.
+        // Contrast-adaptive sharpening (after AMD CAS): neighbours weighted by local contrast in linear light.
         const char* kSharpen = R"(
 Texture2D<float4> g_in : register(t0);
 RWTexture2D<float4> g_out : register(u0);
 cbuffer P : register(b0) { float g_sharp; float3 pad; };
+float3 to_lin(float3 x) { x = saturate(x); return x * x; }
 [numthreads(8, 8, 1)]
 void main(uint2 tid : SV_DispatchThreadID)
 {
@@ -923,17 +956,18 @@ void main(uint2 tid : SV_DispatchThreadID)
     if (tid.x >= w || tid.y >= h) return;
     int2 p = int2(tid);
     int2 mx2 = int2(w - 1, h - 1);
-    float3 c = g_in[p].rgb;
-    float3 n = g_in[clamp(p + int2(0, -1), 0, mx2)].rgb;
-    float3 s = g_in[clamp(p + int2(0, 1), 0, mx2)].rgb;
-    float3 e = g_in[clamp(p + int2(1, 0), 0, mx2)].rgb;
-    float3 o = g_in[clamp(p + int2(-1, 0), 0, mx2)].rgb;
+    float4 c4 = g_in[p];
+    float3 c = to_lin(c4.rgb);
+    float3 n = to_lin(g_in[clamp(p + int2(0, -1), 0, mx2)].rgb);
+    float3 s = to_lin(g_in[clamp(p + int2(0, 1), 0, mx2)].rgb);
+    float3 e = to_lin(g_in[clamp(p + int2(1, 0), 0, mx2)].rgb);
+    float3 o = to_lin(g_in[clamp(p + int2(-1, 0), 0, mx2)].rgb);
     float3 mn = min(c, min(min(n, s), min(e, o)));
     float3 mx = max(c, max(max(n, s), max(e, o)));
     float3 amp = sqrt(saturate(min(mn, 1.0f - mx) / max(mx, 1e-4f)));
-    float3 wgt = -amp * lerp(0.125f, 0.2f, g_sharp);
+    float3 wgt = -amp * lerp(0.03f, 0.2f, sqrt(saturate(g_sharp)));
     float3 r = (c + wgt * (n + s + e + o)) / (1.0f + 4.0f * wgt);
-    g_out[tid] = float4(saturate(r), g_in[p].a);
+    g_out[tid] = float4(sqrt(saturate(r)), c4.a);
 })";
 
         // ---- dlssfovea (foveated DLSS thread, 12 Nov) -----------------------------------------------------------------------
@@ -1675,7 +1709,7 @@ void main(uint2 tid : SV_DispatchThreadID)
         for (auto& f : g_feature) release_feature(f);
         for (auto& f : g_spare) release_feature(f);
         fovea_release();   // dlssfovea: the centres' features, and the mod's own guide streams at OFXR
-        for (int e = 0; e < 2; ++e) g_feature_w[e] = g_feature_h[e] = g_feature_ow[e] = g_spare_w[e] = g_spare_h[e] = g_spare_ow[e] = 0;
+        for (int e = 0; e < 2; ++e) g_feature_w[e] = g_feature_h[e] = g_feature_ow[e] = g_feature_oh[e] = g_spare_w[e] = g_spare_h[e] = g_spare_ow[e] = g_spare_oh[e] = 0;
         if (g_menu_releases++ < 20 || g_menu_releases % 50 == 0)
             spdlog::info("[DLSS] dlssmenurelease: {} DLSS feature(s) released for the flat screen (made again at the first evaluation in play; {} so far)", n, g_menu_releases);
     }
@@ -1859,11 +1893,16 @@ void main(uint2 tid : SV_DispatchThreadID)
         r->Release();
     }
 
+    static Tex& hi_out() { return g_hi_sharpened && g_sharp.tex ? g_sharp : g_hi; }
+
+    ID3D11Texture2D* eye_hi() { return g_have_hi ? hi_out().tex : nullptr; }
+
     ID3D11Texture2D* compose(ID3D11DeviceContext* ctx, ID3D11Texture2D* backbuffer, ID3D11ShaderResourceView* hud_layer)
     {
         if (!backbuffer) return nullptr;
         // With the HUD as a layer, a frame without a DLSS image still gets the HUD (over the stretched
         // game image); the difference method needs both the DLSS image and the pre-HUD copy.
+        const Tex& hi    = hi_out();
         const bool layer = hud_layer != nullptr && g_compose_layer_cs != nullptr && g_hi.tex != nullptr;
         g_layer_last     = layer;
         if (!layer && (!g_have_hi || !g_pre_hud.tex || !g_compose_cs)) return nullptr;
@@ -1872,10 +1911,10 @@ void main(uint2 tid : SV_DispatchThreadID)
         if (!make_tex(g_bb_low, d.Width, d.Height, typed(d.Format))) return nullptr;
         // The stretched game image is only read when there is no DLSS image (trim 4 skips the copy otherwise).
         if (!((g_trims.load() & 4) && layer && g_have_hi)) ctx->CopyResource(g_bb_low.tex, backbuffer);
-        if (!make_tex(g_eye, g_hi.w, g_hi.h, typed(d.Format))) return nullptr;
+        if (!make_tex(g_eye, hi.w, hi.h, typed(d.Format))) return nullptr;
         ID3D11ComputeShader*       prev_cs = nullptr;
         ctx->CSGetShader(&prev_cs, nullptr, nullptr);
-        ID3D11ShaderResourceView*  srv[3]{ g_hi.srv, layer ? hud_layer : g_pre_hud.srv, g_bb_low.srv };
+        ID3D11ShaderResourceView*  srv[3]{ hi.srv, layer ? hud_layer : g_pre_hud.srv, g_bb_low.srv };
         if (layer) {
             const UINT low = g_have_hi ? 0u : 1u;
             if (!g_compose_cb) {
@@ -2025,13 +2064,14 @@ void main(uint2 tid : SV_DispatchThreadID)
         return fmt::format("HUD layer over DLSS {}, over the stretched image {}, difference {}", g_layer_frames.exchange(0), g_layer_low_frames.exchange(0), g_diff_frames.exchange(0));
     }
 
-    ID3D11ShaderResourceView* output_srv() { return g_have_hi ? g_hi.srv : nullptr; }
+    ID3D11ShaderResourceView* output_srv() { return g_have_hi ? hi_out().srv : nullptr; }
 
     void new_frame()
     {
-        g_have_hi = false;
-        g_depth      = nullptr;
-        g_encoded_mv = nullptr;
+        g_have_hi      = false;
+        g_hi_sharpened = false;
+        g_depth        = nullptr;
+        g_encoded_mv   = nullptr;
     }
 
     void note_motion_pass(ID3D11Resource* depth, DXGI_FORMAT depth_view_format, ID3D11Resource* encoded_mv)
@@ -2047,9 +2087,18 @@ void main(uint2 tid : SV_DispatchThreadID)
 
     void jitter_for(int frame, float& x_px, float& y_px)
     {
-        // Halton (2, 3), 8 phases per eye: the same eye sees phases 0..7 on its own frames.
-        // More phases when upscaling (each output pixel needs several input samples).
-        const int phases = g_out_w > 0 ? 16 : std::clamp(g_dlaa_phases.load(), 4, 32);   // dlaaphases (default 8)
+        // Halton (2, 3), scaled to ceil(8 * ratio^2) when upscaling (18 / 24 / 32 for Quality / Balanced / Performance),
+        // keeping at least 16 phases so sub-pixel coverage stays dense without repeating early.
+        const UINT rw = g_render_w.load();
+        int        phases = std::clamp(g_dlaa_phases.load(), 4, 32);
+        if (g_out_w > 0) {
+            if (rw > 0 && g_out_w > rw) {
+                const float r = float(g_out_w) / float(rw);
+                phases        = std::clamp(int(std::ceil(8.0f * r * r)), 16, 32);
+            } else {
+                phases = 16;
+            }
+        }
         const int n = ((frame >> 1) % phases) + 1;
         auto halton = [](int i, int b) {
             float f = 1.0f, r = 0.0f;
@@ -2306,7 +2355,13 @@ void main(uint2 tid : SV_DispatchThreadID)
                                         }
                                     }
                                 }
-                                if (std::FILE* f = std::fopen(fmt::format("fc5vr_probes/mvstat_{}.pgm", eye).c_str(), "wb")) {
+                                std::error_code ec;
+                                std::string     pdir = "fc5vr_probes";
+                                if (!std::filesystem::is_directory(pdir, ec)) {
+                                    pdir = fc5::mod_file("probes");
+                                    std::filesystem::create_directories(pdir, ec);
+                                }
+                                if (std::FILE* f = std::fopen(fmt::format("{}/mvstat_{}.pgm", pdir, eye).c_str(), "wb")) {
                                     std::fprintf(f, "P5\n%u %u\n255\n", mw, mh);
                                     std::fwrite(map.data(), 1, map.size(), f);
                                     std::fclose(f);
@@ -2383,24 +2438,26 @@ void main(uint2 tid : SV_DispatchThreadID)
                 fovea_retire(eye);
             }
             if (!fov && g_fv_share.load() > 0.0f) g_fv_whole++;
-            if (!fov && g_feature[eye] && (g_feature_w[eye] != w || g_feature_h[eye] != h || g_feature_ow[eye] != ow) && g_spare[eye] &&
-                g_spare_w[eye] == w && g_spare_h[eye] == h && g_spare_ow[eye] == ow) {
+            if (!fov && g_feature[eye] && (g_feature_w[eye] != w || g_feature_h[eye] != h || g_feature_ow[eye] != ow || g_feature_oh[eye] != oh) && g_spare[eye] &&
+                g_spare_w[eye] == w && g_spare_h[eye] == h && g_spare_ow[eye] == ow && g_spare_oh[eye] == oh) {
                 // Back to the kept size: swap the two (its history is old, so it starts again).
                 std::swap(g_feature[eye], g_spare[eye]);
                 std::swap(g_feature_w[eye], g_spare_w[eye]);
                 std::swap(g_feature_h[eye], g_spare_h[eye]);
                 std::swap(g_feature_ow[eye], g_spare_ow[eye]);
+                std::swap(g_feature_oh[eye], g_spare_oh[eye]);
                 if (g_spare_reuses.fetch_add(1) < 8)
                     spdlog::info("[DLSS] feature for eye {} reused: {}x{} -> {}x{} (kept from before; {}x{} kept in its place)", eye, w, h, ow, oh, g_spare_w[eye], g_spare_h[eye]);
                 reset = true;
             }
-            if (!fov && (!g_feature[eye] || g_feature_w[eye] != w || g_feature_h[eye] != h || g_feature_ow[eye] != ow)) {
+            if (!fov && (!g_feature[eye] || g_feature_w[eye] != w || g_feature_h[eye] != h || g_feature_ow[eye] != ow || g_feature_oh[eye] != oh)) {
                 if (use12) worker_idle();   // perfdlss12thread: NGX's parameters and features are not touched while the worker runs
                 release_feature(g_spare[eye]);
                 g_spare[eye]    = g_feature[eye];   // kept for a switch back (a menu and the world)
                 g_spare_w[eye]  = g_feature_w[eye];
                 g_spare_h[eye]  = g_feature_h[eye];
                 g_spare_ow[eye] = g_feature_ow[eye];
+                g_spare_oh[eye] = g_feature_oh[eye];
                 g_feature[eye]  = nullptr;
                 NVSDK_NGX_DLSS_Create_Params cp{};
                 cp.Feature.InWidth = w; cp.Feature.InHeight = h;
@@ -2428,7 +2485,7 @@ void main(uint2 tid : SV_DispatchThreadID)
                 }
                 const auto r = use12 ? NGX_D3D12_CREATE_DLSS_EXT(cl, 1, 1, &g_feature[eye], g_d12.params, &cp) : NGX_D3D11_CREATE_DLSS_EXT(ctx, &g_feature[eye], g_params, &cp);
                 if (NVSDK_NGX_FAILED(r)) { g_status = fmt::format("feature creation failed 0x{:x}", (uint32_t)r); g_feature[eye] = nullptr; break; }
-                g_feature_w[eye] = w; g_feature_h[eye] = h; g_feature_ow[eye] = ow;
+                g_feature_w[eye] = w; g_feature_h[eye] = h; g_feature_ow[eye] = ow; g_feature_oh[eye] = oh;
                 spdlog::info("[DLSS] feature for eye {} created: {}x{} -> {}x{} ({}), colour format {}, preset {}, flags 0x{:x}{}", eye, w, h, ow, oh, up ? "upscaling" : "DLAA", (int)work, g_preset.load(),
                              g_flags.load(), use12 ? ", on D3D12 (perfdlss12)" : "");
                 reset = true;
@@ -2538,11 +2595,13 @@ void main(uint2 tid : SV_DispatchThreadID)
                     }
                     // D3D11 signals after its input passes and flushes; the worker's list waits for that on the GPU. D3D11's next
                     // command waits on the GPU for the value the worker will signal after the list.
+                    const int jslot = d12_slot();
+                    if (jslot < 0) { g_status = "perfdlss12: D3D12 command slot still busy"; break; }
                     g_d12.ctx4->Signal(g_d12.to12_11, ++g_d12.to12_v);
                     if (g_d12_flush.load()) ctx->Flush();
                     const auto t_fl = std::chrono::steady_clock::now();
                     D12Job job;
-                    job.slot    = d12_slot();
+                    job.slot    = jslot;
                     job.feature = feat;
                     job.ep      = ep;
                     job.pub     = pub;
@@ -2646,9 +2705,10 @@ void main(uint2 tid : SV_DispatchThreadID)
             if (up) {
                 // The game's own low-resolution path goes on (SMAA, then the HUD); the eye image is
                 // composed at present from the DLSS output and the HUD.
+                g_hi_sharpened = false;
                 if (g_sharpness.load() > 0.0f && g_sharpen_cs && make_tex(g_sharp, ow, oh, work)) {
                     sharpen(ctx, g_hi, g_sharp);
-                    ctx->CopyResource(g_hi.tex, g_sharp.tex);
+                    g_hi_sharpened = true;
                 }
                 g_have_hi = true;
                 g_status  = fmt::format("DLSS {}x{} -> {}x{} per eye{}", w, h, ow, oh, fv_note);
@@ -2662,6 +2722,7 @@ void main(uint2 tid : SV_DispatchThreadID)
             } else {
                 ctx->CopyResource(target_res, g_out.tex);
             }
+            if (fc5::quad::wants_pre() >= 0) fc5::quad::keep_pre(ctx, static_cast<ID3D11Texture2D*>(target_res), fc5::quad::wants_pre());   // quadviews: the eye before the HUD (DLAA)
             g_status = fmt::format("DLAA {}x{} per eye{}", w, h, fv_note);
             ok = true;
         } while (false);

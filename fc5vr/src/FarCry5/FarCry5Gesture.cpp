@@ -318,7 +318,17 @@ namespace
     // origin, so a long one's middle can be 10-15 cm from the chest point, outside the zone, and the press goes to the sling and whatever hangs there. The zone goes to the middle of the model shown, and is as
     // big as the model needs, up to 18 cm (throw_zone_set, from FarCry5Throwable.cpp). r 0: none shown, the usual zone.
     std::atomic<float> g_tz[3]{ 0.0f, 0.0f, 0.0f }, g_tz_r{ 0.0f };
-    float zone_radius(int i) { return (i == kThrow && g_v2.load()) ? std::max(std::min(g_state[i].radius.load(), g_v2_zone.load()), g_tz_r.load()) : g_state[i].radius.load(); }
+    // slingrodsize (saved, default 0.40 m, 0 = off; author 27 Nov 11:54Z): a fishing rod
+    // (the game's data, class 18) hangs on the sling from the grip point it was caught with, and its handle is drawn well off it: his 12:53:47-
+    // 12:54:05 log, 14 right grip presses on the slung rod (FishingRod_TheNatural, 59007), all 0.23-0.36 m from the sling zone's centre, 5-14 cm
+    // left, 16-27 cm ahead of it (a gun the same session: 0.08 m). With a rod on the sling, the sling zone is this big.
+    std::atomic<float> g_rod_zone{ 0.40f };
+    std::atomic<bool>  g_rod_slung{ false };
+    float zone_radius(int i)
+    {
+        if (i == kSling && g_rod_slung.load()) return std::max(g_state[i].radius.load(), g_rod_zone.load());
+        return (i == kThrow && g_v2.load()) ? std::max(std::min(g_state[i].radius.load(), g_v2_zone.load()), g_tz_r.load()) : g_state[i].radius.load();
+    }
 
     // Haptic pulses: a light tick when a free hand enters a zone, a firmer one when a gesture fires.
     constexpr float kEnterAmp = 0.25f, kEnterSec = 0.03f, kFireAmp = 0.6f, kFireSec = 0.08f;
@@ -672,6 +682,15 @@ Output update(const Input& in_game)
         if (t >= b + 400.0f) g_t2_on = false;
     }
     if (in.head_ok) follow_body(in.head);
+    {
+        // slingrodsize: the weapon the game holds (what hangs on the sling) is a fishing rod by the game's data.
+        const auto* gw  = in.weapon ? fc5::gameweapon::info(in.sig) : nullptr;
+        const bool  rod = gw && gw->cls == 18 && g_rod_zone.load() > 0.0f;
+        if (rod != g_rod_slung.exchange(rod) && g_state[kSling].on.load())
+            spdlog::info("[Gesture] slingrodsize: {}", rod ? fmt::format("a fishing rod (weapon {}): the sling zone {:.2f} m (slingsize {:.2f})", in.sig,
+                                                                           std::max(g_state[kSling].radius.load(), g_rod_zone.load()), g_state[kSling].radius.load())
+                                                         : fmt::format("no fishing rod: the sling zone {:.2f} m again", g_state[kSling].radius.load()));
+    }
     for (int h = 0; h < 2; ++h) {
         g_hand_pt_ok[h] = in.hand[h].tracked;
         for (int k = 0; k < 3; ++k) g_hand_pt[h][k] = in.hand[h].pos[k];
@@ -1838,6 +1857,12 @@ bool command(const std::string& cmd, const std::string& arg, float fv, std::istr
         set_shoulder_place(v);
         spdlog::info("[Gesture] shoulder from the eyes looking ahead (hangs from the neck, turns with the body): side {:.2f} down {:.2f} back {:.2f} m", g_sh_side.load(), g_sh_down.load(), g_sh_back.load());
         persist = true;
+        return true;
+    }
+    if (cmd == "slingrodsize") {
+        g_rod_zone = std::clamp(fv, 0.0f, 0.60f);
+        persist    = true;
+        spdlog::info("[Gesture] slingrodsize {:.2f} m{}", g_rod_zone.load(), g_rod_zone.load() > 0.0f ? ": a fishing rod on the sling is taken within it" : " (off: the sling zone as for any weapon)");
         return true;
     }
     if (cmd == "slingzone") {

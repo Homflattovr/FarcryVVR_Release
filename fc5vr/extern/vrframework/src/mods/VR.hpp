@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <vector>
 #include <bitset>
 #include <memory>
 #include <mutex>
@@ -414,6 +416,12 @@ private:
     std::optional<std::string> initialize_openvr();
     std::optional<std::string> initialize_openvr_input();
     std::optional<std::string> initialize_openxr();
+    // Far Cry 5 (xrsystemwait, VR.cpp): the headset was not there at the start (XR_ERROR_FORM_FACTOR_UNAVAILABLE): asked again.
+    void fc5_wait_for_headset();
+    bool m_fc5_xr_wait{false};
+    int  m_fc5_xr_wait_tries{0};
+    std::chrono::steady_clock::time_point m_fc5_xr_wait_since{};
+    std::chrono::steady_clock::time_point m_fc5_xr_wait_last{};
     std::optional<std::string> initialize_openxr_input();
     std::optional<std::string> initialize_openxr_swapchains();
     std::optional<std::string> hijack_resolution();
@@ -657,6 +665,15 @@ public:
     // Far Cry 5 pipeline review: P2 = no blocking 5 s eye probe; P7 = no back-buffer copy into the eye texture when the eye image replaces it.
     std::atomic<bool> m_fc5_no_eye_probe{true};
     std::atomic<bool> m_fc5_skip_bb_copy{true};
+    // Far Cry 5 quadviews stage 1 (deferred submit): set by the mod around a stereo pair's two eye calls. Each eye's image is kept at
+    // its present instead of going to the swapchain, and the copies and xrEndFrame wait for fc5_finish_deferred_submit() after the
+    // calls (so views drawn after the eyes can be added before the headset gets them). Off: the present path as before.
+    std::atomic<bool> m_fc5_defer_submit{false};
+    bool fc5_submit_deferred() const { return m_d3d11.fc5_deferred_right(); }
+    int  fc5_finish_deferred_submit();   // 0 nothing ended, 1 xrEndFrame done, 2 xrEndFrame failed
+    // quadviews stage 2: an eye's kept image while the pair waits (null when none); unordered access when fc5_held_uav.
+    ID3D11Texture2D* fc5_held_image(int eye) const { return m_d3d11.fc5_held_image(eye); }
+    bool fc5_held_uav(int eye) const { return m_d3d11.fc5_held_uav(eye); }
     // HUD/F11 report F1: the F11 layer is submitted on every frame (transparent while closed). B1: panel HUD swapchain at the HUD's size.
     // F11 menu drawn into the eye images instead of its own layer (cmd f11image): the switch, whether the mod draws it
     // this frame (DLSS eye images, not the flat menu screen), and the menu quad of the last end-frame (pose x y z qx qy qz qw,
@@ -673,6 +690,29 @@ public:
     static inline std::atomic<bool> s_fc5_ui_fixed{true};
     static constexpr float kFc5UiCanvasH  = 1440.0f;
     static constexpr float kFc5UiRefWidth = 3072.0f;
+    // Far Cry 5 (cmd menuminview N, saved, default 0.33, 0 = off; author 27 Nov): the flat screen (menus, map, loading screens, cinematics on it, menus in VR) and the F11 panel always span at least this
+    // share of the headset's view, both eyes' outer edges together: across for the flat screen, up and down for F11. One made smaller by
+    // its distance or size settings is drawn larger, in the same place and shape. The defaults stay as they are (the flat screen, 2 m
+    // at 2.5 m, is 44 deg: 37-42% of the Quest 3, Pico 4, Index and Beyond views; F11 is 85 deg high).
+    static inline std::atomic<float> s_fc5_menu_min_share{1.0f / 3.0f};
+    // The smallest size (m) a panel at distance d needs to span that share of the views' field of view; 0 when off or not known yet.
+    static float fc5_menu_min_size(const std::vector<XrView>& views, float d, bool vertical) {
+        const float share = s_fc5_menu_min_share.load();
+        if (!(share > 0.0f) || !(d > 0.0f)) return 0.0f;
+        float lo = 0.0f, hi = 0.0f;
+        bool  any = false;
+        for (const auto& v : views) {
+            const float a = vertical ? v.fov.angleDown : v.fov.angleLeft;
+            const float b = vertical ? v.fov.angleUp : v.fov.angleRight;
+            if (!(b > a)) continue;
+            lo  = any ? std::min(lo, a) : a;
+            hi  = any ? std::max(hi, b) : b;
+            any = true;
+        }
+        if (!any) return 0.0f;
+        const float half = std::min(0.5f * share * (hi - lo), 1.4f);   // at most 80 deg either side of the middle
+        return 2.0f * d * std::tan(half);
+    }
     static inline bool s_fc5_hud_full_res{false};      // read from fc5vr_settings.txt at start ("hudfullres on"); applies at swapchain creation
     static inline uint32_t s_fc5_hud_res[2]{0, 0};     // the game render size = the HUD texture size
     // Far Cry 5 (black-flicker test): flush the immediate context before xrEndFrame.

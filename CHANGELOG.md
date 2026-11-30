@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1 nightly (30 November 2026, pre-release)
+Full notes: [release/RELEASE_NOTES_v1.1-nightly.md](release/RELEASE_NOTES_v1.1-nightly.md). Most of it is not tried in the headset yet.
+- **Added:** fishing with motion controls (cast, reel with the left trigger, point the rod to fight).
+- **Added:** the other hand can hold a pistol's grip (`pistolsupport off` for the old way).
+- **Added:** OFXR Bridge's menu driven by the controllers (`ofxrmenu off` for the old way).
+- **Added:** no forward-back rocking of the view when you stop walking (`stoprock off` for the old way).
+- **Added:** the launcher warns when the game is in a protected folder (Program Files, Windows).
+- **Added:** Steam Frame in the launcher; quad views in F11 > Experimental (off by default).
+- **Fixed:** lamps moved towards the gun with tracers on "Follow the muzzle"; lamp glows sat below their lamps.
+- **Fixed:** black patches on river and lake beds; fewer black blinks on the water.
+- **Fixed:** manual reload with an empty reserve; the game starting flat when the headset was not ready yet.
+- **Changed:** defaults: F11 opens at Advanced, even frame pacing on, foliage and decal sharpening on, GPU time log off.
+
 ## 1.0.6 (23 November 2026)
 Full notes: [release/RELEASE_NOTES_v1.0.6.md](release/RELEASE_NOTES_v1.0.6.md).
 - **Fixed:** driving with the sidearm out, the shots follow the gun (they went straight ahead of the vehicle).

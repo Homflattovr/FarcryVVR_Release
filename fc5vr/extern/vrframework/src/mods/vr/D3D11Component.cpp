@@ -267,6 +267,17 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         m_openxr.fc5_eye_images  = {0, 0};   // a new headset frame (also cleared after xrEndFrame)
     }
     const bool fc5_menu_proj_frame = s_fc5_menu_proj_latched;
+    // quadviews stage 1 (VR::m_fc5_defer_submit, set by the mod around a stereo pair's eye calls): each eye image kept at its present,
+    // sent with xrEndFrame after the calls (fc5_finish_deferred). Never with menuproj, AFW or OpenVR.
+    const bool fc5_defer_ok    = vr->m_fc5_defer_submit.load() && !fc5_menu_proj_frame && !vr->is_using_async_aer() && runtime->is_openxr() && runtime->ready();
+    bool       fc5_defer_right = false;
+    if (is_left_eye_frame && m_fc5_held_pending[1]) {
+        static int s_late = 0;
+        if (s_late++ < 5) {
+            spdlog::warn("[Quad] a deferred pair was not finished before the next left eye: ended now");
+        }
+        fc5_finish_deferred(vr);
+    }
 
     // Duplicate frames can sometimes cause the UI to get stuck on the screen.
     // and can lock up the compositor.
@@ -337,7 +348,11 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         if (runtime->is_openxr() && runtime->ready()) {
             LOG_VERBOSE("Copying left eye");
             // Far Cry 5 DLSS upscaling: the eye image composed at the eye's size replaces the back buffer.
-            if (!fc5_menu_proj_frame) m_openxr.copy(0, vr->m_fc5_eye_override ? vr->m_fc5_eye_override : (ID3D11Texture2D*)copy_from_tex.Get());
+            if (!fc5_menu_proj_frame) {
+                ID3D11Texture2D* eye_src = vr->m_fc5_eye_override ? vr->m_fc5_eye_override : (ID3D11Texture2D*)copy_from_tex.Get();
+                m_fc5_held_pending[0]    = fc5_defer_ok && fc5_hold(0, context.Get(), eye_src);
+                if (!m_fc5_held_pending[0]) m_openxr.copy(0, eye_src);
+            }
             if (!fc5_menu_proj_frame) fc5_backdrop_keep(context.Get(), 0, vr->m_fc5_eye_override ? vr->m_fc5_eye_override : (ID3D11Texture2D*)copy_from_tex.Get());
             // Never the swap chain's own back buffer: a reference held on it would make the game's ResizeBuffers fail.
             g_fc5_menu_src = vr->m_fc5_eye_override ? vr->m_fc5_eye_override : backbufferIs8Bit ? m_left_eye_tex.Get() : (ID3D11Texture2D*)copy_from_tex.Get();
@@ -442,7 +457,18 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         if (runtime->ready() && runtime->is_openxr()) {
             LOG_VERBOSE("Copying right eye");
             // Far Cry 5 DLSS upscaling: the eye image composed at the eye's size replaces the back buffer.
-            if (!fc5_menu_proj_frame) m_openxr.copy(1, vr->m_fc5_eye_override ? vr->m_fc5_eye_override : (ID3D11Texture2D*)copy_from_tex.Get());
+            if (!fc5_menu_proj_frame) {
+                ID3D11Texture2D* eye_src = vr->m_fc5_eye_override ? vr->m_fc5_eye_override : (ID3D11Texture2D*)copy_from_tex.Get();
+                fc5_defer_right          = m_fc5_held_pending[0] && fc5_defer_ok && fc5_hold(1, context.Get(), eye_src);
+                if (!fc5_defer_right) {
+                    if (m_fc5_held_pending[0]) {   // the left eye was kept but this one cannot be: both sent now, as before
+                        m_openxr.copy(0, m_fc5_held[0].Get());
+                        m_fc5_held_pending[0] = false;
+                        s_fc5_deferred_left_only++;
+                    }
+                    m_openxr.copy(1, eye_src);
+                }
+            }
             if (!fc5_menu_proj_frame) fc5_backdrop_keep(context.Get(), 1, vr->m_fc5_eye_override ? vr->m_fc5_eye_override : (ID3D11Texture2D*)copy_from_tex.Get());
             if (vr->is_using_async_aer() && !fc5_menu_proj_frame) {
                 ID3D11Texture2D* fresh_tex = vr->m_fc5_eye_override ? vr->m_fc5_eye_override : (ID3D11Texture2D*)copy_from_tex.Get();
@@ -491,12 +517,71 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
     }
 
     if (is_right_eye_frame || vr->is_using_async_aer()) {
+        if (fc5_defer_right) {
+            // quadviews stage 1: both eyes kept; the copies and xrEndFrame wait for VR::fc5_finish_deferred_submit().
+            m_fc5_held_pending[1] = true;
+            m_fc5_held_frame      = vr->m_presenter_frame_count;
+            m_fc5_held_menu_vr    = fc5_menu_vr_on;
+        } else {
+            fc5_end_headset_frame(vr, context.Get(), fc5_menu_proj_frame, fc5_menu_vr_on, scene_depth_tex.Get(), vr->m_presenter_frame_count);
+        }
+
+        // Desktop spectator view
+        if (runtime->ready() && vr->m_desktop_fix->value() && is_right_eye_frame) {
+            if (vr->m_desktop_fix_skip_present->value()) {
+                hook->ignore_next_present();
+            } else if (backbufferIs8Bit) {
+                context->CopyResource(backbuffer.Get(), m_left_eye_tex.Get());
+            } else {
+                DX11StateBackup backup{context.Get()};
+
+                ID3D11RenderTargetView* views[] = { m_backbuffer_rtv.Get() };
+                context->OMSetRenderTargets(1, views, nullptr);
+
+                m_sprite_batch->Begin();
+
+                D3D11_VIEWPORT viewport{};
+                viewport.Width = m_backbuffer_size[0];
+                viewport.Height = m_backbuffer_size[1];
+                m_sprite_batch->SetViewport(viewport);
+
+                context->RSSetViewports(1, &viewport);
+
+                D3D11_RECT scissor_rect{};
+                scissor_rect.left = 0;
+                scissor_rect.top = 0;
+                scissor_rect.right = m_backbuffer_size[0];
+                scissor_rect.bottom = m_backbuffer_size[1];
+
+                context->RSSetScissorRects(1, &scissor_rect);
+
+                RECT dest_rect{};
+                dest_rect.left = 0;
+                dest_rect.top = 0;
+                dest_rect.right = m_backbuffer_size[0];
+                dest_rect.bottom = m_backbuffer_size[1];
+
+                m_sprite_batch->Draw(m_left_eye_rt, DirectX::Colors::White);
+
+                m_sprite_batch->End();
+            }
+        }
+    }
+
+    return vr::VRCompositorError_None;
+}
+
+// The end of a headset frame (moved out of on_frame unchanged for quadviews; frame = the right eye's present count): frame
+// synchronisation for VERY_LATE, the HUD and F11 layers, menuproj, xrEndFrame.
+void D3D11Component::fc5_end_headset_frame(VR* vr, ID3D11DeviceContext* ctx, bool fc5_menu_proj_frame, bool fc5_menu_vr_on, ID3D11Texture2D* scene_depth_tex, int frame) {
+    auto runtime = vr->get_runtime();
+    ComPtr<ID3D11DeviceContext> context{ctx};
         if (runtime->ready()) {
             if (runtime->get_synchronize_stage() == VRRuntime::SynchronizeStage::VERY_LATE || !runtime->got_first_sync) {
-                runtime->synchronize_frame(vr->m_presenter_frame_count);
+                runtime->synchronize_frame(frame);
 
                 if (!runtime->got_first_poses) {
-                    runtime->update_poses(vr->m_presenter_frame_count + 1);
+                    runtime->update_poses(frame + 1);
                 }
             }
         }
@@ -504,7 +589,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         if (runtime->is_openxr() && vr->m_openxr->ready()) {
             if (runtime->get_synchronize_stage() == VRRuntime::SynchronizeStage::VERY_LATE || !vr->m_openxr->frame_began) {
                 LOG_VERBOSE("Beginning frame.");
-                vr->m_openxr->begin_frame(vr->m_presenter_frame_count);
+                vr->m_openxr->begin_frame(frame);
             }
 
             LOG_VERBOSE("Ending frame");
@@ -520,13 +605,13 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             const auto hud_index = (uint32_t)runtimes::OpenXR::SwapchainIndex::GAME_HUD;
             if (vr->m_fc5_hud_texture) {
                 m_openxr.copy(hud_index, vr->m_fc5_hud_texture);
-                hud_last_fresh = vr->m_presenter_frame_count;
+                hud_last_fresh = frame;
                 D3D11_TEXTURE2D_DESC hd{};
                 vr->m_fc5_hud_texture->GetDesc(&hd);
                 const float aspect = hd.Height > 0 ? (float)hd.Width / (float)hd.Height : 1.0f;
                 hud_layer.size = {vr->m_fc5_hud_width, vr->m_fc5_hud_width / aspect};
             }
-            if (vr->m_presenter_frame_count - hud_last_fresh < 120 && vr->m_fc5_hud_width > 0.0f) {
+            if (frame - hud_last_fresh < 120 && vr->m_fc5_hud_width > 0.0f) {
                 const auto& sc = vr->m_openxr->swapchains[hud_index];
                 hud_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                 hud_layer.space = vr->m_openxr->view_space;
@@ -602,6 +687,17 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                     const glm::mat4 to_panel = glm::inverse(rigid);
                     const auto&     sc0      = oxr->swapchains[oxr->eye_swapchain(0)];
                     const float     aspect   = sc0.height > 0 ? (float)sc0.width / (float)sc0.height : 1.0f;
+                    // menuminview (VR.hpp): 2 m wide, or wider when that is too small a share of the headset's view at this distance.
+                    float           panel_w  = 2.0f;
+                    if (const float need = VR::fc5_menu_min_size(sv, oxr->m_flat_screen_distance, false); need > panel_w) {
+                        static float logged_w = 0.0f;
+                        if (std::abs(need - logged_w) > 0.05f) {
+                            spdlog::info("[Menu] menuminview: the flat screen at {:.1f} m drawn {:.2f} m wide, not 2 m (at least {:.0f}% of the headset's view)",
+                                         oxr->m_flat_screen_distance, need, 100.0f * VR::s_fc5_menu_min_share.load());
+                            logged_w = need;
+                        }
+                        panel_w = need;
+                    }
                     float           consts[2][44]{};
                     // Menus in VR: the panel's opacity (none before the flat screen starts), the whole picture's brightness, the
                     // frozen play image's brightness and blur (mip level: sharp at full brightness, softer as it dims).
@@ -627,8 +723,8 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                         consts[e][13] = std::tan(sv[e].fov.angleRight);
                         consts[e][14] = std::tan(sv[e].fov.angleUp);
                         consts[e][15] = std::tan(sv[e].fov.angleDown);
-                        consts[e][16] = 2.0f;            // the quad layer's size: 2 m wide, the eye image's aspect
-                        consts[e][17] = 2.0f / aspect;
+                        consts[e][16] = panel_w;         // the quad layer's size: 2 m wide (menuminview: or wider), the eye image's aspect
+                        consts[e][17] = panel_w / aspect;
                         consts[e][18] = panel_a;
                         consts[e][19] = fade_k;
                         if (world > 0.0f) {
@@ -688,7 +784,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                                                                     : "back to the game's own eye images");
                 }
             }
-            auto result = vr->m_openxr->end_frame(quad_layers, vr->m_presenter_frame_count, scene_depth_tex != nullptr);
+            auto result = vr->m_openxr->end_frame(quad_layers, frame, scene_depth_tex != nullptr);
             m_openxr.fc5_eye_images = {0, 0};   // a new headset frame: no eye image given yet
 
             vr->m_openxr->needs_pose_update = true;
@@ -697,50 +793,81 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                 fc5_boot_vr_running();
             }
         }
+}
 
-        // Desktop spectator view
-        if (runtime->ready() && vr->m_desktop_fix->value() && is_right_eye_frame) {
-            if (vr->m_desktop_fix_skip_present->value()) {
-                hook->ignore_next_present();
-            } else if (backbufferIs8Bit) {
-                context->CopyResource(backbuffer.Get(), m_left_eye_tex.Get());
-            } else {
-                DX11StateBackup backup{context.Get()};
-
-                ID3D11RenderTargetView* views[] = { m_backbuffer_rtv.Get() };
-                context->OMSetRenderTargets(1, views, nullptr);
-
-                m_sprite_batch->Begin();
-
-                D3D11_VIEWPORT viewport{};
-                viewport.Width = m_backbuffer_size[0];
-                viewport.Height = m_backbuffer_size[1];
-                m_sprite_batch->SetViewport(viewport);
-
-                context->RSSetViewports(1, &viewport);
-
-                D3D11_RECT scissor_rect{};
-                scissor_rect.left = 0;
-                scissor_rect.top = 0;
-                scissor_rect.right = m_backbuffer_size[0];
-                scissor_rect.bottom = m_backbuffer_size[1];
-
-                context->RSSetScissorRects(1, &scissor_rect);
-
-                RECT dest_rect{};
-                dest_rect.left = 0;
-                dest_rect.top = 0;
-                dest_rect.right = m_backbuffer_size[0];
-                dest_rect.bottom = m_backbuffer_size[1];
-
-                m_sprite_batch->Draw(m_left_eye_rt, DirectX::Colors::White);
-
-                m_sprite_batch->End();
-            }
+// quadviews stage 1: a copy of an eye image, kept until the pair's calls are done (the eye image texture is reused by the next eye).
+bool D3D11Component::fc5_hold(int eye, ID3D11DeviceContext* ctx, ID3D11Texture2D* src) {
+    if (eye < 0 || eye > 1 || ctx == nullptr || src == nullptr) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC d{};
+    src->GetDesc(&d);
+    if (d.SampleDesc.Count != 1 || d.ArraySize != 1) {
+        return false;
+    }
+    auto& held = m_fc5_held[eye];
+    if (held != nullptr) {
+        D3D11_TEXTURE2D_DESC h{};
+        held->GetDesc(&h);
+        if (h.Width != d.Width || h.Height != d.Height || h.Format != d.Format || h.MipLevels != d.MipLevels) {
+            held.Reset();
         }
     }
+    if (held == nullptr) {
+        D3D11_TEXTURE2D_DESC n = d;
+        n.Usage          = D3D11_USAGE_DEFAULT;
+        // Shader resource: the swapchain copy stretches through a view when the sizes differ. Unordered access: quadviews' centre
+        // view is drawn into it (without, the image is still kept and sent, with no centre view).
+        n.BindFlags      = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        n.CPUAccessFlags = 0;
+        n.MiscFlags      = 0;
+        ComPtr<ID3D11Device> dev{};
+        ctx->GetDevice(&dev);
+        m_fc5_held_uav[eye] = dev != nullptr && SUCCEEDED(dev->CreateTexture2D(&n, nullptr, &held));
+        if (!m_fc5_held_uav[eye] && dev != nullptr) {
+            n.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            held.Reset();
+            dev->CreateTexture2D(&n, nullptr, &held);
+        }
+        if (dev == nullptr || held == nullptr) {
+            held.Reset();
+            if (s_fc5_hold_failed++ < 5) {
+                spdlog::warn("[Quad] eye {} image {}x{} format {} could not be kept: sent at once", eye, d.Width, d.Height, (int)d.Format);
+            }
+            return false;
+        }
+        spdlog::info("[Quad] deferred submit: eye {} kept in a {}x{} format {} copy{}", eye, d.Width, d.Height, (int)d.Format,
+                     m_fc5_held_uav[eye] ? "" : " (no unordered access: no centre view can be drawn into it)");
+    }
+    ctx->CopyResource(held.Get(), src);
+    return true;
+}
 
-    return vr::VRCompositorError_None;
+// quadviews stage 1: the kept images to the swapchains, then the end of the headset frame (as the right eye's present does
+// undeferred). A left eye kept alone (no right present in the pair) is sent without ending the frame, as before.
+bool D3D11Component::fc5_finish_deferred(VR* vr) {
+    if (!m_fc5_held_pending[0] && !m_fc5_held_pending[1]) {
+        return false;
+    }
+    auto runtime = vr->get_runtime();
+    ComPtr<ID3D11DeviceContext> context{};
+    g_framework->get_d3d11_hook()->get_device()->GetImmediateContext(&context);
+    const bool send = runtime->is_openxr() && runtime->ready() && context != nullptr;
+    if (send && m_fc5_held_pending[0]) {
+        m_openxr.copy(0, m_fc5_held[0].Get());
+    }
+    const bool right = m_fc5_held_pending[1];
+    if (send && right) {
+        m_openxr.copy(1, m_fc5_held[1].Get());
+    }
+    m_fc5_held_pending[0] = m_fc5_held_pending[1] = false;
+    if (!right) {
+        s_fc5_deferred_left_only++;
+        return false;
+    }
+    fc5_end_headset_frame(vr, context.Get(), false, m_fc5_held_menu_vr, nullptr, m_fc5_held_frame);
+    s_fc5_deferred_pairs++;
+    return true;
 }
 
 void D3D11Component::on_reset(VR* vr) {

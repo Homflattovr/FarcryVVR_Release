@@ -84,6 +84,8 @@ namespace fc5::dlss
     // At present (upscaling only): the eye image at the eye's size = DLSS output with the HUD
     // (what the back buffer adds over the pre-HUD image) laid on top. Null when not upscaling.
     ID3D11Texture2D* compose(ID3D11DeviceContext* ctx, ID3D11Texture2D* backbuffer, ID3D11ShaderResourceView* hud_layer = nullptr);
+    // quadviews stage 2: this call's DLSS output at the eye's size before the HUD and the overlays (null when this call has none).
+    ID3D11Texture2D* eye_hi();
     // Eye images composed per HUD method since the last call (layer over DLSS, layer over the stretched
     // game image, difference).
     std::string compose_stats();

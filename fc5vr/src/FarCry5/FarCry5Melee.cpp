@@ -683,6 +683,7 @@ void FarCry5Stereo::test_ctrl_glide_step()
 bool FarCry5Stereo::melee_weapon(uint32_t sig)
 {
     if (sig == 0) return false;
+    if (fc5::fishing::rod_hold() && fc5::fishing::is_rod(sig)) return false;   // fishrodhold (round 4): a fishing rod is held at its own made pose
     {
         std::lock_guard _{ m_mel_mtx };
         if (m_mel_force_on.contains(sig)) return true;

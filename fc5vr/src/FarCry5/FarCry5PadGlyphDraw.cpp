@@ -272,7 +272,8 @@ namespace fc5::padglyph
                                            "left grip + B", "menu", "left grip + menu", "left stick", "right stick", "left stick press",
                                            "right stick press", "left stick up", "left stick down", "left stick left", "left stick right",
                                            "left grip + stick", "left grip + stick up", "left grip + stick down", "left grip + stick left",
-                                           "left grip + stick right", "right stick up", "right stick down" };
+                                           "left grip + stick right", "right stick up", "right stick down",
+                                           "move the controller" };
         const int k = int(i);
         return k >= 0 && k < int(Icon::Count) ? kNames[k] : "?";
     }
@@ -342,6 +343,23 @@ namespace fc5::padglyph
         case Icon::StickRDown: {
             stick(cv, { 32.0f, 32.0f }, 23.0f, "R");
             arrow(cv, icon == Icon::StickRUp ? 0 : 1, { 32.0f, 32.0f }, 31.0f, 10.0f);
+            break;
+        }
+        case Icon::MoveCtrl: {
+            // A motion controller (ring on top, handle below), tilted, with orange motion arcs either side: "move it around".
+            std::vector<Seg> l1, l2, r1, r2;
+            arc(l1, { 32.0f, 34.0f }, 22.0f, 145.0f, 215.0f, 8);
+            arc(l2, { 32.0f, 34.0f }, 29.0f, 150.0f, 210.0f, 8);
+            arc(r1, { 32.0f, 34.0f }, 22.0f, -35.0f, 35.0f, 8);
+            arc(r2, { 32.0f, 34.0f }, 29.0f, -30.0f, 30.0f, 8);
+            for (auto* v : { &l1, &l2, &r1, &r2 }) cv.strokes(*v, 3.4f, kBlack);
+            for (auto* v : { &l1, &l2, &r1, &r2 }) cv.strokes(*v, 1.9f, kOrange);
+            cv.circle({ 32.0f, 17.0f }, 13.0f, kBlack);
+            cv.circle({ 32.0f, 17.0f }, 10.5f, kRing);
+            cv.circle({ 32.0f, 17.0f }, 6.5f, kBlack);
+            cv.rrect(25.0f, 22.0f, 39.0f, 61.5f, 6.0f, kBlack);
+            cv.rrect(27.5f, 24.5f, 36.5f, 59.0f, 4.0f, kBody);
+            cv.circle({ 32.0f, 32.0f }, 3.0f, kCap);
             break;
         }
         case Icon::LGripStick: {

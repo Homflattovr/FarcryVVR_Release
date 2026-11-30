@@ -1,4 +1,5 @@
 #include "FarCry5Scope.h"
+#include "FarCry5Quad.h"
 #include "FarCry5Stereo.h"
 #include "FarCry5Aim.h"
 #include "FarCry5Dlss.h"
@@ -605,6 +606,8 @@ void main(uint2 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             ID3D11Resource* res{ nullptr };
             ID3D11Resource* backup{ nullptr };
             ID3D11Resource* scope{ nullptr };
+            ID3D11Resource* quad[2]{};        // quadviews: each eye's centre view's own copy (slots 1, 2)
+            bool            quad_valid[2]{};
             bool            scope_valid{ false };
             bool            failed{ false };
         };
@@ -713,7 +716,7 @@ void main(uint2 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             auto& h = g_hist[i];
             h.res->AddRef();
             if (h.res->Release() > 1) { ++i; continue; }
-            for (auto* r : { h.backup, h.scope }) if (r) r->Release();
+            for (auto* r : { h.backup, h.scope, h.quad[0], h.quad[1] }) if (r) r->Release();
             g_hist_set.erase(h.res);
             h.res->Release();
             g_hist[i] = g_hist.back();
@@ -726,7 +729,7 @@ void main(uint2 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     size_t hist_count() { return g_hist.size(); }
     bool   hist_has(ID3D11Resource* res) { return res && g_hist_set.contains(res); }
 
-    void hist_before(ID3D11DeviceContext* ctx, bool load_scope)
+    void hist_before(ID3D11DeviceContext* ctx, bool load_scope, int slot)
     {
         hist_prune();
         ID3D11Device* dev = nullptr;
@@ -735,15 +738,17 @@ void main(uint2 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         for (size_t i = 0; i < g_hist.size(); ++i) {
             auto& h = g_hist[i];
             if (h.failed) continue;
+            ID3D11Resource*& own   = slot == 1 || slot == 2 ? h.quad[slot - 1] : h.scope;   // the scope's or a quadviews centre view's copy
+            const bool       valid = slot == 1 || slot == 2 ? h.quad_valid[slot - 1] : h.scope_valid;
             if (!h.backup) h.backup = clone(dev, h.res);
-            if (!h.scope) h.scope = clone(dev, h.res);
-            if (!h.backup || !h.scope) {
+            if (!own) own = clone(dev, h.res);
+            if (!h.backup || !own) {
                 h.failed = true;
                 spdlog::error("[Scope] history texture {} could not be copied: left alone in the scope call", describe(h.res));
                 continue;
             }
             ctx->CopyResource(h.backup, h.res);
-            if (load_scope && h.scope_valid && int(i) >= g_load_lo && int(i) < g_load_hi) ctx->CopyResource(h.res, h.scope);
+            if (load_scope && valid && int(i) >= g_load_lo && int(i) < g_load_hi) ctx->CopyResource(h.res, own);
         }
         dev->Release();
     }
@@ -784,13 +789,14 @@ void main(uint2 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         r.res.emplace(key ^ (uint64_t(k & 63) * 0x9E3779B97F4A7C15ull), res);
     }
 
-    int hist_after(ID3D11DeviceContext* ctx, int right_frame, bool swap_pairs)
+    int hist_after(ID3D11DeviceContext* ctx, int right_frame, bool swap_pairs, int slot)
     {
         std::unordered_map<ID3D11Resource*, Hist*> by_res;
         for (auto& h : g_hist) {
-            if (h.failed || !h.backup || !h.scope) continue;
-            ctx->CopyResource(h.scope, h.res);
-            h.scope_valid = true;
+            ID3D11Resource* own = slot == 1 || slot == 2 ? h.quad[slot - 1] : h.scope;
+            if (h.failed || !h.backup || !own) continue;
+            ctx->CopyResource(own, h.res);
+            (slot == 1 || slot == 2 ? h.quad_valid[slot - 1] : h.scope_valid) = true;
             ctx->CopyResource(h.res, h.backup);
             by_res[h.res] = &h;
         }
@@ -957,6 +963,7 @@ bool FarCry5Stereo::scope_call_begin(int right_frame)
     s.hud_drawn        = m_hud_drawn;
     s.weapon_cb        = m_weapon_cb;
     s.world_cb         = m_world_cb;
+    s.ssr              = m_ssr;
     m_scope_presents_before = m_presents;
     m_scope_world_views     = 0;
     m_frame        = right_frame;
@@ -993,6 +1000,7 @@ void FarCry5Stereo::scope_call_end(double cpu_ms)
     m_hud_drawn                = s.hud_drawn;
     m_weapon_cb                = s.weapon_cb;
     m_world_cb                 = s.world_cb;
+    m_ssr                      = s.ssr;
     m_frame                    = s.frame;
     m_scope_calls++;
     m_scope_calls_window++;
@@ -1031,6 +1039,14 @@ void FarCry5Stereo::scope_call_end(double cpu_ms)
 // The SMAA draw of the scope call: its target is the scope's picture (before the HUD).
 void FarCry5Stereo::scope_capture(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv)
 {
+    if (m_quad_call) {
+        // quadviews stage 2: the left eye's centre view, kept for the compose (FarCry5Quad.cpp); the scope's picture is not touched.
+        ID3D11Resource* qr = nullptr;
+        if (rtv) rtv->GetResource(&qr);
+        if (qr && fc5::quad::capture(ctx, qr, m_frame.load() & 1, UINT(m_quad_corner_w), UINT(m_quad_corner_h))) m_quad_insets_window++;
+        if (qr) qr->Release();
+        return;
+    }
     if (!rtv || !m_scope_cam.valid) return;
     ID3D11Resource* r = nullptr;
     rtv->GetResource(&r);
@@ -1139,7 +1155,7 @@ bool FarCry5Stereo::scope_skip_ps(ID3D11PixelShader* ps)
         }
         it = g_skip_bits.emplace(ps, effect_bits(names)).first;
     }
-    const uint32_t hit = it->second & uint32_t(m_scope_skip.load());
+    const uint32_t hit = it->second & uint32_t(scope_skip_mask());
     if (hit && g_skip_named.insert(ps).second) {
         std::lock_guard _{ m_ps_mtx };
         if (auto n = m_ps_names.find(ps); n != m_ps_names.end()) log_skip(hit, n->second, "pixel shader");
@@ -1158,7 +1174,7 @@ bool FarCry5Stereo::scope_skip_cs(ID3D11ComputeShader* cs)
         }
         it = g_skip_bits.emplace(cs, effect_bits(names)).first;
     }
-    const uint32_t hit = it->second & uint32_t(m_scope_skip.load());
+    const uint32_t hit = it->second & uint32_t(scope_skip_mask());
     if (hit && g_skip_named.insert(cs).second) {
         std::lock_guard _{ m_ps_mtx };
         if (auto n = m_cs_names.find(cs); n != m_cs_names.end()) log_skip(hit, n->second, "compute shader");
@@ -1196,8 +1212,10 @@ void FarCry5Stereo::scope_scissor(ID3D11DeviceContext* ctx)
         const float kx = float(W) / float(w), ky = float(H) / float(h);
         if (std::abs(kx - ky) < 0.02f * kx && kx <= 64.0f) {   // half, quarter... sizes match; square targets (lake, cube faces) do not
             screen_shape   = true;
-            const float c  = float(m_scope_corner + 48);
-            want           = { 0, 0, LONG(std::min(float(w), std::ceil(c / kx))), LONG(std::min(float(h), std::ceil(c / ky))) };
+            // quadviews stage 3a: the centre view's corner is its own width and height (not square).
+            const float c  = float((m_quad_call ? m_quad_corner_w : m_scope_corner) + 48);
+            const float cy = float((m_quad_call ? m_quad_corner_h : m_scope_corner) + 48);
+            want           = { 0, 0, LONG(std::min(float(w), std::ceil(c / kx))), LONG(std::min(float(h), std::ceil(cy / ky))) };
         }
     }
     const RsClone* rc = screen_shape ? clone_for(ctx, g_game_rs) : nullptr;

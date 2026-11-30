@@ -3,7 +3,8 @@
 # Every push to main: the zip as a build artifact. Run by hand with a release name (Actions > Build > Run workflow):
 # also a GitHub release of that name, tagged on the built commit, with the zip and SHA256.txt attached.
 # Pushing a tag v*, alpha_* or beta_* does the same with the tag as the release name (title from release\RELEASE_TITLE_<tag>.txt).
-# alpha_* and beta_* releases are pre-releases; any other name (v1.0, ...) is a full release, marked as the latest.
+# alpha_* and beta_* releases, and any name with "nightly" in it (v1.1-nightly), are pre-releases; any other name (v1.0, ...)
+# is a full release, marked as the latest.
 name: Build
 
 on:
@@ -92,6 +93,6 @@ jobs:
           $notes = "release\RELEASE_NOTES_$($env:REL).md"
           if (-not (Test-Path $notes)) { $notes = 'CHANGELOG.md' }
           $title = if ($env:TITLE) { "Far Cry 5 VR $($env:TITLE)" } else { $env:REL }
-          # alpha_* / beta_*: a pre-release; v* and any other name: a full release, marked as the latest.
-          $pre = if ($env:REL -match '^(alpha|beta)_') { '--prerelease' } else { '--latest' }
-          gh release create $env:REL "out\FC5VR_$($env:REL).zip" out\SHA256.txt --target $env:GITHUB_SHA --title $title --notes-file $notes $pre
+          # alpha_* / beta_* / *nightly*: a pre-release (not the latest); v* and any other name: a full release, marked as the latest.
+          $pre = @(if ($env:REL -match '^(alpha|beta)_|nightly') { '--prerelease'; '--latest=false' } else { '--latest' })
+          gh release create $env:REL "out\FC5VR_$($env:REL).zip" out\SHA256.txt --target $env:GITHUB_SHA --title $title --notes-file $notes @pre

@@ -56,5 +56,9 @@ namespace fc5::cullhead
     void pending_turn(float yaw_rad, float game_yaw0, int frame0);
     // Optional (default on): false leaves the game's culling camera alone. Where the mod draws the game's own view, Rel is the identity anyway.
     void set_active(bool on);
+    // quadviews (quadcull, render thread): while a centre view's call runs, the main view is culled from that eye (eye_view, as
+    // on_main_upload's) with its side planes fitted to the centre's edge directions (world, n of them) plus 3 deg, narrower than the
+    // eye's. on false: as before.
+    void set_centre(bool on, const glm::mat4& eye_view = glm::mat4(1.0f), const glm::vec3* dirs = nullptr, int n = 0);
     std::string status();
 }

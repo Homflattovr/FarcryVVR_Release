@@ -297,6 +297,11 @@ struct FarCry5Stereo::GunStillState
     uint32_t  held_sig{ 0 };
     bool      held_axes{ false };
     bool      held_melee{ false };   // melee fix 3: a melee weapon on the sling at its made sling pose
+    // fishrodhold (round 4, FarCry5Fishing.h): the game's own hold of the rod in hand that the made pose is turned from (its learned
+    // standing pose, else the game's pose once the rod has been out 1.5 s), per rod.
+    uint32_t  rod_sig{ 0 };
+    bool      rod_r_ok{ false }, rod_said{ false }, rod_shape_said{ false };
+    glm::quat rod_r{ 1.0f, 0.0f, 0.0f, 0.0f };
     // melee fix 4: the weapon's pose as this update draws it, game camera axes: the game's own pose eased toward the held one by alpha
     // (melee_drawn_line: the hit line, the swept points, the game's rays and weaponcollide's ray of a melee weapon follow it).
     Pose      drawn{};
@@ -1277,6 +1282,9 @@ glm::mat4 FarCry5Stereo::gun_still(int frame, const glm::vec3& cam)
     const float out_s   = std::chrono::duration<float>(now - s.sig_t).count();
     const bool  vehicle = m_in_vehicle.load();
     const Pose  qp      = to_pose(Q);
+    // fishrodhold (round 4): a fishing rod is held at its made pose below: no standing pose learned or dropped, no reload from pad X or the
+    // game's left hand (the reel hand leaves the rod all the time while fishing).
+    const bool  rod_now = sig != 0 && fc5::fishing::rod_hold() && fc5::fishing::is_rod(sig);
     // sightaim (FarCry5Sight.cpp): the game's pose while it aims down sights gives the weapon's sight line.
     sight_note_pose(sig, Q, new_update, !s.reload && !throwing && !manual_reload);
 
@@ -1343,7 +1351,7 @@ glm::mat4 FarCry5Stereo::gun_still(int frame, const glm::vec3& cam)
             s.reload = false;
             spdlog::info("[Motion] gunstill: reload over: reloadmanual holds the gun while the game reloads unseen");
         }
-        if (!s.reload && !manual_reload && (pad_go || by_hand)) {
+        if (!s.reload && !manual_reload && !rod_now && (pad_go || by_hand)) {
             if (pad_go) s.pad_t = clock::time_point{};
             s.reload     = true;
             s.reload_why = pad_go ? "pad X" : "the game's left hand left the gun";
@@ -1375,7 +1383,7 @@ glm::mat4 FarCry5Stereo::gun_still(int frame, const glm::vec3& cam)
         // The hand off its place for 6 s on foot, below a walk, with no reload: this weapon's learned pose or hand place is wrong
         // (until 19 Oct such a hand started a "reload" that reached 6 s and dropped it). Learned again.
         if (!hand_off || vehicle || s.reload || manual_reload || fast_move || s.speed >= 1.0f) s.hand_off_t = now;
-        else if (ref.ok && now - s.hand_off_t > std::chrono::seconds(6)) {
+        else if (ref.ok && !rod_now && now - s.hand_off_t > std::chrono::seconds(6)) {
             spdlog::info("[Motion] gunstill: weapon {}'s standing pose dropped (the game's left hand stayed {:.0f} cm from its place for 6 s): {}", sig, s.hand_off_cm, ref.first_ok ? "back to its first learned pose" : "learned again");
             GunStillState::drop(ref);
             s.hand_off_t = now;
@@ -1437,7 +1445,7 @@ glm::mat4 FarCry5Stereo::gun_still(int frame, const glm::vec3& cam)
                          100.0f * glm::length(qp.t - ref.pose.t), angle_deg(qp.r, ref.pose.r));
         }
         if (!big) ref.big_said = false;
-        const bool calm = quiet_now && steady && in_hands && !hand_off && !m_mo.slung && !big;
+        const bool calm = quiet_now && steady && in_hands && !hand_off && !m_mo.slung && !big && !rod_now;   // fishrodhold: a rod's pose is made, not learned
         // A weapon out 5 s and still not learned: why, once per weapon (author 27 Oct: 5694 never learned).
         if (!ref.ok && out_s > 5.0f && s.unlearned_said.insert(sig).second)
             spdlog::info("[Motion] gunstill: weapon {} not learned after 5 s: gun at ({:.2f}, {:.2f}, {:.2f}) in the camera's axes (in the hands needs z < -0.10, y > -0.45), "
@@ -1522,7 +1530,7 @@ glm::mat4 FarCry5Stereo::gun_still(int frame, const glm::vec3& cam)
             }
             ref.ok      = true;
             ref.settled = ref.settled || reached;
-        } else if (!ref.ok && out_s > 1.2f && !s.reload && !manual_reload && !throwing && !vehicle && in_hands && !m_mo.slung && !fast_move && s.speed < 1.5f && steady &&
+        } else if (!ref.ok && !rod_now && out_s > 1.2f && !s.reload && !manual_reload && !throwing && !vehicle && in_hands && !m_mo.slung && !fast_move && s.speed < 1.5f && steady &&
                    now - s.last_moving > std::chrono::milliseconds(500)) {
             // Never still yet: a first guess once the draw animation is over (taken again when standing still). Not while
             // sprinting, on the sling or with the gun moving (author 20 Oct 16:11 / 16:19: the AR-15's guess was taken while
@@ -1794,6 +1802,61 @@ glm::mat4 FarCry5Stereo::gun_still(int frame, const glm::vec3& cam)
             }
         }
     }
+    // fishrodhold (round 4, FarCry5Fishing.h; author 28 Nov 20:22Z: the rod): a fishing rod in hand is held at a made pose: its length (rod_shape: the mesh's long axis, read once from its vertices; +Y
+    // until then) along the aim's axis raised fishrodpitch deg, turned there from the game's own hold of the rod by the least rotation (so the
+    // reel keeps the side the game gives it), the game's right hand on it (gunaxes' measure; the rod's origin until measured) at the grip point.
+    // His 21:14-21:20 log: held at the standing pose learned during the fishing animation (its mesh's +Y 122 deg off the aim, the origin
+    // 37 cm from the reference grip point on the controller), the game's rod 24 cm / 77-117 deg from it.
+    if (!melee_hold && rod_now) {
+        if (s.rod_sig != sig) {
+            s.rod_sig        = sig;
+            s.rod_r_ok       = false;
+            s.rod_said       = false;
+            s.rod_shape_said = false;
+        }
+        if (!s.rod_r_ok && (ref.ok || (out_s > 1.5f && !throwing))) {
+            s.rod_r    = ref.ok ? ref.pose.r : qp.r;
+            s.rod_r_ok = true;
+        }
+        if (s.rod_r_ok) {
+            glm::vec3  axis{ 0.0f, 1.0f, 0.0f }, tip{ 0.0f, 1.6f, 0.0f };
+            const bool measured = rod_shape(sig, axis, tip);
+            const glm::vec3 d  = glm::normalize(glm::mat3_cast(s.rod_r) * axis);
+            const float     pr = glm::radians(fc5::fishing::rod_pitch_deg());
+            const glm::vec3 f{ 0.0f, std::sin(pr), -std::cos(pr) };
+            // The least rotation taking d onto f (half-way quaternion; d opposite f: half a turn about the camera's x).
+            const float     cd = glm::dot(d, f);
+            glm::quat       turn{ 1.0f, 0.0f, 0.0f, 0.0f };
+            if (cd < -0.9999f) {
+                turn = glm::angleAxis(3.14159265f, glm::vec3{ 1.0f, 0.0f, 0.0f });
+            } else {
+                const glm::vec3 v = glm::cross(d, f);
+                turn              = glm::normalize(glm::quat{ 1.0f + cd, v.x, v.y, v.z });
+            }
+            const glm::quat R = glm::normalize(turn * s.rod_r);
+            glm::vec3       c{ m_grip_hand_ref[0].load(), m_grip_hand_ref[1].load(), m_grip_hand_ref[2].load() };
+            if (m_grip_by_hand.load()) {
+                std::lock_guard _{ m_weapon_cal_mtx };
+                if (auto it = m_grip_hand.find(sig); it != m_grip_hand.end() && it->second.ok) c = it->second.c;
+            }
+            const auto&     ax = s.axes[sig];
+            const glm::vec3 hh = ax.n >= 3 ? ax.h : glm::vec3{ 0.0f };
+            hpose     = Pose{ R, c - R * hh };
+            axes_hold = true;
+            if (!s.rod_said) {
+                s.rod_said = true;
+                spdlog::info("[Motion] fishrodhold: rod {} held along the controller, raised {:.0f} deg: its length the mesh's ({:.2f}, {:.2f}, {:.2f}) ({}; tip at "
+                             "({:.2f}, {:.2f}, {:.2f})), turned {:.0f} deg from the game's hold ({}), {} at the grip point ({:.3f}, {:.3f}, {:.3f})",
+                             sig, fc5::fishing::rod_pitch_deg(), axis.x, axis.y, axis.z, measured ? "read from its vertices" : "not read yet: +Y", tip.x, tip.y, tip.z,
+                             glm::degrees(std::acos(std::clamp(cd, -1.0f, 1.0f))), ref.ok ? "its learned standing pose" : "as the game held it", ax.n >= 3 ? "the game's right hand on it" : "its origin",
+                             c.x, c.y, c.z);
+            }
+            if (measured && !s.rod_shape_said) {
+                s.rod_shape_said = true;
+                s.rod_said       = false;   // logged again with the measured axis
+            }
+        }
+    }
     // gunorigin (author 5 Nov 11:46): the point put on the
     // controller is the gun's grip point: the game's own right hand on it once gripbyhand has measured it, else the one-for-all grip of the
     // reference SMG (m_grip_hand_ref, 0.06 -0.19 -0.215 in the game camera's axes). gunaxes puts the gun's measured hand there. A gun neither
@@ -1847,7 +1910,7 @@ glm::mat4 FarCry5Stereo::gun_still(int frame, const glm::vec3& cam)
     const bool switch_hold = !melee_hold && known && !throwing && weapon_switch_holds(sig);
     if (switch_hold) s.reload = false;
     const bool hold = melee_hold ? !throwing
-                                 : switch_hold || (m_gun_still.load() && known && !s.reload && !throwing && glm::length(qp.t - hpose.t) < 0.6f);
+                                 : switch_hold || (m_gun_still.load() && known && !s.reload && !throwing && glm::length(qp.t - hpose.t) < (rod_now ? 2.0f : 0.6f));   // fishrodhold: the game swings its rod far
     s.alpha         = switch_hold ? 1.0f : std::clamp(s.alpha + (hold ? 1.0f : -1.0f) * da / std::max(0.02f, m_gst_ease.load()), 0.0f, 1.0f);
     // melee fix 4: the pose this update draws (the game's own eased toward the held one), for melee_drawn_line.
     s.drawn       = s.alpha <= 0.0f ? qp : Pose{ glm::normalize(glm::slerp(qp.r, hpose.r, s.alpha)), glm::mix(qp.t, hpose.t, s.alpha) };
@@ -3020,6 +3083,7 @@ const char* FarCry5Stereo::gun_axes_status() const
 bool FarCry5Stereo::two_hand_blocked(uint32_t sig)
 {
     if (two_hand_game_blocked(sig)) return true;
+    if (fc5::fishing::rod_hold() && fc5::fishing::is_rod(sig)) return true;   // fishrodhold (round 4): the rod in one hand, the other reels
     if (melee_weapon(sig)) return true;   // melee fix 17 (author 16 Nov 13:27Z): a melee weapon is held in one hand only, the other hand stays free
     std::lock_guard _{ m_weapon_cal_mtx };
     return m_two_hand_block.contains(sig);

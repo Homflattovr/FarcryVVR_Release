@@ -863,7 +863,7 @@ void Framework::on_screen_to_client(auto result, auto wnd, auto point) {
 
 
 bool Framework::on_clip_cursor(auto lpRect) {
-    if(m_draw_ui) {
+    if(m_draw_ui || s_fc5_hold_cursor.load()) {   // ofxrmenu cursor on (test): OFXR's menu open
         *lpRect = nullptr;
         return true;
     }
@@ -1244,8 +1244,8 @@ void Framework::draw_ui() {
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 
     if (!m_draw_ui) {
-        // remove SetCursorPos patch
-        if (!VRConfig::get()->is_always_show_cursor()) {
+        // remove SetCursorPos patch (ofxrmenu: kept while OFXR's own menu is open, so the game does not hold the cursor in the middle)
+        if (!VRConfig::get()->is_always_show_cursor() && !s_fc5_hold_cursor.load()) {
             remove_set_cursor_pos_patch();
         } else {
             patch_set_cursor_pos();

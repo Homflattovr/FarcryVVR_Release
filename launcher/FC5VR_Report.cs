@@ -20,7 +20,24 @@ static class GameWatch
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder name, ref uint size);
     const uint SYNCHRONIZE = 0x00100000, PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    // One FarCry5.exe seen after Play: where it ran from, how long, how it ended.
+    public class Run
+    {
+        public string Path;
+        public DateTime Seen;
+        public double Seconds;
+        public uint Code;
+    }
+
+    static string ImagePath(IntPtr h)
+    {
+        var sb = new StringBuilder(1024);
+        uint n = (uint)sb.Capacity;
+        return QueryFullProcessImageName(h, 0, sb, ref n) ? sb.ToString(0, (int)n) : null;
+    }
 
     // The handle is opened as soon as the game is seen, so its exit code can still be read after it closed.
     static IntPtr OpenGame(TimeSpan within)
@@ -36,20 +53,37 @@ static class GameWatch
         return IntPtr.Zero;
     }
 
-    // Blocks until the game has closed. found: it started at all (within 3 min); code: the last process's exit code.
-    public static void WaitForGame(out bool found, out uint code)
+    // Blocks until the game has closed. found: it started at all (within 3 min); code: the last process's exit code;
+    // runs: every FarCry5.exe seen, in order (the first is usually the short start that hands over to Steam / Ubisoft Connect).
+    public static void WaitForGame(out bool found, out uint code, out List<Run> runs)
     {
         found = false;
         code = 0;
+        runs = new List<Run>();
         var h = OpenGame(TimeSpan.FromMinutes(3));
         while (h != IntPtr.Zero) {
             found = true;
+            var run = new Run { Path = ImagePath(h), Seen = DateTime.Now };
             WaitForSingleObject(h, 0xFFFFFFFF);
             GetExitCodeProcess(h, out code);
             CloseHandle(h);
-            // A relaunch (Steam -> Ubisoft Connect -> the game again) comes within seconds.
-            h = OpenGame(TimeSpan.FromSeconds(20));
+            run.Code = code;
+            run.Seconds = (DateTime.Now - run.Seen).TotalSeconds;
+            runs.Add(run);
+            // A relaunch (Steam -> Ubisoft Connect -> the game again) comes within seconds from Steam, but Ubisoft Connect
+            // can first start itself, sign in, update or ask about cloud saves (27 Nov report: no relaunch in the old 20 s).
+            h = OpenGame(TimeSpan.FromSeconds(runs.Count == 1 && run.Seconds < 30 ? 120 : 20));
         }
+    }
+
+    // "D:\Far Cry 5\bin\FarCry5.exe 1.2 s exit 0x00000000; ..." for the report.
+    public static string Describe(List<Run> runs)
+    {
+        if (runs == null || runs.Count == 0) return "none";
+        var parts = new List<string>();
+        foreach (var r in runs)
+            parts.Add(string.Format(CultureInfo.InvariantCulture, "{0} {1:HH:mm:ss} for {2:0.0} s, exit 0x{3:X8}", r.Path ?? "(path not readable)", r.Seen, r.Seconds, r.Code));
+        return string.Join("; ", parts);
     }
 }
 
@@ -188,6 +222,36 @@ static class Report
         } catch { return null; }
     }
 
+    // The Far Cry 5 folders Ubisoft Connect has registered (Installs\<id>\InstallDir holding bin\FarCry5.exe). Ubisoft Connect
+    // restarts the game from there, whichever FarCry5.exe was started: a mod installed in another copy never loads.
+    public static List<string> UbisoftGameDirs()
+    {
+        var dirs = new List<string>();
+        foreach (var key in new[] { @"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs", @"SOFTWARE\Ubisoft\Launcher\Installs" }) {
+            try {
+                using (var k = Registry.LocalMachine.OpenSubKey(key)) {
+                    if (k == null) continue;
+                    foreach (var id in k.GetSubKeyNames()) {
+                        var d = Reg(Registry.LocalMachine, key + "\\" + id, "InstallDir");
+                        if (string.IsNullOrEmpty(d)) continue;
+                        d = d.Replace('/', '\\').TrimEnd('\\');
+                        var exe = Path.Combine(d, @"bin\FarCry5.exe");
+                        if (File.Exists(exe) && !dirs.Exists(x => string.Equals(x, d, StringComparison.OrdinalIgnoreCase))) dirs.Add(d);
+                    }
+                }
+            } catch { }
+        }
+        return dirs;
+    }
+
+    // True when the path is FarCry5.exe in this bin folder.
+    public static bool SameGame(string exe, string bin)
+    {
+        if (string.IsNullOrEmpty(exe)) return true;   // not readable: not taken for another copy
+        try { return string.Equals(Path.GetFullPath(Path.GetDirectoryName(exe)).TrimEnd('\\'), Path.GetFullPath(bin).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
+        catch { return true; }
+    }
+
     static void Layers(StringBuilder sb, RegistryKey root, string label)
     {
         try {
@@ -271,6 +335,9 @@ static class Report
         try {
             var ubi = Launcher.UbisoftOverlayOn();
             sb.AppendLine("Ubisoft Connect overlay: " + (ubi == null ? "setting not found" : ubi == true ? "on" : "off"));
+            var ud = UbisoftGameDirs();
+            sb.AppendLine("Ubisoft Connect's Far Cry 5 folders: " + (ud.Count == 0 ? "none registered" : string.Join(", ", ud)) +
+                          (ud.Count > 0 && !bin.ToLowerInvariant().Contains(@"\steamapps\") && !ud.Exists(d => SameGame(Path.Combine(d, @"bin\FarCry5.exe"), bin)) ? " (NOT this bin folder: Ubisoft Connect starts that copy, without the mod)" : ""));
         } catch { }
         sb.AppendLine("DLLs in bin:");
         try {

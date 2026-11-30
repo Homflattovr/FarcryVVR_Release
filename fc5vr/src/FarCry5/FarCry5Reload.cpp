@@ -672,6 +672,7 @@ namespace
     // Off: the hold stays until the weapon is loaded by hand.
     std::atomic<bool>  g_no_stuck{ true };
     constexpr float    kStuckSecs = 6.0f;
+    constexpr float    kOutStuckSecs = 4.0f;   // reloadshortreserve's backstop: a magazine out with none in the pouch, released after this
     constexpr float    kPendingMaxSecs = 12.0f;   // reloadnostuck: the game's reload tapped and its clip not grown: not waited for after this
     // reloadhighlight (manualreload40; saved, default on): the boxes measured per weapon this session (g_list_mtx).
     std::atomic<bool>  g_hl_on{ true };
@@ -2866,9 +2867,24 @@ void update(const In& in_game, Out& out)
         if (cyl_target < 0 && g_cyl[i] == 0) cyl_target = i;
     }
     const bool cyl_full  = rev && g_cyl_known && cyl_target < 0;
+    // reloadshortreserve: the magazine out of the gun and rounds in the game's clip not loaded by hand (the wrist's "aside": the clip less
+    // the round reloadkeepone keeps there): they are the pouch's magazine, even at reserve 0. The game's own reload, tapped at the drop
+    // because the reserve was short of a full clip (reloadnogame), moves the whole reserve into the clip; a fill by reloadnogame that
+    // takes the last rounds leaves reserve 0 too. Until now reserve 0 emptied the pouch with the magazine out: the gun held from firing
+    // with no way to load it but a weapon switch (author 30 Nov 10:17:27, AR-C clip 22, reserve 8: wrist 0/40/30 for 11 s).
+    // The same deadlock as the "ran dry" case above (owed), which stays as it was.
+    const bool aside_out = !tube && !rev && !g_mag_in_gun && in.ammo_ok && in.clip > (keep_one() && keep_res(in.reserve) ? 1 : 0);
     const bool no_spare  = tube ? in.ammo_ok && in.reserve <= 0 && in.clip <= by_hand
                          : rev  ? in.ammo_ok && in.reserve <= 0 && in.clip <= cyl_live
-                                : in.ammo_ok && in.reserve == 0 && !owed;
+                                : in.ammo_ok && in.reserve == 0 && !owed && !aside_out;
+    {
+        static bool drained_said = false;   // said once each time the case starts
+        const bool  drained      = aside_out && in.reserve == 0 && !owed;
+        if (drained && !drained_said && g_log.load())
+            spdlog::info("[Reload] reloadshortreserve: the game's reload drained the reserve (weapon {}, clip {}, reserve 0) with the magazine out: the pouch holds the {} round(s) aside",
+                         in.sig, in.clip, in.clip - (keep_one() && keep_res(in.reserve) ? 1 : 0));
+        drained_said = drained;
+    }
     const float open_t   = ms_since(g_open_t, now) / (kSwingSecs * 1000.0f);
     float       open_f   = std::clamp(g_open ? open_t : 1.0f - open_t, 0.0f, 1.0f);
     // reloadcoverpush: the feed cover in the left hand follows it down; shut at the bottom, back up if let go.
@@ -3994,6 +4010,32 @@ void update(const In& in_game, Out& out)
             if (g_log.load())
                 spdlog::info("[Reload] reloadnostuck: weapon {} held from firing {:.1f} s with {} in the game's clip, reserve {} ({}): {} ({})", in.sig, held_s, in.clip,
                              in.reserve, by_hand ? "nothing done towards its reload" : "nothing can go in by hand: its well never measured", what, state_text());
+        }
+        // reloadshortreserve's backstop: a magazine gun's magazine out, the pouch offering none (no_spare) and the game's clip holding rounds,
+        // nothing in the hand and nothing pending, unchanged for kOutStuckSecs: the game's clip counted as loaded, as a weapon switch's state
+        // reset does (author 30 Nov 10:17:38). The pouch now offers those rounds (aside_out), so this should never be needed.
+        {
+            static clock::time_point out_t{};
+            static uint32_t          out_sig = 0;
+            static int               out_clip = -1, out_res = -1;
+            const bool out_stuck = !tube && !rev && !g_mag_in_gun && no_spare && in.ammo_ok && in.clip > 0 && !g_hand_mag && !g_engaged && !g_racking && !g_seat_hold &&
+                                   !g_game_pending && !g_key_pending && !g_btn_reload && now >= g_busy_until;
+            if (!g_no_stuck.load() || !out_stuck || in.sig != out_sig || in.clip != out_clip || in.reserve != out_res) {
+                out_t    = now;
+                out_sig  = in.sig;
+                out_clip = in.clip;
+                out_res  = in.reserve;
+            } else if (ms_since(out_t, now) >= kOutStuckSecs * 1000.0f) {
+                if (g_log.load())
+                    spdlog::info("[Reload] reloadnostuck: weapon {} magazine out {:.1f} s with {} in the game's clip, reserve {}, and none in the pouch: the game's clip counted as loaded, it fires ({})",
+                                 in.sig, ms_since(out_t, now) / 1000.0f, in.clip, in.reserve, state_text());
+                g_mag_in_gun = true;
+                g_seat_t     = now;
+                g_need_rack  = false;
+                g_mag_fresh  = false;
+                g_bolt_owed  = false;
+                out_t        = now;
+            }
         }
     }
     out.grip_taken = g_hand_mag || g_seat_hold || (g_racking && !tube) || g_cover_hold;   // (reloadcoverpush: the cover in the hand)

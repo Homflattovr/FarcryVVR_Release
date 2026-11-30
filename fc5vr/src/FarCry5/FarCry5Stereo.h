@@ -7,6 +7,7 @@
 #include "FarCry5LocalLights.h"
 #include "FarCry5StockEye.h"
 #include "FarCry5CineTravel.h"
+#include "FarCry5Fishing.h"
 #include <d3d11.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -107,6 +108,22 @@ public:
     bool                     m_pd_temporal_right{ false }; // passdumptr: the right eye now ("L") and one stereo frame later ("R")
     std::set<std::string>    m_pd_done{};
     void pd_dispatch(ID3D11DeviceContext* ctx, bool after);
+    // capwater (28 Nov, black flicker on the water; FarCry5WaterDump.cpp): every water and reflection pass's layers, both eyes, two pairs
+    bool                     m_pd_water{ false };
+    DXGI_FORMAT              m_pd_view_fmt{ DXGI_FORMAT_UNKNOWN };   // capwater: the view format of the texture being written (UNORM 16-bit data)
+    int                      m_pd_stride{ 1 };              // pd_write_texture: every Nth texel of textures 1024 px wide or more (capwater only)
+    std::atomic<int>         m_capwater_stride{ 2 };        // capwaterstride N (not saved)
+    int                      m_pdw_frame{ -1 }, m_pdw_seq{ 0 }, m_pdw_cur{ 0 };
+    std::set<void*>          m_pdw_seen{};                  // textures already written for this eye picture (pointers as keys only)
+    std::set<std::string>    m_pdw_cbs{};                   // shaders whose constant buffers are written for this eye picture
+    uint64_t                 m_pdw_bytes{ 0 };
+    bool                     m_pdw_full{ false }, m_pdw_after_saved{ true };
+    bool                     m_capture_water{ false };      // the capture running (or armed) is a capwater one
+    std::atomic<bool>        m_cap_f6_water{ false };       // capf6water: F6 also starts a capwater (not saved)
+    static bool              pdw_is_water(const std::string& names);
+    void                     pd_water(ID3D11DeviceContext* ctx, bool after, int frame, const char* eye);
+    bool                     pdw_begin();
+    void                     pdw_end();
     void cd_draw();
     void log_stale(int line, int eye, bool ps_path = false);
     std::atomic<int> m_stale_log{ 0 };
@@ -195,6 +212,7 @@ private:
     static void WINAPI    hk_update_subresource(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT sub, const D3D11_BOX* box, const void* src, UINT row, UINT depth);
     static void WINAPI    hk_vs_set_cbs(ID3D11DeviceContext* ctx, UINT start, UINT n, ID3D11Buffer* const* bufs);
     static void WINAPI    hk_ps_set_shader(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps, ID3D11ClassInstance* const* ci, UINT n);
+    static void WINAPI    hk_vs_set_shader(ID3D11DeviceContext* ctx, ID3D11VertexShader* vs, ID3D11ClassInstance* const* ci, UINT n);   // glowfix round 2
     static void WINAPI    hk_ps_set_samplers(ID3D11DeviceContext* ctx, UINT start, UINT n, ID3D11SamplerState* const* samplers);
     // Material samplers (wrap addressing, linear or anisotropic filtering) are swapped for copies with
     // anisotropic filtering (aniso N, 0 = the game's) and, while DLSS upscales, a mip bias of
@@ -203,9 +221,10 @@ private:
     std::atomic<int>       m_aniso{ 16 };
     std::atomic<float>     m_mip_bias_extra{ 0.0f };
     std::atomic<bool>      m_mip_bias_auto{ true };
+    std::atomic<bool>      m_clamp_bias{ false };   // clampbias on|off (saved, F11 Display > Image quality): also sharpen anisotropic clamp samplers (foliage/decals)
     std::mutex             m_sampler_mtx{};
-    struct SamplerKey { ID3D11SamplerState* s; int aniso; int bias_q; bool operator==(const SamplerKey&) const = default; };
-    struct SamplerKeyHash { size_t operator()(const SamplerKey& k) const { return std::hash<void*>{}(k.s) ^ (size_t(k.aniso) << 20) ^ (size_t(k.bias_q) << 28); } };
+    struct SamplerKey { ID3D11SamplerState* s; int aniso; int bias_q; bool clamp_bias; bool operator==(const SamplerKey&) const = default; };
+    struct SamplerKeyHash { size_t operator()(const SamplerKey& k) const { return std::hash<void*>{}(k.s) ^ (size_t(k.clamp_bias) << 19) ^ (size_t(k.aniso) << 20) ^ (size_t(k.bias_q) << 28); } };
     std::unordered_map<SamplerKey, ID3D11SamplerState*, SamplerKeyHash> m_sampler_clones{};
     std::unordered_set<ID3D11SamplerState*> m_sampler_passthrough{};
     std::unordered_map<ID3D11SamplerState*, ID3D11SamplerState*> m_sampler_orig{};   // clone -> the game's sampler
@@ -266,6 +285,18 @@ private:
     std::atomic<bool>      m_packet_freeze{ false };
     std::atomic<bool>      m_frame_double{ true };   // default on since 17 Oct (author), F11 Debug > Experimental
     std::atomic<int>       m_frame_double_calls{ 0 };
+    // quadviews (saved, default off; F11 Experimental; author 27 Nov 13:46Z, research 2026-11-27_quadviews). Stage 1: the pair's two eye
+    // images are sent to the headset after both eye calls (VR::m_fc5_defer_submit), with the next headset frame's wait and poses after
+    // that; nothing else changes yet. Off: the frame path as before.
+    std::atomic<bool>      m_quad_views{ false };
+    int                    m_quad_begin_frame{ -1 };   // the next frame whose wait/begin/poses wait for the deferred submit
+    bool                   m_quad_broken{ false };     // turned off for this run after failures
+    int                    m_quad_fail_run{ 0 };
+    uint64_t               m_quad_pairs_window{ 0 }, m_quad_ended_window{ 0 }, m_quad_skipped_window{ 0 };
+    double                 m_quad_finish_ms{ 0.0 }, m_quad_hold_ms{ 0.0 }, m_quad_wait_ms{ 0.0 }, m_quad_cpu_ms[2]{};
+    std::chrono::steady_clock::time_point m_quad_right_present{};
+    void                   quad_finish_submit(const char* where);
+    std::string            quad_stat_line();
     std::atomic<int>       m_frame_double_resyncs{ 0 };
     int                    m_fd_doubled{ 0 }, m_fd_resync_window{ 0 }, m_fd_zero[2]{}, m_fd_multi{ 0 };
     double                 m_fd_ms[2]{};
@@ -376,7 +407,7 @@ private:
     bool is_weapon_cb(const void* p) const { for (int i = 0; i < m_weapon_cb_n; ++i) if (m_weapon_cbs[i] == p) return true; return false; }
     bool is_world_cb(const void* p) const { for (int i = 0; i < m_world_cb_n; ++i) if (m_world_cbs[i] == p) return true; return false; }
     glm::vec3              m_world_cam_pos{ 0.0f };
-    struct ObjConsts { uint32_t size{ 0 }; float f[32]{}; };
+    struct ObjConsts { uint32_t size{ 0 }; float f[32]{}; int frame{ -1000 }; };   // frame: m_frame when the game last uploaded it (bodywatch)
     std::mutex                                       m_obj_mtx;
     std::unordered_map<ID3D11Resource*, ObjConsts>   m_obj_consts;
     std::unordered_map<ID3D11Resource*, std::vector<float>> m_bone_data;   // whole skinning palettes (m_keep_bones)
@@ -556,6 +587,30 @@ private:
     glm::quat          off_hand_turn(int side, const glm::quat& h, const glm::quat& pre);   // the free hand's (glove side) turn (game-camera axes) for
                                                                                             // its palm h, once per frame; pre: what turns it after (as empty_hand_turn's)
     glm::quat          empty_hand_target(int side) const;            // that glove side's palm on its controller (rest pose -> controller axes)
+    // pistolsupport on|off (FarCry5EmptyHands.cpp; new, saved, default on; author 27 Nov). A handgun by the game's data (class 1: pistols and revolvers) in the weapon hand: the
+    // other hand's grip pressed within pistolgripdist m (saved, default 0.20) of the weapon hand draws that glove on the gun's grip, as the
+    // game holds the 1911, until the grip is let go. Only drawn: no two-handed hold (the gun follows the weapon hand alone: no turn toward
+    // the left hand, no change to recoil, weight or twohandkeep), and a handgun's left grip near the fore-end no longer turns it either.
+    // The hold is the support palm's turn and centre in the weapon palm's axes (pistolsupportref sig w x y z x y z, saved): learnt from the
+    // game's own two-handed pistol hold (its left hand drawn within 9 cm of the right, standing calm: offhandstill's calm), a 1911's
+    // (24417, 26043) replacing any other pistol's. Until one is learnt, a pistol whose own left hand the game draws on its grip keeps it there.
+    std::atomic<bool>  m_psup_on{ true };
+    std::atomic<float> m_psup_dist{ 0.20f };
+    std::atomic<bool>  m_psup{ false };              // engaged now (the left grip held since a press near the pistol's grip)
+    std::atomic<int>   m_psup_drawn_frame{ -100 };   // the last frame the support glove was drawn on the grip
+    struct PsupRef { bool ok{ false }; uint32_t sig{ 0 }; glm::quat q{ 1.0f, 0.0f, 0.0f, 0.0f }; glm::vec3 t{ 0.0f }; };
+    PsupRef            m_psup_ref{};                 // under m_psup_mtx
+    PsupRef            m_psup_acc{};                 // the one being learnt (sig, running mean), under m_psup_mtx
+    int                m_psup_acc_n{ 0 };
+    int                m_psup_learn_frame{ -100 };
+    std::mutex         m_psup_mtx;
+    std::atomic<bool>  m_psup_save{ false };         // a new pose learnt: on_post_present writes it to the settings
+    bool               m_psup_said_noref{ false };
+    bool               pistol_support_gun(uint32_t sig) const;
+    void               pistol_support_learn(uint32_t sig, const glm::quat& weapon_palm, const glm::vec3& weapon_c, const glm::quat& support_palm, const glm::vec3& support_c);
+    bool               pistol_support_target(const glm::quat& weapon_palm, const glm::vec3& weapon_c, glm::quat& support_palm, glm::vec3& support_c);
+    std::string        pistol_support_ref_line();
+    bool               off_hand_calm() const;        // offhandstill's calm this frame (a weapon in hand, the other hand free, standing, nothing going on)
     void               empty_hand_learn(const glm::quat& rel_right);  // emptyhandlearn: one draw of the right palm on its controller
     bool               m_unarmed{ false };            // the last finished frame drew the gloves and no weapon
     bool               m_glove_seen_this_frame{ false };
@@ -594,7 +649,8 @@ private:
     static constexpr int kMatCount = 11;
     // prev_vp: this eye's previous ViewProj (fogprev); ctp_full: this eye now -> its previous frame with the camera's move (aoexact,
     // whatever ctptrans says); depth_scale: CameraDistances.y, the linear depth texture's value -> metres (aoexact).
-    struct MatSet { int frame{ -10 }; float orig[kMatCount][16]{}; float repl[kMatCount][16]{}; float prev_vp[16]{}; float ctp_full[16]{}; float depth_scale{ 0.0f }; };
+    struct MatSet { int frame{ -10 }; float orig[kMatCount][16]{}; float repl[kMatCount][16]{}; float prev_vp[16]{}; float ctp_full[16]{}; float depth_scale{ 0.0f };
+                    float lglow[53 * 4]{}; bool lglow_ok{ false }; };   // glowfix: c0-c52 for the lamp glows (c0-c7 the game camera's inverses)
     // One set per eye (frame parity): stereo rewrites both eyes' buffers within one frame. The third is the scope's
     // render call (scopepass), which runs with the right eye's frame number.
     MatSet             m_mats_eye[3]{};
@@ -609,6 +665,52 @@ private:
     void scan_matrices(ID3D11Resource* res, float* data, uint32_t size);
     void gi_frustum_fix(float* data, uint32_t size);
     void gi_layered_fix(float* data, bool fresh);   // gilayered (14 Nov 22:15Z, black squares)   // gifrustum (14 Nov, black squares)
+    // giwater (28 Nov 2026, black blinking on the water; FarCry5GiWater.cpp): the light grid's hidden-tile mask also gets the depth before the water
+    void giw_note_cs(ID3D11ComputeShader* cs, const std::string& names, const std::vector<std::tuple<std::string, int, UINT>>& res);
+    void giw_note_range(const float* c);
+    void giw_note_light(ID3D11DeviceContext* ctx);
+    void giw_after_build(ID3D11DeviceContext* ctx);
+    // glowfix (28 Nov 2026, lamp glows drawn below and beside their lamps; research\2026-11-28_lightglow\README.md): the light-effect
+    // glow draws get the game camera's InvProjection and InvView (c0-c7), the eye's everything else.
+    static constexpr int                      kLglowMax = 8;
+    std::atomic<ID3D11VertexShader*>          m_lglow_vs[kLglowMax]{};
+    std::atomic<int>                          m_lglow_vs_n{ 0 };
+    std::atomic<ID3D11PixelShader*>           m_lglow_ps[kLglowMax]{};
+    std::atomic<int>                          m_lglow_ps_n{ 0 };
+    ID3D11Buffer*                             m_lglow_standin{ nullptr };
+    ID3D11Buffer*                             m_lglow_orig{ nullptr };
+    UINT                                      m_lglow_first{ 0 }, m_lglow_num{ 0 };
+    int                                       m_lglow_standin_key{ -1 };   // frame * 4 + set index of the content now in the stand-in
+    bool                                      m_lglow_swapped{ false };
+    uint64_t                                  m_lglow_swaps{ 0 }, m_lglow_stale{ 0 }, m_lglow_not_world{ 0 }, m_lglow_seen{ 0 };
+    int                                       m_lglow_seen_said{ 0 };
+    int                                       m_lglow_said{ 0 };
+    void lglow_note_vs(ID3D11VertexShader* vs, const std::string& info);
+    void lglow_note_ps(ID3D11PixelShader* ps, const std::string& names);
+    bool lglow_swap(ID3D11DeviceContext* ctx);
+    void lglow_restore(ID3D11DeviceContext* ctx);
+    // glowfix round 3 (29 Nov: round 2 saw no glow draw in the author's log, though the glow shaders were made): the game's worker
+    // threads record the lamp glows on their deferred contexts, and the draw hooks pass every other thread's call through
+    // untouched (foreign_thread), so the glow swap never ran. The same swap for those draws, with per-thread state and no mod lock.
+    void        lglow_note_bind(ID3D11DeviceContext* ctx, bool render_thread);
+    bool        lglow_foreign_swap(ID3D11DeviceContext* ctx);
+    void        lglow_foreign_restore(ID3D11DeviceContext* ctx);
+    std::string lglow_stats();
+    // glowhunt (round 4, 30 Nov: round 3's 5 s line sat in a block that never runs in the author's setup, so it said nothing): every
+    // draw counted by pixel shader and by the camera buffer at VS slot 0 (world view, weapon pass, another, none), on the render
+    // thread and on the game's worker threads (deferred contexts), reported every 5 s with the [FC5 stats] line. Tells which
+    // draws paint the lamp glows, and with which camera. cmd glowhunt on|off (not saved; default off since release 1.1, 30 Nov:
+    // the lamp glow fix is done, and the count cost time on every draw).
+    std::atomic<bool>     m_glow_hunt{ false };
+    std::atomic<uint64_t> m_vs_set_rt{ 0 }, m_vs_set_other{ 0 };
+    void        glowhunt_foreign(ID3D11DeviceContext* ctx);
+    void        glowhunt_report();
+    std::atomic<uint64_t> m_lglow_bind_rt{ 0 }, m_lglow_bind_def{ 0 }, m_lglow_bind_imm{ 0 };       // glow vertex shader binds, last 5 s
+    std::atomic<uint64_t> m_lglow_fdraws{ 0 }, m_lglow_fswaps{ 0 }, m_lglow_fstale{ 0 }, m_lglow_fnotworld{ 0 };   // worker glow draws, last 5 s
+    std::atomic<uint64_t> m_lglow_ftotal{ 0 };
+    std::atomic<uint32_t> m_lglow_bind_tid{ 0 };
+    std::atomic<int>      m_lglow_fsaid{ 0 };
+    uint64_t              m_lglow_seen_last{ 0 }, m_lglow_swaps_last{ 0 };
     // The deferred shadow resolve's camera-space inputs (CDeferredShadowsResolveParameterProvider, 768 B).
     std::atomic<bool>  m_eye_shadows{ true };
     std::atomic<int>   m_cbdump_size{ 0 };
@@ -670,6 +772,26 @@ private:
     BodyFaces          m_body_faces[2]{};               // [frame & 1]
     int                m_body_face_said{ 0 };           // [Body] bodyface lines so far (at most 20 a session)
     int                m_body_face_seen_said{ 0 };      // [Body] bodyface "a face near the camera" lines (at most 5 a session)
+    // bodywatch (log only, 30 Nov; the author's fishing play, build 21F939FF, 12:33:50: Grace's shirt, trousers and boots gone, her head, arms and
+    // rifle drawn, 14 s after she was pressed against the player at 12:33:36). Each second: the hide branch's draws (the player's own body as
+    // hidebody drops it): how many, how many roots, the farthest root from the camera and from the player's root, how old the object
+    // constants it was judged by were, and its pixel shader. A line when anything is off (on foot, a root over 0.30 m from the camera or
+    // 0.25 m from the player's), and a baseline line every 60 s (with how often the constants were over 2 frames old, the other suspect).
+    struct BodyWatch {
+        std::chrono::steady_clock::time_point t0{}, base_t0{};
+        uint64_t           hidden{ 0 }, stale{ 0 }, odd{ 0 }, faces_near{ 0 };
+        int                max_age{ 0 }, nroots{ 0 };
+        glm::vec3          roots[6]{};
+        float              far_h{ -1.0f }, far_d{ 0.0f };
+        glm::vec3          far_rel{ 0.0f };   // (not 'far': a Windows macro)
+        UINT               far_count{ 0 };
+        int                far_age{ 0 };
+        void*              far_ps{ nullptr };
+        int                said{ 0 };   // odd lines so far (at most 120 a session)
+    };
+    BodyWatch          m_bw{};
+    void               body_watch_note(const glm::vec3& rel, float horiz, UINT count, int age, void* ps, bool known);
+    void               body_watch_tick();
     uint64_t           m_body_face_kept{ 0 };
     std::atomic<int>   m_body_census_frame{ -1 };
     std::atomic<uint64_t> m_body_draws_hidden{ 0 };
@@ -704,6 +826,9 @@ private:
     // Pixel shader tracking: the world map (the map goes on the flat screen) and draws dropped by
     // shader resource names (live command "skipps <name>", e.g. the sun glare).
     safetyhook::InlineHook                    m_ps_set_hook{};
+    safetyhook::InlineHook                    m_vs_set_hook{};   // VSSetShader (glowfix round 2: the bound vertex shader, as m_cur_ps)
+    ID3D11VertexShader*                       m_cur_vs{ nullptr };
+    bool                                      m_cur_vs_glow{ false };   // glowfix: m_cur_vs is a lamp glow vertex shader
     // Compute shaders: names (CRC32 + bindings) and temporal history resources, swapped per eye by content.
     safetyhook::InlineHook                    m_cs_set_hook{}, m_dispatch_hook{}, m_dispatch_ind_hook{}, m_update_sub_hook{}, m_dii_hook{}, m_di_hook{}, m_dauto_hook{};
     uint64_t                                  m_indirect_draws{ 0 };
@@ -1228,12 +1353,21 @@ private:
     std::atomic<bool>  m_refl_hist{ true };       // cmd reflhist (with lakeview): the reflection resolve's history swapped once per frame per eye (research A/B)
     uint64_t           m_lake_view_stale{ 0 };     // lake view uploads seen before this eye's camera was known (left as they were)
     uint64_t           m_lake_vista_fixes{ 0 };    // far water (CWaterVistaRenderProvider) lake views moved to the eye
+    // lakeearly (30 Nov, black flicker on the water; research\2026-11-28_waterblink\README.md "Round 12"): a lake view or far water
+    // view uploaded before this eye's camera was left as the game made it and only fixed by a write-back at the camera (foglate),
+    // which nothing checked came before the lake meshes were drawn with it; the frame's later lake buffers were moved to the eye.
+    // One eye's lake then came from two cameras for a frame. Now such a frame's lake stays on the game camera throughout.
+    std::atomic<bool>  m_lake_early{ true };       // cmd lakeearly on|off (not saved, default on)
+    int                m_lake_game_frame{ -10 };   // the frame whose lake stays on the game camera
+    uint64_t           m_lake_early_frames{ 0 }, m_lake_early_kept{ 0 }, m_lake_late_dropped{ 0 };
+    int                m_lake_early_log{ 0 };      // [LakeEarly] lines written (first 300)
+    void               lake_early_note(int frame, const char* what);
     std::atomic<bool>  m_ctp_ident_guard{ true };  // cmd ctpident: an identity game CurToPrev is not matched in unrelated buffers (research A/B)
     uint64_t           m_ctp_ident_skips{ 0 };
     std::atomic<int>   m_fog_trace{ 0 };          // cmd fogtrace N: fog uploads, player views and fog dispatches of the next N frames, in order (research)
     void               fog_trace_dispatch();
     // foglate (with fogeye): fog buffers uploaded before this call's camera, fixed and written back once it is known.
-    struct FogLate { ID3D11Buffer* buf{ nullptr }; int frame{ 0 }; bool done{ false }; std::vector<float> data; bool sky{ false }; };   // sky: a star dome copy (skyeye), not fog
+    struct FogLate { ID3D11Buffer* buf{ nullptr }; int frame{ 0 }; bool done{ false }; std::vector<float> data; bool sky{ false }; bool lake{ false }; };   // lake: a lake buffer (lakeearly)   // sky: a star dome copy (skyeye), not fog
     std::vector<FogLate> m_fog_late_list{};
     std::recursive_mutex m_fog_late_mtx;          // m_fog_late_list: scan_matrices also runs on the game's other threads (Unmap / UpdateSubresource of a deferred context)
     std::atomic<bool>  m_fog_late{ true };        // cmd foglate (research A/B, works with fogeye)
@@ -1585,6 +1719,10 @@ public:
     std::atomic<bool> m_rb_down{ false };
     // Body gestures (FarCry5Gesture.h), once per pad poll: the grips by hand role (weapon hand, other hand).
     fc5::gesture::Output gesture_poll(bool weapon_grip, bool other_grip, bool b_down = false, bool b_mod = false);   // b_*: reloadmanual (right B, left grip raw)
+    // fishing (FarCry5Fishing.h): every pad poll, before the triggers are mapped. ltrig / rtrig: the other and weapon hand's triggers (raw).
+    fc5::fishing::Out    fish_poll(bool ltrig, bool rtrig);
+    // fishing: the aim loop's fight state sends the pad's right stick (stick_x / stick_y) from the rod's pointing (ModConfig.cpp).
+    bool                 fish_stick_on() const { return m_fish_stick_on.load() && fc5::fishing::rod_in_hand() && fc5::fishing::in_fight(); }
     // drive (FarCry5Drive.h; author 5 Nov 17:06), once per pad poll: the raw grips of the right and left controllers.
     fc5::drive::Output   drive_poll(bool right_grip, bool left_grip);
     // dpadear (FarCry5Stereo.cpp, by drive_poll): this press of the physical left grip started with the left controller at the left ear / eye
@@ -2129,6 +2267,8 @@ public:
     std::atomic<uint32_t> m_gi_frustum_fixed{ 0 }, m_gi_frustum_ok{ 0 }, m_gi_frustum_other{ 0 };
     std::atomic<bool>     m_gi_layered{ true };   // gilayered (14 Nov 22:15Z, black squares): CLayeredDepthProvider's ViewProjection made the eye's (the mask is the eye's depth)
     std::atomic<uint32_t> m_gi_layered_fixed{ 0 }, m_gi_layered_stale{ 0 }, m_gi_layered_other{ 0 };
+    std::atomic<bool>     m_light_glow_fix{ true };   // glowfix (28 Nov, lamp glows off their lamps): glow sprites placed from the game camera, drawn for the eye (saved, default on)
+    std::atomic<bool>     m_gi_water{ true };   // giwater (28 Nov, black blinking on the water): the river bed's light grid tiles not judged hidden behind the water (saved, default on)
     std::atomic<bool> m_cap_f6{ false };   // capf6 (14 Nov, black squares): F6 also starts the capture (not saved)
     // capturein (F11 Debug "Capture in 3 s", cmd capturein S): the F11 menu closes and the capture starts S seconds later
     // (steady-clock ns, 0 none). m_pd_snap: the capture's eye pictures are armed by the dump's own first frame (same pair as the layers).
@@ -2165,6 +2305,33 @@ public:
     std::atomic<uint64_t> m_pad_last_poll{ 0 };   // GetTickCount64 of the game's last pad read
     bool               m_scope_probe_mouse{ false };   // scopelearn pressed the right mouse button (the game reads the mouse, not the pad)
     void set_menu_input(float x, float y, bool trigger) { m_menu_stick_x = x; m_menu_stick_y = y; m_menu_trigger = trigger; }
+    // ofxrmenu on|off (saved, default on; F11 HUD and menus > OFXR menu; author 30 Nov). OFXR Bridge draws its own menu over the game (its menu key, F10
+    // unless [tray] interface_hotkey in %LOCALAPPDATA%\ofxr-bridge\ofxr-bridge.ini says otherwise); the game plays on under it, holding the
+    // cursor in the middle (SetCursorPos, ClipCursor), and the aim loop kept sending mouse moves. While that menu is taken as open (its key
+    // pressed with OFXR's layer loaded; its key again, Esc or right B closes it): the game's SetCursorPos and ClipCursor are held off as with
+    // the F11 menu (Framework::s_fc5_free_cursor), the mod sends no mouse move or click to the game, the game's pad stays neutral, and the
+    // controllers drive OFXR's menu (VR::on_xinput_get_state -> ofxr_menu_pad): right stick the mouse pointer, right trigger the left button
+    // (held: a drag), left stick the arrow keys, right A Enter, right B Esc. ofxrmenu open|closed sets the state by hand if it got out of step.
+    std::atomic<bool> m_ofxr_menu_free{ true };    // ofxrmenu on|off (saved)
+    // ofxrmenu cursor on|off (test, not saved, default off; author 30 Nov 12:35 Paris on 21F939FF): the game's SetCursorPos/ClipCursor held off too (Framework::s_fc5_hold_cursor). OFXR hooks those itself (and raw
+    // input, DirectInput, GetAsyncKeyState), so by default the mod leaves the cursor to OFXR and only stops its own mouse sends and drives
+    // the pointer with relative moves.
+    std::atomic<bool> m_ofxr_hold_cursor{ false };
+    std::atomic<bool> m_ofxr_menu_open{ false };   // OFXR's menu taken as open
+    int               m_ofxr_menu_vk{ VK_F10 };    // OFXR's menu key (read once from its ini)
+    bool              m_ofxr_key_read{ false }, m_ofxr_key_down{ false }, m_ofxr_esc_down{ false };
+    int               m_ofxr_not_loaded_said{ 0 };
+    std::chrono::steady_clock::time_point m_ofxr_clip_at{};
+    std::mutex        m_ofxr_pad_mtx{};   // ofxr_menu_pad (the pad reads, any thread) and ofxr_menu_set
+    std::chrono::steady_clock::time_point m_ofxr_pad_t{}, m_ofxr_arrow_next{};
+    float             m_ofxr_px{ 0.0f }, m_ofxr_py{ 0.0f };   // pointer counts not sent yet (fractions)
+    bool              m_ofxr_click{ false }, m_ofxr_a{ false }, m_ofxr_b{ false };
+    WORD              m_ofxr_arrow{ 0 };
+    uint64_t          m_ofxr_opens{ 0 };
+    bool ofxr_menu_open() const { return m_ofxr_menu_open.load(); }
+    void ofxr_menu_poll();                                  // each present: OFXR's menu key and Esc
+    void ofxr_menu_set(bool open, const char* why);
+    void ofxr_menu_pad(float rx, float ry, float lx, float ly, bool click, bool a, bool b);   // the controllers while OFXR's menu is open
     void set_turn_input(float x) { m_turn_input = x; }
     // The controller trigger: the game only sees the fire button once its camera is on the barrel line.
     void set_trigger(bool down) { m_trigger = down; }
@@ -2483,6 +2650,7 @@ private:
     double             m_scope_call_ms{ 0.0 };
     double             m_scope_scan_ms{ 0.0 };   // the mod's buffer scan inside the scope calls (this 5 s window)
     int                m_scope_calls_window{ 0 };
+    struct SsrCams { bool valid{ false }; glm::mat4 game_vrp{ 1.0f }, game_pvrp{ 1.0f }, eye_vrp{ 1.0f }, eye_pvrp{ 1.0f }; glm::vec3 game_cam{}, game_pcam{}, eye_cam{}, eye_pcam{}; };
     // Per-frame counters the scope call must not leave changed (reset at present, which the scope call does not reach).
     struct ScopeSaved
     {
@@ -2493,7 +2661,45 @@ private:
         bool scene_cleared{ false }, hud_drawn{ false };
         ID3D11Resource* weapon_cb{ nullptr };
         ID3D11Resource* world_cb{ nullptr };
+        SsrCams ssr{};
     } m_scope_saved{};
+    // quadviews stage 2 (FarCry5Quad.cpp): the left eye's centre view, a third call of the game's frame after the eye calls, made like
+    // the scope call (m_scope_call is also true in it: no DLSS, the game's SMAA, no HUD, own history), but with the weapon pass, the
+    // left eye's own camera uploads replayed (quad_record) with a narrower projection (quadinner, the share of the eye's view around
+    // its straight-ahead point), and its picture laid into the kept left eye image before it is sent (quad_finish_submit).
+    bool               m_quad_call{ false };          // inside the centre view's call (render thread only)
+    std::atomic<bool>  m_quad_inset{ true };          // quadinset on|off (test, not saved): the centre view with quadviews on
+    std::atomic<float> m_quad_inner{ 0.40f };         // quadinner S (test, not saved): its share of the eye's view
+    std::atomic<float> m_quad_band{ 0.10f };          // quadband B (test, not saved): its feathered edge, a share of its half size
+    std::atomic<bool>  m_quad_show{ false };          // quadshow 0|1 (test, not saved): the centre view tinted green
+    // quadviews stage 3a: quadcorner on|off (test, not saved, default on): the centre view drawn at the eye's own pixel density into
+    // a corner of the game's targets (its share of the render size), draws scissored to it as scoperes does, instead of the whole target.
+    std::atomic<bool>  m_quad_corner_on{ true };
+    int                m_quad_corner_w{ 0 }, m_quad_corner_h{ 0 };
+    // quadskip MASK (test, not saved, default 1): what the centre view calls leave out, as scopeskip for the scope call (1 sun shadow
+    // draws: the eye calls' maps of the same frame are used; 2 reflections, 4 ambient occlusion, 8 volumetric fog).
+    std::atomic<int>   m_quad_skip{ 1 };
+    std::atomic<bool>  m_quad_cull{ true };   // quadcull on|off (test, not saved): the main view culled to each centre in its call (FarCry5CullHead.cpp set_centre)
+    int                scope_skip_mask() const { return m_quad_call ? m_quad_skip.load() : m_scope_skip.load(); }
+    struct QuadRec { int frame{ -1 }; bool weapon{ false }; std::vector<float> d; };
+    QuadRec            m_quad_rec[2][8]{};            // each eye call's camera uploads as sent, by eye and view index
+    glm::vec4          m_quad_tan[2]{};               // each eye's tangents (left, right, up, down) at its upload
+    int                m_quad_tan_frame[2]{ -1, -1 };
+    int                m_quad_world_views{ 0 };
+    float              m_quad_rect[2][4]{};           // each eye's centre view in its image (u0 v0 u1 v1)
+    int                m_quad_rect_frame[2]{ -1, -1 };
+    int                m_quad_prev_frame[2]{ -100, -100 };   // each eye's last centre view drawn (its history is loaded for the next)
+    ScopeSaved         m_quad_saved{};
+    uint64_t           m_quad_presents_before{ 0 };
+    uint64_t           m_quad_insets_window{ 0 }, m_quad_rec_miss{ 0 }, m_quad_composed_window{ 0 };
+    double             m_quad_inset_ms{ 0.0 };
+    std::string        m_quad_skip_why{ "none yet" };
+    bool               quad_call_begin(int left_frame);
+    void               quad_call_end(double cpu_ms);
+    void               quad_viewport(float* d, uint32_t size, int frame);
+    void               quad_record(const float* d, uint32_t size);
+    void               viewport_constants_noted(float* d, uint32_t size);
+    void               quad_keep_pre_smaa(ID3D11DeviceContext* ctx);   // the left eye image after DLAA, before the HUD (no upscaling)
     // Cost cuts for the scope call (plan section 4b), each its own switch under Step 3:
     // scoperes N: the scope picture is N x N render pixels in the top-left corner of the game's targets (projection
     // off-centre so the scope's view lands there, draws into screen-sized targets scissored to it; compute passes still
@@ -2968,6 +3174,34 @@ private:
     std::atomic<float> m_fire_gate_deg{ 0.10f };   // sim 2026-10-10: 0.75 -> release error mean 0.35 / max 0.60 deg; 0.3 -> 0.09 / 0.17 deg, +37 ms
     std::atomic<bool>  m_stick_aim{ false };
     std::atomic<float> m_stick_x{ 0.0f }, m_stick_y{ 0.0f }, m_stick_gain{ 0.065f };
+    // fishing (FarCry5Fishing.h): the aim loop with a rod in the hands. m_fish_still: mouse sends of 20+ counts the camera did not follow in a row;
+    // in the fight, a probe send every 0.5 s (its counts and the camera's yaw then) tells when the camera answers again.
+    std::atomic<bool>  m_fish_stick_on{ false };
+    int                m_fish_still{ 0 };
+    float              m_fish_yaw_seen{ 0.0f };
+    bool               m_fish_was{ false };
+    std::chrono::steady_clock::time_point m_fish_probe_t{};
+    int                m_fish_probe_dx{ 0 };
+    float              m_fish_probe_yaw{ 0.0f };
+    // fishlinealign / fishaimcalm (FarCry5Fishing.h; author 28 Nov): the game's rod -> drawn rod turn followed (fishlinems), the rod's direction
+    // smoothed (fishaimsmooth), the dead zone's state, and the 5 s log's figures.
+    glm::quat          m_fish_cr_q{ 1.0f, 0.0f, 0.0f, 0.0f };
+    bool               m_fish_cr_ok{ false };
+    glm::vec3          m_fish_want{ 0.0f, 1.0f, 0.0f };
+    bool               m_fish_want_ok{ false };
+    bool               m_fish_catching{ false };
+    int                m_fish_n{ 0 }, m_fish_held_n{ 0 }, m_fish_capped_n{ 0 };
+    float              m_fish_turn_sum{ 0.0f }, m_fish_turn_max{ 0.0f }, m_fish_off_cm{ 0.0f };
+    std::chrono::steady_clock::time_point m_fish_log_t{};
+    // fishcastaim (round 5): the rod's direction over the last ~1.5 s (fish_aim_want), and the cast's locked direction.
+    struct FishWantAt { std::chrono::steady_clock::time_point t{}; glm::vec3 v{ 0.0f }; };
+    static constexpr int kFishWantHist = 192;
+    FishWantAt         m_fish_want_hist[kFishWantHist]{};
+    int                m_fish_want_hist_n{ 0 }, m_fish_want_hist_i{ 0 };
+    bool               m_fish_cast_locked{ false };
+    glm::vec3          m_fish_cast_dir{ 0.0f, 1.0f, 0.0f };
+    int                m_fish_cast_locks{ 0 };
+    glm::vec3          fish_aim_want(const glm::vec3& want, float dt);
     int                m_mouse_failures{ 0 };   // camera-not-following pauses since the mouse last turned the camera (2 = stick aim fallback)
     std::atomic<bool>  m_stick_auto{ false };   // stick aim switched on by that fallback, not by hand (F11 and cmd aimstick clear it)
     std::chrono::steady_clock::time_point m_stick_auto_since{};
@@ -3111,6 +3345,18 @@ private:
     ID3D11Buffer*      m_tracer_ib{ nullptr };
     int                m_tracer_mesh_frame{ -1000 };
     uint64_t           m_tracer_mesh_hidden{ 0 };
+    // tracerlamps (30 Nov, author 10:47): the streak's colour shader #970A262A is the game's generic Emissive material (EmissiveTexture,
+    // AnimationTexture): every lit bulb and tube is drawn with it. With "Follow the muzzle" every such draw got the streak's
+    // shear (lamps moved ~0.6 m towards the barrel offset), with "Hidden" every one was dropped. A colour draw is now treated
+    // as a streak only while firing (the trigger within tracerwindow s) and only with a mesh not drawn at rest in many frames.
+    // cmd tracerlamps on|off (default on, not saved), tracerwindow S (default 2, test).
+    std::atomic<bool>  m_tracer_lamps{ true };
+    std::atomic<float> m_tracer_window{ 2.0f };
+    struct TracerRest { int last_frame{ -1 }; int frames{ 0 }; };
+    std::unordered_map<uint64_t, TracerRest> m_tl_rest;   // render thread only: colour-draw meshes seen with no trigger
+    std::chrono::steady_clock::time_point     m_tl_fire_t{};
+    uint64_t           m_tl_lamps{ 0 }, m_tl_streaks{ 0 };
+    bool               tracer_lamp(ID3D11Buffer* vb, ID3D11Buffer* ib, UINT count, UINT start, INT base);
     // Tracers from the gun (streak_cb_swap): the last world camera upload as written + the game camera.
     std::atomic<bool>  m_tracers_from_gun{ false };
     std::atomic<float> m_streak_fixed_dist{ 40.0f };
@@ -3218,14 +3464,11 @@ private:
     std::atomic<bool>  m_scan_fast{ true };
     std::atomic<int>   m_sslr_log{ 0 };
     std::unordered_map<ID3D11ComputeShader*, int> m_sslr_reproj_cs{};   // reflection passes reading ReprojectionMatrix -> CSSLR slot
-    bool               m_sslr_reproj_pending{ false };
-    int                m_sslr_reproj_pending_slot{ 1 };
     void               probe_sslr_cs(ID3D11DeviceContext* ctx, UINT slot);
     // Reflections (option "reflections", off by default): the reflection draws are shown, and the passes
     // that blend them over time get each eye's own reprojection (ssr_* below).
     std::atomic<bool>  m_reflections{ true };   // default on since 17 Oct (author), F11 Debug > Experimental
     std::atomic<bool>  m_ssr_eye{ true };      // cmd ssreye: per-eye reprojection while reflections are on
-    struct SsrCams { bool valid{ false }; glm::mat4 game_vrp{ 1.0f }, game_pvrp{ 1.0f }, eye_vrp{ 1.0f }, eye_pvrp{ 1.0f }; glm::vec3 game_cam{}, game_pcam{}, eye_cam{}, eye_pcam{}; };
     SsrCams            m_ssr{};
     int                m_ssr_form{ -1 };       // the game's ReprojectionMatrix form, once recognised
     int                m_ssr_tries{ 0 };
@@ -4220,6 +4463,22 @@ private:
     uint64_t           m_ms_pairs{ 0 }, m_ms_disp{ 0 }, m_ms_resets{ 0 }, m_ms_raw_n{ 0 }, m_ms_out_n{ 0 };
     float              m_ms_raw_max{ 0.0f }, m_ms_out_max{ 0.0f }, m_ms_lag_max{ 0.0f };
     glm::vec3          motion_smooth(int frame, const glm::vec3& z);
+    // stoprock on|off (default on, saved; F11 Comfort > Smooth motion "Stopping: no rocking"; author 30 Nov morning, headset: a small
+    // back and forth of the view right when he stops walking). Replayed on the 14 Nov sprint captures (game's own samples, smoothlog):
+    // at a stop the eyes ran 2-15 cm past where the body stopped (mean 8.9 cm), then swung back 1-2 cm behind it and crept forward
+    // over 0.1-0.3 s. Two causes, neither the game's: (1) viewroot predicts the body root, which is seen one pair late, by its pace
+    // (rootsteady: over the last three samples) and so carries the eyes up to 9 cm past a body that has already stopped; (2) smoothmotion
+    // is a second-order tracker: its pace carries it past the input when the input stops, then it pulls back past the rest point.
+    // On: (1) the predicted root runs no further ahead of its newest sample than the game camera has itself moved since that sample's
+    // update (the camera is current; the root comes one pair late), skipped while the aim turns over 3 deg in that pair (the camera
+    // swings about the neck); (2) when the input's step falls under half the filter's pace and the output stands ahead of it, the
+    // output is put back on the input and the pace cut to the input's own; with the input still across the ground, no pace is kept.
+    // Replayed: past the rest 1.1 cm mean (2.3 max), no swing back, steady-run jerk 5.6 -> 4.5 cm rms, starts unchanged. Off: as before.
+    std::atomic<bool>  m_stop_rock{ true };
+    uint64_t           m_sr_root_n{ 0 }, m_sr_filt_n{ 0 }, m_sr_still_n{ 0 };
+    float              m_sr_root_max{ 0.0f }, m_sr_filt_max{ 0.0f };
+    float              m_sr_root_cut{ 0.0f }, m_sr_filt_cut{ 0.0f };   // this pair's (smoothlog)
+    bool               stop_rock_root(int pair, const glm::vec3& cam, glm::vec3& root, bool count);
     // walkbob, boblog (FarCry5WalkBob.cpp, 23 Oct): the eyes' height without the game camera's step-rate bob.
     std::atomic<bool>  m_no_bob{ true };           // walkbob off|on (saved): true = "walkbob off", the bob taken out
     std::atomic<float> m_bob_jump{ 0.15f };        // bobjump M (test): a stance change (crouch, stand up, slide) past the held level (m)
@@ -4790,6 +5049,81 @@ private:
                                     const glm::mat3& w_full, const glm::vec3& w_off, const glm::mat4& proj);
     bool               flame_cb_swap(ID3D11DeviceContext* ctx);
     void               flame_cb_restore(ID3D11DeviceContext* ctx);
+    // fishlinefix, fishrodhold (round 4; FarCry5Fishing.h, FarCry5Stereo.cpp after flame_cb_restore): the rod's shape, read once from the rod
+    // mesh's vertices at its weapon-pass draw (rod_shape_scan): its long axis (a unit mesh axis, from its origin toward the tip) and its tip
+    // (mesh space, metres). The cast line's camera per game buffer (fish_line_upload, at each weapon camera upload: the eye's own camera moved
+    // by the one shift that puts the game's rod tip on the drawn one), swapped in at the line's draws (fish_line_cb_swap; put back by
+    // flame_cb_restore, its swap state shared). fish_draw_note: each weapon-pass draw with the rod in hand logged once (fishdraws, log only).
+    struct RodShape
+    {
+        uint32_t    sig{ 0 };
+        bool        ok{ false };
+        int         tries{ 0 }, next{ -1000 };
+        glm::vec3   axis{ 0.0f, 1.0f, 0.0f }, tip{ 0.0f, 1.6f, 0.0f };
+        std::string why;
+        int         tip_bone{ -1 };   // round 9: the palette slot that moves the tip (the most weighted bone of the tip's vertices)
+        int         tip_bone_share{ 0 };   // % of the tip's vertices on it
+    };
+    // round 9: the bent rod's tip in the game's world (the rod mesh's tip through its tip bone's palette matrix and its object transform), at
+    // the rod mesh's draw; the line is tied there (the straight tip was up to 1.4 m off it in the author's 30 Nov logs).
+    struct RodBentTip { int frame{ -100 }; glm::vec3 p{ 0.0f }; };
+    RodBentTip         m_rod_bent{};
+    uint64_t           m_rod_bent_n{ 0 }, m_rod_bent_miss{ 0 }, m_fline_bent_used{ 0 }, m_fline_straight_used{ 0 };
+    float              m_rod_bent_off_max{ 0.0f }, m_fline_ob_min{ 1e9f }, m_fline_ob_max{ 0.0f };
+    void               rod_bent_tip(ID3D11DeviceContext* ctx);
+    RodShape           m_rod_shape{};
+    std::mutex         m_rod_shape_mtx;
+    bool               rod_shape(uint32_t sig, glm::vec3& axis, glm::vec3& tip);
+    void               rod_shape_scan(ID3D11DeviceContext* ctx, UINT count, UINT start, INT base);
+    // Round 5: the line's camera is built at its draw (fishlineanchor: from the line's own object origin), from what its buffer's upload kept.
+    struct FlineCb
+    {
+        ID3D11Resource*    res{ nullptr };   // the game's weapon camera buffer
+        int                frame{ -100 };
+        std::vector<float> data;             // its contents as the game wrote them
+        glm::mat3          eye_rot{ 1.0f }, w_full{ 1.0f };
+        glm::vec3          eye_cam{ 0.0f }, cam{ 0.0f }, w_off{ 0.0f };
+        glm::vec3          tip{ 0.0f };      // the straight rod's tip in the world (the rod mesh's last transform times rod_shape's tip)
+        glm::vec3          rod_o{ 0.0f };    // the rod mesh's origin in the world
+        glm::mat4          proj{ 1.0f };
+    };
+    FlineCb            m_fline_cb[kFlameSlots]{};
+    std::vector<float> m_fline_scratch{};
+    ID3D11Buffer*      m_fline_standin[kFlameSlots]{};
+    UINT               m_fline_standin_size[kFlameSlots]{};
+    // The 10 s log (fish_line_log, from the uploads): the line draws moved, by anchor, and why the others were not; the uploads not kept.
+    enum FlineWhy : int { kFlOff = 0, kFlSkip, kFlBusy, kFlOtherSwap, kFlNoSlot, kFlSize, kFlStandin, kFlShift, kFlWorld, kFlFar, kFlWhyN };
+    enum FlineUpWhy : int { kFuOff = 0, kFuMode, kFuSize, kFuNoGun, kFuWhyN };
+    uint64_t           m_fline_draws{ 0 }, m_fline_origin_n{ 0 }, m_fline_tip_n{ 0 }, m_fline_uploads{ 0 };
+    uint64_t           m_fline_why[kFlWhyN]{}, m_fline_up_why[kFuWhyN]{};
+    float              m_fline_od_min{ 1e9f }, m_fline_od_max{ 0.0f }, m_fline_ot_min{ 1e9f }, m_fline_ot_max{ 0.0f };
+    glm::vec3          m_fline_shift{ 0.0f };
+    std::chrono::steady_clock::time_point m_fline_log_t{};
+    uint32_t           m_fline_rod_sig{ 0 };
+    int                m_fline_rod_frame{ -1000 };
+    bool               m_fline_rod{ false };
+    bool               fline_rod_now();   // the weapon in the hands is a fishing rod (cached per weapon)
+    void               fish_line_log();
+    struct FishDrawSeen { glm::vec3 rel{ 0.0f }; int n{ 0 }; };
+    std::unordered_map<uint32_t, FishDrawSeen> m_fish_draws_seen{};
+    int                m_fish_draws_lines{ 0 };
+    void               fish_line_upload(const float* d, uint32_t size, int frame, const glm::mat3& eye_rot, const glm::vec3& eye_cam, const glm::vec3& cam,
+                                        const glm::mat3& w_full, const glm::vec3& w_off, const glm::mat4& proj);
+    bool               fish_line_cb_swap(ID3D11DeviceContext* ctx, UINT count, bool world);
+    void               fish_line_world_upload(const float* d, uint32_t size, int frame, const glm::mat3& view_rot, const glm::vec3& view_cam, const glm::mat4& proj);
+    // round 7: the line's world-pass cameras per game buffer, and the weapon pass's last move they take
+    FlineCb            m_flinew_cb[kFlameSlots]{};
+    ID3D11Buffer*      m_flinew_standin[kFlameSlots]{};
+    UINT               m_flinew_standin_size[kFlameSlots]{};
+    FlineCb            m_fline_T{};
+    uint64_t           m_fline_world_n{ 0 }, m_fline_world_up{ 0 };
+    // round 8: the line's pixel shaders (learned from fishlinecounts draws), and the 10 s log's counts of draws moved by them
+    std::vector<ID3D11PixelShader*>              m_fline_ps{};
+    uint64_t                                     m_fline_by_ps{ 0 };
+    struct FlinePsCount { UINT count{ 0 }; uint32_t n{ 0 }; float od_min{ 1e9f }, od_max{ 0.0f }; };
+    std::vector<FlinePsCount>                    m_fline_ps_counts{};
+    bool                                         fish_line_draw(UINT count);
+    void               fish_draw_note(ID3D11DeviceContext* ctx, UINT count, bool swapped);
     std::atomic<float> m_debug_yaw_amp{ 0.0f };     // flat test: simulated head yaw sweep (degrees)
     std::atomic<int>   m_debug_yaw_period{ 90 };    // frames per sweep
     std::atomic<float> m_debug_sway_pos{ 0.0f };    // test head sideways sway, metres
