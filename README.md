@@ -96,6 +96,10 @@ the game the usual way also starts the mod with your last launcher choices.
   reload by hand.
 - **If you have a problem with the hands or legs, change your skin (outfit) first.**
 - If the picture looks blurry on the very first start, restart the game once.
+- **Check the game options once** in the game's Options menu and set them by hand if needed, as listed in
+  [Game options the mod needs](#game-options-the-mod-needs). If your options file
+  (`Documents\My Games\Far Cry 5\gamerprofile.xml`) is in a protected folder, the change can fail to save while the
+  launcher still says all options are set.
 
 ### Uninstall
 
