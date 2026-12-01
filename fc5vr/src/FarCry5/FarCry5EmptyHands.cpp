@@ -322,6 +322,9 @@ void FarCry5Stereo::pistol_support_wrap_note(uint32_t sig, const glm::quat& qw, 
     m_psw_learn_frame = qf;
     fc5::reload::View rv{};
     if (fc5::reload::view(rv) && rv.active) return;   // a reload moves the gun in the hand
+    // Nor while firing and 0.8 s after a shot (gun_still_busy): the fire animation moves the gun mesh against the palm, and a place
+    // learnt from it would move the left hand with each shot.
+    if (gun_still_busy(false)) return;
     glm::vec3 x = glm::vec3{ Q[0] }, y = glm::vec3{ Q[1] };
     if (!(glm::length(x) > 1e-4f) || !(glm::length(y) > 1e-4f)) return;
     x = glm::normalize(x);
@@ -569,13 +572,10 @@ bool FarCry5Stereo::empty_hands_command(const std::string& cmd, const std::strin
         m_persist[cmd] = pistol_support_wrap_adj_line();
         if (!from_settings) persist_changed = true;
         spdlog::info("[Motion] {} (out fwd up m, pitch yaw roll deg)", m_persist[cmd]);
-    } else if (cmd == "pistolsupportelbow") {   // pistolsupportelbow S (saved, default 0.85, 0 = as before)
-        m_psup_elbow   = std::clamp(arg.empty() ? 0.85f : fv, 0.0f, 1.0f);
-        m_persist[cmd] = fmt::format("pistolsupportelbow {:.2f}", m_psup_elbow.load());
+    } else if (cmd == "pistolsupportelbow") {   // retired 1 Dec (author 15:58Z): read and ignored, not saved (an old settings line is dropped at the next save)
+        m_persist.erase(cmd);
         if (!from_settings) persist_changed = true;
-        spdlog::info("[Motion] pistolsupportelbow {:.2f}: {}", m_psup_elbow.load(),
-                     m_psup_elbow.load() > 0.0f ? "with the left hand on a pistol's grip, that share of its elbow from the hand's own forearm axis (the wrist kept straighter)"
-                                                : "off: the elbow as for a free hand (down, out and back from the body)");
+        spdlog::info("[Motion] pistolsupportelbow: retired: the left arm on a pistol is solved as the right arm is, mirrored (its elbow no longer from the hand's own axis)");
     } else if (cmd == "pistolgripdist") {   // pistolgripdist m (saved, default 0.20)
         m_psup_dist    = std::clamp(fv, 0.05f, 0.50f);
         m_persist[cmd] = fmt::format("pistolgripdist {:.2f}", m_psup_dist.load());

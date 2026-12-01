@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2 nightly hotfix (1 December 2026, pre-release)
+Full notes: [release/RELEASE_NOTES_v1.1.2-nightly.md](release/RELEASE_NOTES_v1.1.2-nightly.md). Not tried in the headset yet.
+- **Fixed:** the Radeon crash fix (kept weapon copies) now applies only on AMD and other non-NVIDIA cards; NVIDIA cards draw the copies as in 1.1.
+- **Fixed:** the Desert Eagle (and other pistols) in two hands take the "With two hands" recoil share, so the front no longer flips up with a shake.
+- **Changed:** pistols in two hands: the left arm bends like the right arm, mirrored (no flipping elbow or twisting forearm).
+- **Removed:** 1.1.1's left-hand and left-arm sliders for pistols (the left hand stays where it was).
+
 ## 1.1.1 nightly hotfix (1 December 2026, pre-release)
 Full notes: [release/RELEASE_NOTES_v1.1.1-nightly.md](release/RELEASE_NOTES_v1.1.1-nightly.md). Most of it is not tried in the headset yet.
 - **Fixed:** AMD (Radeon) cards: a driver timeout at every start after the first (the kept weapon copies, `bin\fc5vr_weaponcopies`).

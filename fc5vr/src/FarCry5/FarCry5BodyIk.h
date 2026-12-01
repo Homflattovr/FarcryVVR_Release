@@ -302,11 +302,6 @@ namespace fc5::bodyik
         Side     side[2]{};
     };
     // Start of a frame: the body, and each side's controller move since the last frame (identity if not known).
-    // wristlead (pistolsupportelbow, FarCry5EmptyHands.cpp; tester report 1 Dec "the off hand is bent too much"): for a hand drawn at a pose the
-    // mod gives it rather than its controller's (the left hand on a pistol's grip), the share (0..1) of that arm's elbow taken from where the
-    // hand's own forearm axis puts it, so the forearm lines up with the hand instead of bending at the wrist. side 0 right, 1 left. Called
-    // at each such hand's draw; it lapses 100 ms after the last call (the hand back on its controller: the elbow as before).
-    void set_wrist_lead(int side, float share);
     void begin_frame(Frame& f, int frame, float dt, const BodyPose& body, const glm::mat4& carry_right, const glm::mat4& carry_left);
     // bodyikcarrydrawn: each side's hand not yet drawn this frame carried by that controller's move as drawn (begin_frame then given identities).
     void carry_hands(Frame& f, const glm::mat4& carry_right, const glm::mat4& carry_left);

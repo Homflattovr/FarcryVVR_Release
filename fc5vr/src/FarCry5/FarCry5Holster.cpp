@@ -54,6 +54,8 @@ static R call_orig(safetyhook::InlineHook& h, int idx, ID3D11DeviceContext* ctx,
     return h.unsafe_call<R>(ctx, a...);
 }
 
+namespace fc5::gpu { uint32_t adapter_vendor(ID3D11Device* dev, std::string* name); }   // FarCry5Stereo.cpp: the game's adapter vendor, asked once
+
 namespace
 {
     using clock = std::chrono::steady_clock;
@@ -547,9 +549,22 @@ namespace wc
         return true;
     }
     int g_unfit_logged = 0;
+    // wctdr AMD only (author 1 Dec 21:08Z): the view-kind check runs only on a non-NVIDIA adapter (the vendor mapshadow auto reads); on NVIDIA
+    // the kept copies bind the borrowed views as before wctdr. -1 not asked yet, 0 off (NVIDIA), 1 on.
+    int g_kind_check = -1;
+    bool kind_check()
+    {
+        if (g_kind_check < 0) {
+            if (!g.dev) return true;
+            const uint32_t vendor = fc5::gpu::adapter_vendor(g.dev, nullptr);
+            g_kind_check          = vendor != 0x10DE ? 1 : 0;
+            spdlog::info("[Holster] weaponcache: kept copies' view check {} (vendor 0x{:04X})", g_kind_check ? "on (non-NVIDIA adapter)" : "off (NVIDIA)", vendor);
+        }
+        return g_kind_check == 1;
+    }
     // The views a part draws with: its own, and in a kept copy's scene slots the game's: its own weapon draw with that pixel shader in the last
-    // 90 frames as they are, else (wctdr) per slot the first of any weapon draw's in the last 90 frames and what the gloves draw binds now (cur)
-    // that is the recorded kind of view, else none.
+    // 90 frames as they are, else (wctdr, non-NVIDIA) per slot the first of any weapon draw's in the last 90 frames and what the gloves draw
+    // binds now (cur) that is the recorded kind of view, else none; on NVIDIA any weapon draw's in the last 90 frames, else cur, as they are.
     void views_for(const Part& r, int frame, ID3D11ShaderResourceView* const* cur_ps, ID3D11ShaderResourceView* const* cur_vs, ID3D11ShaderResourceView** ps,
                    ID3D11ShaderResourceView** vs)
     {
@@ -558,6 +573,12 @@ namespace wc
         if (r.scene_ps || r.scene_vs) {
             if (const auto it = g.scene_ps.find(r.ps); it != g.scene_ps.end() && frame - it->second.frame < 90) own = &it->second;
             if (frame - g.scene_any.frame < 90) any = &g.scene_any;
+        }
+        if ((r.scene_ps || r.scene_vs) && !kind_check()) {   // NVIDIA: as before wctdr
+            const Scene* const sc = own ? own : any;
+            for (int j = 0; j < kSrv; ++j) ps[j] = ((r.scene_ps >> j) & 1u) ? (sc ? sc->ps[j] : cur_ps ? cur_ps[j] : nullptr) : r.srv[j];
+            for (int j = 0; j < kVsSrv; ++j) vs[j] = ((r.scene_vs >> j) & 1u) ? (sc ? sc->vs[j] : cur_vs ? cur_vs[j] : nullptr) : r.vs_srv[j];
+            return;
         }
         auto pick = [&](bool pixel, int j, const D3D11_SHADER_RESOURCE_VIEW_DESC& want, ID3D11ShaderResourceView* const* cur) -> ID3D11ShaderResourceView* {
             if (own) return pixel ? own->ps[j] : own->vs[j];

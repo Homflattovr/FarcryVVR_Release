@@ -1138,8 +1138,37 @@ namespace
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <unordered_set>
+
+namespace fc5::gpu
+{
+    // The game's adapter, asked once (mapshadow auto, and wctdr in FarCry5Holster.cpp): its PCI vendor id (0x10DE NVIDIA, 0x1002 AMD,
+    // 0x8086 Intel; 0 not known) and its name.
+    uint32_t adapter_vendor(ID3D11Device* dev, std::string* name)
+    {
+        static std::once_flag once;
+        static UINT           vendor = 0;
+        static std::string    desc;
+        if (!dev) return 0;
+        std::call_once(once, [dev] {
+            IDXGIDevice*  dd = nullptr;
+            IDXGIAdapter* ad = nullptr;
+            if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dd))) && dd && SUCCEEDED(dd->GetAdapter(&ad)) && ad) {
+                DXGI_ADAPTER_DESC d{};
+                if (SUCCEEDED(ad->GetDesc(&d))) {
+                    vendor = d.VendorId;
+                    for (const wchar_t* p = d.Description; *p && desc.size() < 120; ++p) desc.push_back(*p < 128 ? char(*p) : '?');
+                }
+            }
+            if (ad) ad->Release();
+            if (dd) dd->Release();
+        });
+        if (name) *name = desc;
+        return vendor;
+    }
+}
 
 namespace
 {
@@ -1271,21 +1300,10 @@ namespace
         if (mode != 2) return mode == 1;
         int a = g_map_shadow_auto.load(std::memory_order_relaxed);
         if (a >= 0) return a == 1;
-        UINT          vendor = 0;
         std::string   name;
         ID3D11Device* dev = nullptr;
         ctx->GetDevice(&dev);
-        IDXGIDevice*  dd = nullptr;
-        IDXGIAdapter* ad = nullptr;
-        if (dev && SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dd))) && dd && SUCCEEDED(dd->GetAdapter(&ad)) && ad) {
-            DXGI_ADAPTER_DESC d{};
-            if (SUCCEEDED(ad->GetDesc(&d))) {
-                vendor = d.VendorId;
-                for (const wchar_t* p = d.Description; *p && name.size() < 120; ++p) name.push_back(*p < 128 ? char(*p) : '?');
-            }
-        }
-        if (ad) ad->Release();
-        if (dd) dd->Release();
+        const UINT vendor = fc5::gpu::adapter_vendor(dev, &name);
         if (dev) dev->Release();
         a = (vendor != 0 && vendor != 0x10DE) ? 1 : 0;   // 0x10DE: NVIDIA. Not known: off, as before.
         int expected = -1;
@@ -9338,11 +9356,7 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
                                 spdlog::info("[Motion] pistolsupport: weapon {}: no hold learnt yet and the game's left hand is off its grip ({:.0f} cm): the left hand stays on its "
                                              "controller (hold a 1911 for a few seconds, standing, to learn it)", psig, 100.0f * glm::length(F - cw));
                             }
-                            if (psup_drawn) {
-                                m_psup_drawn_frame = m_frame.load();
-                                // pistolsupportelbow: the forearm drawn by the body lined up with this hand (its elbow from the hand's axis)
-                                if (const float pe = m_psup_elbow.load(); pe > 0.0f) fc5::bodyik::set_wrist_lead(support, pe);
-                            }
+                            if (psup_drawn) m_psup_drawn_frame = m_frame.load();
                         }
                     }
                     // The game's own palm of this hand and where this move puts it on its controller, for the manual reload's learning
@@ -20093,7 +20107,7 @@ void FarCry5Stereo::rumble_hands(float left_motor, float right_motor, float amp[
     const float g = std::clamp(m_rumble_gain.load(), 0.0f, 2.0f);
     const float l = std::min(left_motor * 5.0f * g, 1.0f), r = std::min(right_motor * 5.0f * g, 1.0f);
     const int   mode  = m_rumble_mode.load();
-    const bool  armed = m_rumble_armed.load(), two = m_two_hand.load();
+    const bool  armed = m_rumble_armed.load(), two = m_two_hand.load() || m_psup.load();   // (pistolsupport: the left hand on a pistol holds it too)
     amp[0] = amp[1] = 0.0f;
     if (mode == 0) {
         amp[0] = l;
@@ -20132,7 +20146,8 @@ void FarCry5Stereo::rumble_hands(float left_motor, float right_motor, float amp[
 bool FarCry5Stereo::recoil_kick_now(int frame, glm::mat3& R, glm::vec3& T)
 {
     const bool scope = m_scope.load() && m_scope_dom_st.active && m_frame.load() - m_scope_dom_st.frame <= 4;
-    return fc5::recoil::kick(afw_mode() ? frame : (frame & ~1), m_weapon_sig.load(), m_two_hand.load(), scope, R, T);
+    // pistolsupport (the left hand on a pistol's grip) is two hands too: recoiltwohand's share (the D50 shook at its full one-hand kick, 1.1.1)
+    return fc5::recoil::kick(afw_mode() ? frame : (frame & ~1), m_weapon_sig.load(), m_two_hand.load() || m_psup.load(), scope, R, T);
 }
 
 // shotbuzz: one fixed pulse per shot on the hands holding the gun (the weapon hand, the other one too with two hands; both with
@@ -20158,7 +20173,7 @@ void FarCry5Stereo::shot_buzz()
     } else {
         const int gun = m_left_handed.load() ? 0 : 1;
         amp[gun]      = a;
-        if (m_two_hand.load()) amp[1 - gun] = a;
+        if (m_two_hand.load() || m_psup.load()) amp[1 - gun] = a;
     }
     m_shot_buzz_until = now + int64_t(ms) * 1000000ll;
     static auto vr = VR::get();
@@ -28112,36 +28127,16 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                 hint("With a pistol or revolver in your right hand, press the left grip near your right hand: the left hand is drawn on the gun's grip as the game "
                      "holds the 1911, until you let go. The gun keeps your right hand's angle. Off: the left grip on the fore-end turns a pistol toward the left hand "
                      "as before. Command pistolsupport.");
-                if (m_psup_on.load()) {   // pistolsupportelbow (tester report 1 Dec: "the off hand is bent too much")
-                    float pe = m_psup_elbow.load();
-                    if (slider("    Left arm lined up with the hand on the pistol", pe, 0.0f, 1.0f, pe <= 0.0f ? "off" : "%.2f", 0.05f)) {
-                        m_psup_elbow = std::clamp(pe, 0.0f, 1.0f);
-                        keep("pistolsupportelbow", fmt::format("pistolsupportelbow {:.2f}", m_psup_elbow.load()));
-                    }
-                    hint("How much the left elbow is placed so the forearm meets the hand on the pistol's grip straight. 0 = the elbow as for a free hand "
-                         "(the wrist can look bent). Command pistolsupportelbow.");
-                    bool wv = m_psw_on.load();   // pistolsupportwrap (author 1 Dec 14:10Z)
+                if (m_psup_on.load()) {
+                    // pistolsupportwrap (author 1 Dec 14:10Z). Its place (pistolsupportwrapadj) is a console command only and the left arm has no
+                    // setting of its own (author 1 Dec 15:58Z): it is solved as the right arm, mirrored.
+                    bool wv = m_psw_on.load();
                     if (ImGui::Checkbox("    The left hand wraps round the right hand (as the right hand's mirror across the gun)##pistolsupportwrap", &wv)) {
                         m_psw_on = wv;
                         keep("pistolsupportwrap", wv ? "pistolsupportwrap on" : "pistolsupportwrap off");
                     }
                     hint("On: the left palm on the left side of the grip, its thumb up along the frame, its fingers wrapped round the front over the right "
                          "hand's. Off: the hold learnt from the game's own 1911 pose. Command pistolsupportwrap.");
-                    if (wv) {
-                        bool ch = false;
-                        ch |= slider("        Left hand: out from the gun", m_psw_adj[0], -0.05f, 0.08f, "%.3f m", 0.005f);
-                        ch |= slider("        Left hand: forward", m_psw_adj[1], -0.08f, 0.08f, "%.3f m", 0.005f);
-                        ch |= slider("        Left hand: up", m_psw_adj[2], -0.08f, 0.08f, "%.3f m", 0.005f);
-                        ch |= slider("        Left hand: fingers down / up (pitch)", m_psw_adj[3], -60.0f, 60.0f, "%.0f deg", 5.0f);
-                        ch |= slider("        Left hand: turn toward / away (yaw)", m_psw_adj[4], -60.0f, 60.0f, "%.0f deg", 5.0f);
-                        ch |= slider("        Left hand: roll", m_psw_adj[5], -60.0f, 60.0f, "%.0f deg", 5.0f);
-                        if (ch) keep("pistolsupportwrapadj", pistol_support_wrap_adj_line());
-                        if (ImGui::Button("Reset the left hand's place##pistolsupportwrapadj")) {
-                            const float kDef[6]{ 0.025f, 0.020f, -0.010f, 0.0f, 0.0f, 0.0f };
-                            std::copy(kDef, kDef + 6, m_psw_adj);
-                            keep("pistolsupportwrapadj", pistol_support_wrap_adj_line());
-                        }
-                    }
                 }
                 v = m_two_hand_line.load();
                 if (ImGui::Checkbox("Two hands on a gun: the gun's own hand positions line up with your hands", &v)) {
