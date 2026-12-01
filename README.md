@@ -10,7 +10,7 @@ cutscenes.
 
 Testers: [1.1 nightly](https://github.com/Homflattovr/FarcryVVR_Release/releases/tag/v1.1-nightly) (a pre-release, mostly not tried in the headset yet).
 
-**Support this project**: https://ko-fi.com/homard47885
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/homard47885)
 
 > **Strongly recommended: Virtual Desktop with its OpenXR runtime (VDXR).** The mod is built and tested on
 > Virtual Desktop with VDXR. Other OpenXR runtimes should work; SteamVR works but is not recommended.
