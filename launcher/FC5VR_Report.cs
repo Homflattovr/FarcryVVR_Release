@@ -324,6 +324,16 @@ static class Report
         var vc = Reg(Registry.LocalMachine, @"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64", "Version");
         sb.AppendLine("VC++ runtime x64: " + (vc ?? "not installed"));
         sb.AppendLine("ViGEmBus: " + (Launcher.ViGEmBusInstalled() ? "installed" : "NOT installed"));
+        {
+            // Memory (30 Nov, DLAA crash while a save loaded): RAM, Windows' commit limit now (RAM + page file) and the page file setting.
+            double ram, ramFree, commit, commitFree, pfMax;
+            bool pfNone, pfAuto;
+            var pf = Launcher.PageFileSetting(out pfNone, out pfAuto, out pfMax);
+            if (Launcher.MemoryNow(out ram, out ramFree, out commit, out commitFree))
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Memory: RAM {0:0.0} GB ({1:0.0} GB free), commit limit {2:0.0} GB ({3:0.0} GB free), page file: {4}",
+                                            ram, ramFree, commit, commitFree, pf));
+            else sb.AppendLine("Memory: ? (page file: " + pf + ")");
+        }
         var mod = Path.Combine(bin, "dxgi.dll");
         sb.AppendLine("Mod dll: " + (File.Exists(mod) ? "dxgi.dll " + new FileInfo(mod).Length + " bytes, " +
                                      File.GetLastWriteTime(mod).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)

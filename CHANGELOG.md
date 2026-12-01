@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.1 nightly hotfix (1 December 2026, pre-release)
+Full notes: [release/RELEASE_NOTES_v1.1.1-nightly.md](release/RELEASE_NOTES_v1.1.1-nightly.md). Most of it is not tried in the headset yet.
+- **Fixed:** AMD (Radeon) cards: a driver timeout at every start after the first (the kept weapon copies, `bin\fc5vr_weaponcopies`).
+- **Fixed:** silencers, scopes and barrels vanishing with the gun held to the side, sprinting or on the sling (`cullnear 0` for the old way).
+- **Fixed:** the spare magazine's height on the hip stopped following its slider past about +15 / -25 cm.
+- **Changed:** pistols in two hands: the left hand wraps round the right (`pistolsupportwrap off` for the 1.1 hold).
+- **Changed:** more built-in weapon data (fishing rod hold, M60 reload sounds, AR-C magazine spot, .308 and AK-47 magazine grips).
+- **Added:** memory in crash reports and the log; the launcher warns about a small page file.
+- **Changed:** the readme in the zip has the controls and keys.
+
 ## 1.1 nightly (30 November 2026, pre-release)
 Full notes: [release/RELEASE_NOTES_v1.1-nightly.md](release/RELEASE_NOTES_v1.1-nightly.md). Most of it is not tried in the headset yet.
 - **Added:** fishing with motion controls (cast, reel with the left trigger, point the rod to fight).

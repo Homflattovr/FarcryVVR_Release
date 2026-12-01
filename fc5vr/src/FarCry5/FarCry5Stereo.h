@@ -596,6 +596,10 @@ private:
     // (24417, 26043) replacing any other pistol's. Until one is learnt, a pistol whose own left hand the game draws on its grip keeps it there.
     std::atomic<bool>  m_psup_on{ true };
     std::atomic<float> m_psup_dist{ 0.20f };
+    // pistolsupportelbow S (saved, default 0.85, 0 = as before; F11 Controls under pistolsupport; tester report 1 Dec "the off hand is bent too
+    // much"): while the left hand is drawn on a pistol's grip, the share of that arm's elbow placed where the hand's own forearm axis puts it
+    // (fc5::bodyik::set_wrist_lead), so the drawn forearm meets the hand nearly straight instead of bending hard at the wrist.
+    std::atomic<float> m_psup_elbow{ 0.85f };
     std::atomic<bool>  m_psup{ false };              // engaged now (the left grip held since a press near the pistol's grip)
     std::atomic<int>   m_psup_drawn_frame{ -100 };   // the last frame the support glove was drawn on the grip
     struct PsupRef { bool ok{ false }; uint32_t sig{ 0 }; glm::quat q{ 1.0f, 0.0f, 0.0f, 0.0f }; glm::vec3 t{ 0.0f }; };
@@ -607,6 +611,23 @@ private:
     std::atomic<bool>  m_psup_save{ false };         // a new pose learnt: on_post_present writes it to the settings
     bool               m_psup_said_noref{ false };
     bool               pistol_support_gun(uint32_t sig) const;
+    // pistolsupportwrap on|off (FarCry5EmptyHands.cpp; saved, default on; F11 Controls under pistolsupport; author 1 Dec 14:10Z): the left hand on a pistol's grip is the right hand's mirror image across the gun's own middle plane
+    // (its mesh's +X, through its origin), so its palm lies on the grip's left side, its thumb up along the frame and its fingers wrapped
+    // round the front over the right hand's; then moved by pistolsupportwrapadj out fwd up (m, the gun's axes; out = away from the gun's
+    // middle) and pitch yaw roll (deg, about the gun's right, up and barrel axes). The gun's axes are kept in the right palm's axes (the
+    // game's right hand is rigid on the grip), learnt from the game's gun mesh pose (gunstill) with the right palm of that same frame.
+    // Off, or before the gun's axes are known: the learnt hold (pistolsupportref) as before.
+    std::atomic<bool>  m_psw_on{ true };
+    float              m_psw_adj[6]{ 0.025f, 0.020f, -0.010f, 0.0f, 0.0f, 0.0f };   // out fwd up (m), pitch yaw roll (deg)
+    struct PswPalm { int frame{ -100 }; uint32_t sig{ 0 }; glm::quat q{ 1.0f, 0.0f, 0.0f, 0.0f }; glm::vec3 c{ 0.0f }; };
+    PswPalm            m_psw_ring[4]{};              // the right palm (game camera axes) of the last frames' first weapon-pass draws
+    struct PswGun { uint32_t sig{ 0 }; int n{ 0 }; glm::vec3 x{ 1.0f, 0.0f, 0.0f }, y{ 0.0f, 1.0f, 0.0f }, o{ 0.0f }; bool said{ false }; };
+    PswGun             m_psw_gun{};                  // the gun's +X, +Y and origin in the right palm's axes (render thread only)
+    int                m_psw_learn_frame{ -100 };
+    void               pistol_support_wrap_note(uint32_t sig, const glm::quat& weapon_palm, const glm::vec3& weapon_c);
+    bool               pistol_support_wrap(uint32_t sig, const glm::quat& weapon_palm, const glm::vec3& weapon_c, glm::quat& support_palm, glm::vec3& support_c);
+    std::string        pistol_support_wrap_adj_line() const;
+    bool               gun_still_gun_cam(glm::mat4& q, int& frame) const;   // the gun mesh's last measured pose in the game camera's axes, and its frame
     void               pistol_support_learn(uint32_t sig, const glm::quat& weapon_palm, const glm::vec3& weapon_c, const glm::quat& support_palm, const glm::vec3& support_c);
     bool               pistol_support_target(const glm::quat& weapon_palm, const glm::vec3& weapon_c, glm::quat& support_palm, glm::vec3& support_c);
     std::string        pistol_support_ref_line();

@@ -9309,6 +9309,7 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
                             have_w = true;
                         }
                         if (have_w && !m_psup.load() && off_hand_calm()) pistol_support_learn(psig, qw, cw, palm_q[support], F);
+                        if (have_w) pistol_support_wrap_note(psig, qw, cw);   // pistolsupportwrap: the gun's axes in the right palm's
                         fc5::reload::View rv{};
                         const bool reload_hand = fc5::reload::mag_in_left_hand() || (fc5::reload::view(rv) && rv.active && (rv.hand_mag || rv.engaged || rv.racking));
                         if (m_psup.load() && reload_hand) {
@@ -9317,7 +9318,7 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
                         } else if (m_psup.load() && have_w) {
                             glm::quat qt{ 1.0f, 0.0f, 0.0f, 0.0f };
                             glm::vec3 ct{ 0.0f };
-                            if (pistol_support_target(qw, cw, qt, ct)) {
+                            if (pistol_support_wrap(psig, qw, cw, qt, ct) || pistol_support_target(qw, cw, qt, ct)) {
                                 // A rigid move in the game camera's space: the palm to qt, the centre to ct.
                                 const glm::mat3 Rm = glm::mat3_cast(qt) * glm::transpose(glm::mat3_cast(palm_q[support]));
                                 const glm::vec3 tm = ct - Rm * F;
@@ -9337,7 +9338,11 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
                                 spdlog::info("[Motion] pistolsupport: weapon {}: no hold learnt yet and the game's left hand is off its grip ({:.0f} cm): the left hand stays on its "
                                              "controller (hold a 1911 for a few seconds, standing, to learn it)", psig, 100.0f * glm::length(F - cw));
                             }
-                            if (psup_drawn) m_psup_drawn_frame = m_frame.load();
+                            if (psup_drawn) {
+                                m_psup_drawn_frame = m_frame.load();
+                                // pistolsupportelbow: the forearm drawn by the body lined up with this hand (its elbow from the hand's axis)
+                                if (const float pe = m_psup_elbow.load(); pe > 0.0f) fc5::bodyik::set_wrist_lead(support, pe);
+                            }
                         }
                     }
                     // The game's own palm of this hand and where this move puts it on its controller, for the manual reload's learning
@@ -22497,7 +22502,7 @@ void FarCry5Stereo::poll_commands()
         static const std::unordered_set<std::string> kPersistent{ "hidmask", "hidmaskturn", "fastlights", "helipitch", "stickview", "stickspeed", "rumble", "rumblegain", "shotbuzz", "hapticthread", "shotbuzzamp", "shotbuzzms", "snapturn", "snapdeg", "turnspeed", "scale", "hudmode", "huddist", "hudscale", "hudheight", "dlss", "dlsssharp", "dlsspreset",
                                                                    "upright", "lensdirt", "skipps", "keeprunning", "mapflat", "mapsticky", "binoczoom", "grip", "grippitch", "modelyaw", "modelpitch",
                                                                    "aimdotsize", "twohand", "foregrip", "hidetracers", "tracersfromgun", "vehtracers", "framedouble", "reflections", "cinematics", "vehicles", "wheelstick", "wheelmouse", "hipspread", "norecoil", "nosway", "vehrecenter", "aircraftguard", "headlook", "menulevel", "weaponsmooth", "fovexact", "fovsize", "dlsscammv", "afw", "aniso", "mipbias", "mipbiasauto", "clampbias",
-                                                                   "gputime", "probeoff", "logbuffered", "snapresetfix", "pairjumps", "vehicleperpair", "fovmargin", "fovnarrow", "dlsstrim", "aimstickretry", "hudscreen", "hudsize", "hudfullres", "f11image", "hudpanel", "foreignpass", "hudmask", "firesplit", "firemeasure", "snapsync", "snapready", "snapstick", "vehstick", "vehentryfollow", "vehcullheads", "airfollow", "airroll", "vehplayerfov", "cullnarrow", "chutelook", "chutemin", "chuteland", "chuteopen", "chuteground", "chuteprobe", "downedfoot", "vehscript", "gamestate", "soundwatch", "lakeoverscan", "dlssmvbest", "dlssmvcheck", "dlssmvsway",
+                                                                   "gputime", "probeoff", "logbuffered", "snapresetfix", "pairjumps", "vehicleperpair", "fovmargin", "fovnarrow", "dlsstrim", "aimstickretry", "hudscreen", "hudsize", "hudfullres", "f11image", "hudpanel", "foreignpass", "hudmask", "firesplit", "firemeasure", "snapsync", "snapready", "snapstick", "vehstick", "vehentryfollow", "vehcullheads", "airfollow", "airroll", "vehplayerfov", "cullnarrow", "cullnear", "chutelook", "chutemin", "chuteland", "chuteopen", "chuteground", "chuteprobe", "downedfoot", "vehscript", "gamestate", "soundwatch", "lakeoverscan", "dlssmvbest", "dlssmvcheck", "dlssmvsway",
                                                                    "aoexact", "frameprofile", "decaleye", "taamv", "taaskip", "fingerswap", "dlssjitgate", "dlssoffres", "hudmul", "hudmarkdist", "hudmarksize", "hudmarksmooth", "hudmarkmax", "hudmarkicon", "hudmarkaim", "nodof", "afwgunown", "afwhandfresh", "afwpereye", "hidmaskafw", "lodfov", "shadowres",
                                                                    "perfdrawflags", "perfdlss12", "perfdlss12thread", "ofxrdlss11", "sunshare", "sunstagger",
                                                                    "contactshadows", "contactleaf", "sunsize", "sunsizemax", "sunranges", "lowsuncsm", "ssrrough", "vehmv", "menutabs",
@@ -27417,6 +27422,16 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                 keep("cullnarrow", v ? "cullnarrow on" : "cullnarrow off");
             }
             hint("For testing: the game draws only what the headset shows, so less is drawn at the sides.");
+            {   // cullnear (FarCry5CullHead.cpp; tester report 1 Dec, a pistol's silencer gone at some angles)
+                float nm = fc5::cullhead::near_m();
+                if (slider("Nothing culled this close to the head (gun parts, silencers, scopes)", nm, 0.0f, 3.0f, nm <= 0.0f ? "off" : "%.1f m", 0.1f)) {
+                    nm = std::clamp(nm, 0.0f, 3.0f);
+                    fc5::cullhead::command("cullnear", fmt::format("{:.2f}", nm));
+                    keep("cullnear", fmt::format("cullnear {:.2f}", nm));
+                }
+                hint("The game culls its own copy of your gun where it poses it, not where your hand holds it, so a silencer, scope or barrel could vanish at some "
+                     "angles. Everything this close to your head is always drawn. 0 = off (the old behaviour).");
+            }
             draw_pivot_menu(keep, hint);   // viewpivot (FarCry5ViewPivot.cpp), from Motion control > View (author 24 Oct)
             v = m_use_hmd_rotation.load();
             if (ImGui::Checkbox("Head rotation", &v)) m_use_hmd_rotation = v;
@@ -28097,6 +28112,37 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                 hint("With a pistol or revolver in your right hand, press the left grip near your right hand: the left hand is drawn on the gun's grip as the game "
                      "holds the 1911, until you let go. The gun keeps your right hand's angle. Off: the left grip on the fore-end turns a pistol toward the left hand "
                      "as before. Command pistolsupport.");
+                if (m_psup_on.load()) {   // pistolsupportelbow (tester report 1 Dec: "the off hand is bent too much")
+                    float pe = m_psup_elbow.load();
+                    if (slider("    Left arm lined up with the hand on the pistol", pe, 0.0f, 1.0f, pe <= 0.0f ? "off" : "%.2f", 0.05f)) {
+                        m_psup_elbow = std::clamp(pe, 0.0f, 1.0f);
+                        keep("pistolsupportelbow", fmt::format("pistolsupportelbow {:.2f}", m_psup_elbow.load()));
+                    }
+                    hint("How much the left elbow is placed so the forearm meets the hand on the pistol's grip straight. 0 = the elbow as for a free hand "
+                         "(the wrist can look bent). Command pistolsupportelbow.");
+                    bool wv = m_psw_on.load();   // pistolsupportwrap (author 1 Dec 14:10Z)
+                    if (ImGui::Checkbox("    The left hand wraps round the right hand (as the right hand's mirror across the gun)##pistolsupportwrap", &wv)) {
+                        m_psw_on = wv;
+                        keep("pistolsupportwrap", wv ? "pistolsupportwrap on" : "pistolsupportwrap off");
+                    }
+                    hint("On: the left palm on the left side of the grip, its thumb up along the frame, its fingers wrapped round the front over the right "
+                         "hand's. Off: the hold learnt from the game's own 1911 pose. Command pistolsupportwrap.");
+                    if (wv) {
+                        bool ch = false;
+                        ch |= slider("        Left hand: out from the gun", m_psw_adj[0], -0.05f, 0.08f, "%.3f m", 0.005f);
+                        ch |= slider("        Left hand: forward", m_psw_adj[1], -0.08f, 0.08f, "%.3f m", 0.005f);
+                        ch |= slider("        Left hand: up", m_psw_adj[2], -0.08f, 0.08f, "%.3f m", 0.005f);
+                        ch |= slider("        Left hand: fingers down / up (pitch)", m_psw_adj[3], -60.0f, 60.0f, "%.0f deg", 5.0f);
+                        ch |= slider("        Left hand: turn toward / away (yaw)", m_psw_adj[4], -60.0f, 60.0f, "%.0f deg", 5.0f);
+                        ch |= slider("        Left hand: roll", m_psw_adj[5], -60.0f, 60.0f, "%.0f deg", 5.0f);
+                        if (ch) keep("pistolsupportwrapadj", pistol_support_wrap_adj_line());
+                        if (ImGui::Button("Reset the left hand's place##pistolsupportwrapadj")) {
+                            const float kDef[6]{ 0.025f, 0.020f, -0.010f, 0.0f, 0.0f, 0.0f };
+                            std::copy(kDef, kDef + 6, m_psw_adj);
+                            keep("pistolsupportwrapadj", pistol_support_wrap_adj_line());
+                        }
+                    }
+                }
                 v = m_two_hand_line.load();
                 if (ImGui::Checkbox("Two hands on a gun: the gun's own hand positions line up with your hands", &v)) {
                     m_two_hand_line = v;

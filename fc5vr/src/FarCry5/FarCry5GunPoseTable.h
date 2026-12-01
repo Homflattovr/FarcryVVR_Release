@@ -4,6 +4,7 @@
 // right hand on it (gunaxes, gun axes), as bin\fc5vr_gunposes.txt keeps them. Used for a gun that file does not have yet.
 // all-weapons pass 7-8 Nov 2026: poses, left hands and grips from the author's fc5vr_gunposes.txt (headset), right hands and grips measured in the simulator (Arcade map, run1 and run2), one-handed guns gunaxes did not measure: the measured handguns' mean right hand (research\2026-11-07_allweapons\manual_rhand.txt); 21 Nov 2026 (1.0.4): regenerated from the author's current fc5vr_gunposes.txt : 4 poses (bows 51543, 25110, slingshot 32574, pipe 18600) and 6 grip points added, the 1911 24417 right hand 0.2 mm newer
 // Poses borrowed from the same family (not measurable in the simulator): 29259=35499
+// 1 Dec 2026 (release 1.1.1): the fishing rod 59007's pose added by hand from the author's fc5vr_gunposes.txt (learnt 28 Nov).
 #include <cstdint>
 
 namespace fc5::gunposes
@@ -75,6 +76,7 @@ namespace fc5::gunposes
         { 53007u, false, { 0.00000f, 0.00000f, 0.00000f }, { 0.00000f, 0.00000f, 0.00000f, 1.00000f }, { 0.00000f, 0.00000f, 0.00000f }, false, false, { 0.00000f, 0.00000f, 0.00000f }, true, { 0.00000f, 0.00600f, -0.00100f } },
         { 57819u, true, { 0.08022f, -0.20337f, -0.21448f }, { 0.71539f, 0.01262f, 0.01689f, -0.69841f }, { 0.01012f, 0.26224f, 0.07654f }, true, true, { 0.08781f, -0.20303f, -0.21446f }, false, { 0.00000f, 0.00000f, 0.00000f } },
         { 58416u, true, { 0.05071f, -0.21270f, -0.25391f }, { -0.69385f, 0.03959f, -0.02789f, 0.71849f }, { 0.00575f, 0.31865f, 0.05857f }, true, true, { 0.05620f, -0.20815f, -0.26205f }, false, { 0.00000f, 0.00000f, 0.00000f } },
+        { 59007u, true, { 0.28126f, -0.19733f, -0.50899f }, { 0.27195f, -0.02737f, 0.00353f, 0.96191f }, { -0.25261f, -0.06613f, 0.25001f }, true, false, { 0.00000f, 0.00000f, 0.00000f }, false, { 0.00000f, 0.00000f, 0.00000f } },
         { 60537u, false, { 0.00000f, 0.00000f, 0.00000f }, { 0.00000f, 0.00000f, 0.00000f, 1.00000f }, { 0.00000f, 0.00000f, 0.00000f }, false, false, { 0.00000f, 0.00000f, 0.00000f }, true, { 0.00000f, 0.00600f, -0.00100f } },
         { 61926u, true, { 0.07315f, -0.25017f, -0.31455f }, { -0.67978f, -0.01266f, 0.04354f, 0.73201f }, { 0.01485f, 0.33520f, 0.04543f }, true, true, { 0.07531f, -0.22223f, -0.32336f }, false, { 0.00000f, 0.00000f, 0.00000f } },
         { 62229u, true, { 0.09521f, -0.20873f, -0.21832f }, { 0.71150f, -0.00205f, 0.00376f, -0.70267f }, { 0.00959f, 0.26042f, 0.07999f }, true, true, { 0.09281f, -0.21147f, -0.22536f }, false, { 0.00000f, 0.00000f, 0.00000f } },

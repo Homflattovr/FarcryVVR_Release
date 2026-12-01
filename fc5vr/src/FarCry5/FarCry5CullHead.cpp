@@ -44,6 +44,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -77,6 +78,14 @@ namespace
     // than the game's own lens (116-120 deg across on foot), instead of only opened past it. Proj, LOD and size culling stay the game's.
     std::atomic<bool>  g_narrow{ false };
     std::atomic<bool>  g_active{ true };   // the eye's own view equal to the game's (flat screen, menus) gives Rel = identity anyway
+    // cullnear M (saved, F11 Head tracking and view, default 1.2 m, 0 = off; tester report 1 Dec: a pistol's silencer gone at some angles,
+    // research 2026-12-01_partcull): the near plane and the four side planes of every culling camera the mod poses from the head are moved
+    // out so the head stands M inside each, so nothing within M of the head is culled by the frustum. The game culls its own copy of the
+    // gun and hands where it poses them (along the aim, in the sprint pose, a reload, a recoil, on the sling, the gun held far to the side),
+    // not where the mod draws them; the skinned gun and arms are not culled part by part, but a rigid attachment (silencer, scope, sight,
+    // barrel, magazine) is culled on its own small bounds and vanished whenever the game's copy of it left the head's view.
+    std::atomic<float> g_near_r{ 1.2f };
+    std::atomic<int>   g_near_n{ 0 };      // culling calls given the near ball (for the 30 s line)
     constexpr float    kMarginDeg  = 3.0f;   // side planes opened to hold both eyes' frusta with this much to spare
     constexpr float    kLeadOver   = 1.5f;   // the head's measured turn is carried on to the drawn frame and this much further (it may speed up)
     constexpr float    kJumpDeg    = 12.0f;  // a turn over this much a frame is a jump (snap turn, recentre), not a head turn: not carried on
@@ -454,6 +463,32 @@ namespace
         return count;
     }
 
+    // cullnear (g_near_r): the head made r inside the near plane and the four side planes (the far plane kept), both plane sets. The game
+    // derives the planes afresh at every call (FC+0x43c3a0), so this never adds up from one frame to the next; a plane already r or more
+    // outside the head is left as it is. Called last, after the planes were noted for the true margin (which reads only their normals).
+    int near_ball(uint8_t* cam, float r)
+    {
+        if (!(r > 0.0f)) return 0;
+        Frame fr{};
+        if (!read_frame(cam, fr)) return 0;
+        int n = 0;
+        for (int i = 0; i < kPlanes; ++i) {
+            if (i == 1) continue;   // the far plane
+            float*      a   = fr.f + (kPlanesA + 16 * i) / 4;
+            float*      b   = fr.f + (kPlanesB + 16 * i) / 4;
+            const float len = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+            if (!(len > 1e-6f)) continue;
+            const float nc = a[0] * fr.c.x + a[1] * fr.c.y + a[2] * fr.c.z;
+            const float e  = float(fr.s) * (nc + a[3]) / len;   // the head's distance from the plane, outside positive (m)
+            if (!std::isfinite(e) || e <= -r) continue;
+            const float d2 = -float(fr.s) * r * len - nc;       // so that s * (n . c + d2) / |n| = -r
+            a[3] = d2;
+            b[3] = -d2;
+            n++;
+        }
+        return n;
+    }
+
     const char* how_name(int how)
     {
         return how == kDriven ? "posed from the eye" : how == kStale ? "the game's own (no eye upload for over 1 s)" : how == kNoEye ? "the game's own (no eye pose)" : how == kBlind ? "the game's own, opened wide (the first frame after the flat screen)" : "the game's own (cullhead off)";
@@ -485,11 +520,11 @@ namespace
                 spdlog::info("[CullHead] last 30 s: {} drawn eyes checked against the culling planes, {} outside ({} by over 2 deg), worst {:+.1f} deg; "
                              "the game camera swung up to {:.1f} deg against the eye, planes opened in {} frames (up to {:.1f} deg; head turn carried on up to {:.1f} deg), "
                              "{} frames with a snap turn landing, {} after a turn of the view by the mod; {} frames left to the game's own culling; "
-                             "culling frustum on average {:.1f} deg across, {:.1f} deg high; cullnarrow {}{}; the eye drawn was the one expected in {} frames, the other in {}",
+                             "culling frustum on average {:.1f} deg across, {:.1f} deg high; cullnarrow {}{}; cullnear {:.2f} m ({} culling calls); the eye drawn was the one expected in {} frames, the other in {}",
                              g_sum.frames, g_sum.below, g_sum.below2, g_sum.worst, g_sum.disagree_max, g_sum.widened, g_sum.opened_max, g_sum.lead_max, g_sum.snaps, g_sum.turns, g_sum.not_driven,
                              g_sum.w_n ? g_sum.across_sum / g_sum.w_n : 0.0f, g_sum.w_n ? g_sum.high_sum / g_sum.w_n : 0.0f, g_narrow.load() ? "on" : "off",
                              g_narrow.load() ? fmt::format(" (planes closed in from the game's lens in {} frames, up to {:.1f} deg)", g_sum.narrowed, g_sum.narrowed_max) : std::string{},
-                             g_sum.eye_next, g_sum.eye_other);
+                             g_near_r.load(), g_near_n.exchange(0), g_sum.eye_next, g_sum.eye_other);
             g_sum    = True{};
             g_sum_t0 = now;
         }
@@ -605,6 +640,7 @@ namespace
             Frame fr{};
             float opened = 0.0f, narrowed = 0.0f;
             if (read_frame(cam, fr)) widen(fr, g_centre.dirs, g_centre.n, kMarginDeg, opened, false, true, &narrowed);
+            if (near_ball(cam, g_near_r.load()) > 0) g_near_n++;   // cullnear
             g_centre.calls++;
             g_centre.narrowed_max = std::max(g_centre.narrowed_max, narrowed);
             tick_log();
@@ -712,6 +748,7 @@ namespace
                     if (mf < 0.0f) s.m_below++;
                 }
                 note_planes(cam, kDriven, dis, lead, opened, age_ms, snap_rad != 0.0f, glm::degrees(turned[(up.frame + 1) & 1]), narrowed, up.valid ? ((up.frame + 1) & 1) : -1);
+                if (mode == 1 && near_ball(cam, g_near_r.load()) > 0) g_near_n++;   // cullnear: last, the planes noted above keep the game's lens
             } else if (mode == 1 && main_v && how != kDriven) {
                 float opened = 0.0f;
                 Frame fr{};
@@ -769,6 +806,14 @@ bool command(const std::string& cmd, const std::string& arg)
         spdlog::info("[CullHead] cullnarrow {}", g_narrow.load() ? "on (the side planes fitted to both eyes plus 3 deg, narrower than the game's lens where it is wider)" : "off (the game's lens, opened where an eye reaches past it)");
         return true;
     }
+    if (cmd == "cullnear") {   // cullnear M (saved, default 1.2, 0 = off; F11 Head tracking and view)
+        const float m = arg.empty() ? 1.2f : std::strtof(arg.c_str(), nullptr);
+        g_near_r      = std::isfinite(m) ? std::clamp(m, 0.0f, 3.0f) : 1.2f;
+        spdlog::info("[CullHead] cullnear {:.2f}: {}", g_near_r.load(),
+                     g_near_r.load() > 0.0f ? "nothing within this distance of the head is culled (the game's own copy of the gun and its parts, wherever the game poses it)"
+                                            : "off (the planes as the game's lens and the eyes make them: a gun part the game poses outside the view is culled)");
+        return true;
+    }
     if (cmd == "cullheadpass2") {
         g_pass2 = arg != "off";
         spdlog::info("[CullHead] cullheadpass2 {}", g_pass2.load() ? "on (the default)" : "off (the planes as the 9-11 Nov builds made them, until cullheadpass2 on or a restart)");
@@ -785,6 +830,8 @@ void apply_mode()
 bool is_on() { return g_mode.load() == 1; }
 
 bool narrow_on() { return g_narrow.load(); }
+
+float near_m() { return g_near_r.load(); }
 
 void on_main_upload(const glm::mat4& game_view, const glm::mat4& eye_view, int frame, const glm::mat4& eye_proj, bool own_rotation)
 {

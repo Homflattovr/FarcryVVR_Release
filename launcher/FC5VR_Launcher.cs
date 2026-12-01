@@ -652,6 +652,60 @@ static class Launcher
         } catch { return false; }
     }
 
+    // Memory (30 Nov: a tester's game crashed inside its own allocator while a save loaded, at 4936x4136 per eye with DLAA, after
+    // Windows had warned "virtual memory too low" in the runs before). Windows' commit limit is RAM plus the page file as it is now;
+    // a system-managed page file can still grow, a fixed one cannot.
+    [StructLayout(LayoutKind.Sequential)]
+    class MemStatus
+    {
+        public uint  dwLength = (uint)Marshal.SizeOf(typeof(MemStatus));
+        public uint  dwMemoryLoad;
+        public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool GlobalMemoryStatusEx([In, Out] MemStatus m);
+
+    const double GB = 1024.0 * 1024.0 * 1024.0;
+
+    // RAM and the commit limit now, in GB (false when Windows does not say).
+    public static bool MemoryNow(out double ramGb, out double ramFreeGb, out double commitGb, out double commitFreeGb)
+    {
+        ramGb = ramFreeGb = commitGb = commitFreeGb = 0;
+        try {
+            var m = new MemStatus();
+            if (!GlobalMemoryStatusEx(m)) return false;
+            ramGb = m.ullTotalPhys / GB; ramFreeGb = m.ullAvailPhys / GB; commitGb = m.ullTotalPageFile / GB; commitFreeGb = m.ullAvailPageFile / GB;
+            return true;
+        } catch { return false; }
+    }
+
+    // The page file setting (HKLM ... Memory Management "PagingFiles"): "none", "system managed", or the fixed sizes; maxGb is the
+    // largest the page files may grow to (0 for system managed or none).
+    public static string PageFileSetting(out bool none, out bool systemManaged, out double maxGb)
+    {
+        none = false; systemManaged = false; maxGb = 0;
+        try {
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management")) {
+                var v = k == null ? null : k.GetValue("PagingFiles") as string[];
+                var parts = new List<string>();
+                if (v != null) foreach (var e in v) if (!string.IsNullOrWhiteSpace(e)) parts.Add(e.Trim());
+                if (parts.Count == 0) { none = true; return "none"; }
+                var shown = new List<string>();
+                foreach (var e in parts) {
+                    var f = e.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    int lo = 0, hi = 0;
+                    if (f.Length < 3 || !int.TryParse(f[1], out lo) || !int.TryParse(f[2], out hi) || (lo == 0 && hi == 0)) {
+                        systemManaged = true;   // "C:\pagefile.sys 0 0", "?:\pagefile.sys": Windows sizes it
+                        shown.Add(f[0] + " system managed");
+                    } else {
+                        maxGb += hi / 1024.0;
+                        shown.Add(f[0] + " " + lo + "-" + hi + " MB");
+                    }
+                }
+                return string.Join(", ", shown);
+            }
+        } catch { return "?"; }
+    }
+
     public static bool ViGEmBusInstalled()
     {
         try {
@@ -966,6 +1020,33 @@ static class Launcher
                    " (so does \"Change to correct settings\" under this line), and the mod sets them again each time the game starts in VR. " +
                    "Your other options are kept, and your file is backed up first, beside it. To keep your own: the line \"gameoptions off\" in fc5vr_settings.txt.");
             go.FixLabel = "Change to correct settings";
+        }
+
+        // 9. Memory (30 Nov, a tester's crash while a save loaded at 4936x4136 per eye with DLAA, after Windows warned "virtual memory too
+        // low"): the game in VR with DLAA can commit 15-20 GB on a high-resolution headset (13-17 GB at 3680x3912 on the dev PC), plus
+        // SteamVR and Windows. Warned when Windows' commit limit now (RAM plus the page file as it is) is under 40 GB, or there is no page file.
+        var mem = new InstallCheck("Memory");
+        all.Add(mem);
+        double ram, ramFree, commit, commitFree, pfMax;
+        bool pfNone, pfAuto;
+        var pf2 = PageFileSetting(out pfNone, out pfAuto, out pfMax);
+        if (!MemoryNow(out ram, out ramFree, out commit, out commitFree)) mem.Set(CheckState.Pass, "not checked", "Windows did not say how much memory there is.");
+        else {
+            var nums  = string.Format(CultureInfo.InvariantCulture, "{0:0} GB RAM, page file {1}", ram, pf2);
+            var help  = "In VR with DLAA the game can use 15-20 GB of memory on a high-resolution headset (Pimax, Bigscreen, Varjo, Index at a high SteamVR " +
+                        "resolution), on top of SteamVR and Windows. When Windows runs out (\"virtual memory too low\"), the game crashes, often while a save loads.\n\n" +
+                        "- Give Windows a larger page file from the start: Settings > System > About > Advanced system settings > Performance Settings > Advanced > " +
+                        "Virtual memory > Change, untick \"Automatically manage\", pick a drive with 50 GB free, Custom size: initial 32768 MB, maximum 49152 MB, " +
+                        "Set, OK, then restart Windows. (A system-managed page file starts small and only grows once memory is nearly gone, which is when " +
+                        "Windows shows \"virtual memory too low\" and the game can crash.)\n" +
+                        "- Or render less: the launcher's DLSS Quality instead of DLAA, or a lower resolution in SteamVR.\n" +
+                        "- Close other programs (browsers, recorders) while you play.";
+            if (pfNone || commit < 40)
+                mem.Set(CheckState.Warn, nums + (pfNone ? ": no page file" : ": may be too little for DLAA"),
+                        "This PC has " + nums + string.Format(CultureInfo.InvariantCulture, " (Windows' limit now {0:0} GB, {1:0} GB free).\n\n", commit, commitFree) + help);
+            else mem.Set(CheckState.Pass, nums,
+                         "This PC has " + nums + string.Format(CultureInfo.InvariantCulture, " (Windows' limit now {0:0} GB, {1:0} GB free). ", commit, commitFree) +
+                         "If the game still closes while a save loads: " + help.Substring(help.IndexOf("\n\n", StringComparison.Ordinal) + 2));
         }
         return all;
     }

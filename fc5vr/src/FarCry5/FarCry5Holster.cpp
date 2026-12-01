@@ -93,6 +93,9 @@ namespace
         glm::mat3                 rq{ 1.0f };               // the part's axes in the gun's steadied axes (q')
         glm::vec3                 tq{ 0.0f };               // its origin there
         uint32_t                  scene_ps{ 0 }, scene_vs{ 0 };   // weaponcache: a copy made from disk, these view slots bound from the game's draws (bits)
+        // wctdr: the view each of those slots held when the copy was recorded (its dimension, typed / structured / raw), so a view borrowed
+        // from another shader's draw is bound only if it is the same kind of view.
+        D3D11_SHADER_RESOURCE_VIEW_DESC scene_ps_desc[kSrv]{}, scene_vs_desc[kVsSrv]{};
 
         void release()
         {
@@ -523,18 +526,57 @@ namespace wc
         ctx->VSGetShaderResources(0, kVsSrv, s.vs);
         s.frame = frame;
     }
-    // The views a part draws with: its own, and in a kept copy's scene slots the game's (its own weapon draw with that pixel shader in the last
-    // 90 frames, else any weapon draw, else cur: what the gloves draw binds now).
+    // wctdr (tester's 30 Nov report, RX 7900 XT: after a fresh install the first start plays, every later start ends in a driver timeout about
+    // one second into play, the log stopping as the kept copies of the rifle and the 1911 are first drawn, frame 3971; a reinstall wiped
+    // bin\fc5vr_weaponcopies and the next start played again). Right after a load the game has drawn no weapon of its own yet, so a kept copy's
+    // scene slots took whatever the gloves draw binds there, a different shader's views: a texture array where the weapon's shader reads a
+    // light list buffer, and so on. D3D11 does not check that at the draw; NVIDIA reads it harmlessly, a Radeon can hang on it.
+    // A view borrowed from another shader's draw is now bound only if it is the kind the copy was recorded with (the same dimension; typed,
+    // structured or raw alike); a structured buffer only from the copy's own shader (its stride is not known here). Else the slot is left
+    // empty, which D3D11 defines (reads give 0): at worst the copy is lit or shadowed wrongly for the few frames before the game draws its own.
+    bool view_fits(ID3D11ShaderResourceView* v, const D3D11_SHADER_RESOURCE_VIEW_DESC& want)
+    {
+        if (!v) return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+        v->GetDesc(&d);
+        if (d.ViewDimension != want.ViewDimension) return false;
+        if (want.ViewDimension == D3D11_SRV_DIMENSION_BUFFER || want.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX) {
+            if (want.Format == DXGI_FORMAT_UNKNOWN || d.Format == DXGI_FORMAT_UNKNOWN) return false;   // structured: stride unknown
+            if (want.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX && ((d.BufferEx.Flags ^ want.BufferEx.Flags) & D3D11_BUFFEREX_SRV_FLAG_RAW)) return false;
+        }
+        return true;
+    }
+    int g_unfit_logged = 0;
+    // The views a part draws with: its own, and in a kept copy's scene slots the game's: its own weapon draw with that pixel shader in the last
+    // 90 frames as they are, else (wctdr) per slot the first of any weapon draw's in the last 90 frames and what the gloves draw binds now (cur)
+    // that is the recorded kind of view, else none.
     void views_for(const Part& r, int frame, ID3D11ShaderResourceView* const* cur_ps, ID3D11ShaderResourceView* const* cur_vs, ID3D11ShaderResourceView** ps,
                    ID3D11ShaderResourceView** vs)
     {
-        const Scene* sc = nullptr;
+        const Scene* own = nullptr;
+        const Scene* any = nullptr;
         if (r.scene_ps || r.scene_vs) {
-            if (const auto it = g.scene_ps.find(r.ps); it != g.scene_ps.end() && frame - it->second.frame < 90) sc = &it->second;
-            else if (frame - g.scene_any.frame < 90) sc = &g.scene_any;
+            if (const auto it = g.scene_ps.find(r.ps); it != g.scene_ps.end() && frame - it->second.frame < 90) own = &it->second;
+            if (frame - g.scene_any.frame < 90) any = &g.scene_any;
         }
-        for (int j = 0; j < kSrv; ++j) ps[j] = ((r.scene_ps >> j) & 1u) ? (sc ? sc->ps[j] : cur_ps ? cur_ps[j] : nullptr) : r.srv[j];
-        for (int j = 0; j < kVsSrv; ++j) vs[j] = ((r.scene_vs >> j) & 1u) ? (sc ? sc->vs[j] : cur_vs ? cur_vs[j] : nullptr) : r.vs_srv[j];
+        auto pick = [&](bool pixel, int j, const D3D11_SHADER_RESOURCE_VIEW_DESC& want, ID3D11ShaderResourceView* const* cur) -> ID3D11ShaderResourceView* {
+            if (own) return pixel ? own->ps[j] : own->vs[j];
+            ID3D11ShaderResourceView* const a = any ? (pixel ? any->ps[j] : any->vs[j]) : nullptr;
+            if (view_fits(a, want)) return a;
+            ID3D11ShaderResourceView* const c = cur ? cur[j] : nullptr;
+            if (view_fits(c, want)) return c;
+            if ((a || c) && g_unfit_logged < 20) {
+                ++g_unfit_logged;
+                D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+                (a ? a : c)->GetDesc(&d);
+                spdlog::info("[Holster] weaponcache: a kept copy's {} slot t{} left empty: the game binds a view of dimension {} format {} there, the copy was "
+                             "recorded with dimension {} format {} (wctdr; {} of 20 logged)",
+                             pixel ? "pixel" : "vertex", j, int(d.ViewDimension), int(d.Format), int(want.ViewDimension), int(want.Format), g_unfit_logged);
+            }
+            return nullptr;
+        };
+        for (int j = 0; j < kSrv; ++j) ps[j] = ((r.scene_ps >> j) & 1u) ? pick(true, j, r.scene_ps_desc[j], cur_ps) : r.srv[j];
+        for (int j = 0; j < kVsSrv; ++j) vs[j] = ((r.scene_vs >> j) & 1u) ? pick(false, j, r.scene_vs_desc[j], cur_vs) : r.vs_srv[j];
     }
 }
 }
@@ -2527,13 +2569,16 @@ int FarCry5Stereo::holster_cache_make(uint32_t sig, const std::vector<uint8_t>& 
             p.ps_cb_view[k] = c.pscb_view[k] != 0;
             p.ps_cb[k]      = buf(c.pscb[k]);
         }
-        auto mk_view = [&](const wc::View& v, ID3D11ShaderResourceView*& out, uint32_t& mask, int bit) {
-            if (v.kind == 1) mask |= 1u << bit;
+        auto mk_view = [&](const wc::View& v, ID3D11ShaderResourceView*& out, uint32_t& mask, D3D11_SHADER_RESOURCE_VIEW_DESC& want, int bit) {
+            if (v.kind == 1) {
+                mask |= 1u << bit;
+                want = v.desc;   // wctdr: the kind of view a borrowed one must be
+            }
             if (v.kind != 2) return;
             if (FAILED(g.dev->CreateShaderResourceView(made[size_t(v.res)], &v.desc, &out)) || !out) why = "a texture view not made";
         };
-        for (int k = 0; k < kVsSrv; ++k) mk_view(c.vsrv[k], p.vs_srv[k], p.scene_vs, k);
-        for (int k = 0; k < kSrv; ++k) mk_view(c.srv[k], p.srv[k], p.scene_ps, k);
+        for (int k = 0; k < kVsSrv; ++k) mk_view(c.vsrv[k], p.vs_srv[k], p.scene_vs, p.scene_vs_desc[k], k);
+        for (int k = 0; k < kSrv; ++k) mk_view(c.srv[k], p.srv[k], p.scene_ps, p.scene_ps_desc[k], k);
         for (int k = 0; k < kSmp; ++k)
             if (c.smp_has[k]) g.dev->CreateSamplerState(&c.smp[k], &p.smp[k]);
         if (c.rs_has) g.dev->CreateRasterizerState(&c.rs, &p.rs);

@@ -20,6 +20,7 @@
 #include <spdlog/spdlog.h>
 
 #include <windows.h>
+#include <psapi.h>
 #include <winternl.h>
 #include <dbghelp.h>
 #include <intrin.h>
@@ -412,6 +413,24 @@ void write_report(EXCEPTION_POINTERS* ep, DWORD tid, wchar_t* dmp_path_out)
     if (find_module(pc, m)) o.put("At: %s+0x%llx (%s)\r\n", m.name(), (unsigned long long)(pc - m.base), m.path);
     else o.put("At: 0x%llx (in no module)\r\n", (unsigned long long)pc);
 
+    // Memory at the crash (30 Nov, a tester's DLAA crash inside the game's own allocator while a save loaded: Windows had
+    // warned "virtual memory too low" during the run before, and the report said nothing about memory). Commit limit is RAM
+    // plus the page file; when its free part is near zero, allocations fail and the game can crash anywhere.
+    {
+        constexpr double     kMB = 1024.0 * 1024.0;
+        MEMORYSTATUSEX       ms{};
+        ms.dwLength = sizeof(ms);
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (GlobalMemoryStatusEx(&ms))
+            o.put("Memory: RAM %.0f MB, %.0f MB free (%lu%% in use); commit limit (RAM + page file) %.0f MB, %.0f MB free%s\r\n", ms.ullTotalPhys / kMB,
+                  ms.ullAvailPhys / kMB, (unsigned long)ms.dwMemoryLoad, ms.ullTotalPageFile / kMB, ms.ullAvailPageFile / kMB,
+                  ms.ullAvailPageFile < 2048ull * 1024 * 1024 ? "; LOW: Windows had almost no memory left to give" : "");
+        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+            o.put("Game process memory: %.0f MB committed (peak %.0f MB), working set %.0f MB (peak %.0f MB)\r\n", pmc.PrivateUsage / kMB,
+                  pmc.PeakPagefileUsage / kMB, pmc.WorkingSetSize / kMB, pmc.PeakWorkingSetSize / kMB);
+    }
+
     const int ts = last_step_of(tid);
     if (ts >= 0) o.put("Thread: %lu, its last start step: %d %s (+%u ms)\r\n", (unsigned long)tid, ts + 1, g_ring[ts % kRing].name, g_ring[ts % kRing].ms);
     else o.put("Thread: %lu (took no start step)\r\n", (unsigned long)tid);
@@ -463,14 +482,16 @@ void write_report(EXCEPTION_POINTERS* ep, DWORD tid, wchar_t* dmp_path_out)
     o.put("\r\nMinidump: %S\r\n", dmp);
     o.flush();
 
-    // The dump (with the thread list, unloaded modules and the memory the stacks point to).
+    // The dump (with the thread list, unloaded modules, the memory the stacks point to, and the address space map: which
+    // regions were reserved, committed or free, small and enough to tell a freed block from a never-made one).
     HANDLE d = CreateFileW(dmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     BOOL   dumped = FALSE;
     DWORD  dump_err = 0;
     if (d != INVALID_HANDLE_VALUE) {
         MINIDUMP_EXCEPTION_INFORMATION mei{ tid, ep, FALSE };
         dumped   = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), d,
-                                     (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory), ep ? &mei : nullptr,
+                                     (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory |
+                                                     MiniDumpWithFullMemoryInfo), ep ? &mei : nullptr,
                                      nullptr, nullptr);
         dump_err = dumped ? 0 : GetLastError();
         CloseHandle(d);

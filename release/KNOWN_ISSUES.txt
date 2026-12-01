@@ -1,4 +1,4 @@
-Far Cry 5 VR - 1.1 (nightly): known issues
+Far Cry 5 VR - 1.1.1 (nightly hotfix): known issues
 
 Things we already know about (no need to report them, unless they look worse than described):
 
@@ -13,7 +13,7 @@ Things we already know about (no need to report them, unless they look worse tha
 - Water: short black flickers on the water while turning, and far rivers that end in a straight line (that last one is the game's own).
 - With frame generation, menus can blink black.
 - AFW is experimental, with visible artifacts: Stereo is the recommended mode.
-- 1.1 is a nightly build: most of what is new in it (fishing, pistols in two hands, the OFXR menu, the lamp and water fixes) has not been tried in the headset yet. Fishing: the line is not always drawn in the right place.
+- 1.1.1 is a nightly build: most of what is new since 1.0.6 (fishing, pistols in two hands, the OFXR menu, the lamp and water fixes) has not been tried in the headset yet. Fishing: the line is not always drawn in the right place.
 
 When something looks wrong, please send: what you did, Stereo or AFW, a short video if you can, and the file fc5vr_log.txt from the game's bin folder (right after closing the game).
 

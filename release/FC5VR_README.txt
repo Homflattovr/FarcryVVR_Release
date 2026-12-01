@@ -1,6 +1,6 @@
 FAR CRY 5 VR MOD - {RELEASE}, build of {DATE} (commit {SHA})
 
-Version 1.1 (nightly). Read KNOWN_ISSUES.txt before you report something.
+Version 1.1.1 (nightly hotfix). Read KNOWN_ISSUES.txt before you report something.
 It works with the Steam copy and the Ubisoft Connect copy of Far Cry 5. A copy bought on the Epic Games Store
 runs through Ubisoft Connect too: follow the Ubisoft Connect steps for it.
 
@@ -40,6 +40,8 @@ STRONGLY RECOMMENDED (foliage: trees and grass judder at a low frame rate and sm
 - Check: dxgi.dll and FC5VR_Launcher.exe must sit next to FarCry5.exe. If you see bin\bin\dxgi.dll, the zip went
   one folder too deep: move the files of the inner bin up into the game's bin.
   Under C:\Program Files (the usual Ubisoft Connect place) Windows asks for administrator permission: allow it.
+  The launcher's install checks then say whether the mod can save its settings and log there ("Install folder");
+  if not, they say how to move the game out of the protected folder.
 - If Windows asks, replace the old files. fc5vr_settings.txt holds the recommended mod settings: replace it when you
   update from an older version of the mod. If it is missing, the mod writes the same settings itself at the first start.
 - Uninstall: in the game's bin folder delete dxgi.dll, openxr_loader.dll, nvngx_dlss.dll, FC5VR_Launcher.exe,
@@ -86,12 +88,52 @@ fc5vr_settings.txt.
 
 What you see first: the intro videos, the main menu and loading screens show on a flat screen in the dark in front of
 you (about 2 m wide, 2.5 m away). That is the mod working, not the game starting flat: the 3D world around you starts
-once you are in the game (Continue or Load a save). F11 > Menus, map and loading screens sets its distance.
+once you are in the game (Continue or Load a save). F11 > HUD and menus > Menus, map and loading screens sets its
+distance.
 
-Tips: F11 opens the mod's menu (its Main tab has the common choices). If the hands or legs look wrong, change
+Tips: F11 (or both stick clicks) opens the mod's menu, at the Advanced level (its Main tab has the common
+choices; "Settings shown" at the top switches to Basic or Debug). If the hands or legs look wrong, change
 your skin (outfit) first. If the picture looks blurry on the very first start, restart the game once.
 When something looks wrong, send what you did, Stereo or AFW, a short video if you can, and fc5vr_log.txt from the
 bin folder (right after closing the game).
+
+CONTROLS (the game's default gamepad layout; F11 > Layout always shows the current one)
+Right controller          On foot                                        Driving
+- Trigger                 Fire                                           Shoot (your sidearm or the vehicle's guns)
+- Grip                    Hold the weapon (from the sling, a shoulder,   Near the wheel or stick: hand on it;
+                          the hip or the chest)                          away from it: ready your sidearm
+- A                       Jump (as the right stick up)                   Cars, quads, bikes, boats: accelerate
+- B                       Quick press: manual reload; hold: heal;        Quick press: reload; hold: heal
+                          closes tutorial pop-ups; with the left
+                          trigger held: throw
+- Stick                   Turn; up: jump; down: crouch / slide; in the   Helicopter: turn and pitch;
+                          weapon wheel: pick a slot; with the left       passenger: turn
+                          trigger held: D-pad
+- Stick click             Melee / takedown                               Horn
+Left controller           On foot                                        Driving
+- Trigger                 Hold: the modifier (+ either stick: D-pad;     Aircraft: throttle (helicopters: up)
+                          + right B: throw; + menu button: map);
+                          fishing: reel
+- Grip                    Modifier at the ear, two-handed hold, ammo     Aircraft: throttle down; near the wheel
+                          from the left hip, work a handle, pump or      or stick: hand on it
+                          bolt, take the bow
+- X                       Weapon wheel (hold, pick with the right stick) Brake / reverse (held); quick double
+                                                                         press, held: handbrake
+- Y                       Reload (the game's reload) / hold: use         Hold: get in / out
+- Stick                   Move                                           Steer
+- Stick click             Sprint                                         Auto-drive
+- Menu button             Short press: map; hold: pause menu             The same
+On foot, left trigger held: either stick is the D-pad (up: binoculars, left / right: companion orders, down: throw a
+rock), right B throws, the menu button opens the map. The left grip pressed at your left ear, then held, does the
+same on foot and in vehicles (there the right stick only: the D-pad, up: radio), and with the left stick click it
+switches the flat screen.
+
+KEYS
+- F11: open / close the mod's menu (or click both sticks). In the headset point with the controller and press A or
+  the trigger; the right stick scrolls. "Settings shown" at the top picks Basic, Advanced or Debug.
+- F9: recenter the view (holding the Meta button, or Virtual Desktop's recenter, also recenters the game).
+- F7: motion controls on / off.
+- F12: flat screen on / off (or the left grip pressed at your left ear + left stick click).
 
 IF THE GAME DOES NOT START IN VR (it closes, stays black, or starts flat)
 - A flat screen in the dark in the headset during the menus is normal (see "What you see first" above).

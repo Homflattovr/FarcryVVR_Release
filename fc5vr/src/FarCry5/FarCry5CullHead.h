@@ -30,6 +30,10 @@ namespace fc5::cullhead
     // cullnarrow on|off (saved; F11 Debug > Head tracking and view, default off): the side planes of the main view's culling fitted to both eyes
     // (every way they may stand at the draw) plus 3 deg, also where the game's own lens is wider; off: the game's lens, only opened.
     bool narrow_on();
+    // cullnear M (saved; F11 Head tracking and view, default 1.2 m, 0 = off): nothing within M of the head is culled by the frustum (the near
+    // plane and the four side planes moved out until the head is M inside each, in every culling call the mod poses from the head). The game
+    // culls its own copy of the gun where it poses it, so a rigid part (silencer, scope, barrel) vanished when that copy left the view.
+    float near_m();
     // Render thread, at the main world camera's first upload of a frame (on_viewport_constants, not the weapon view): the game's own
     // view matrix as it came (world to camera, glm column-major from load_rows) and the view the mod gives this eye.
     // eye_proj: that eye's projection (column vectors, as uploaded), for the margin and the widening; a zero matrix (the default)

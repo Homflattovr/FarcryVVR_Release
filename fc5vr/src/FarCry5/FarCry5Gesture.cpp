@@ -501,26 +501,29 @@ namespace
     // was last given.
     std::mutex                            g_carry_mtx;
     glm::mat4                             g_carry[kCarryParts]{ glm::mat4{ 1.0f }, glm::mat4{ 1.0f }, glm::mat4{ 1.0f }, glm::mat4{ 1.0f } };
+    glm::mat4                             g_carry_mag_rest{ 1.0f };   // the magazine's place without bodyikwornmag's move (set_carry_anchor)
     bool                                  g_carry_on{ false };
     std::chrono::steady_clock::time_point g_carry_t{};
 
     // Where a carried thing is placed from (tracking space): the eyes on the body's heading. Worn (bodyikworn given within 0.25 s): its whole
     // place on the body instead, and true (the caller adds no offset from the eyes, only its angles).
-    bool carry_base(const glm::mat4& head, int part, glm::mat4& b)
+    bool carry_base(const glm::mat4& head, int part, glm::mat4& b, glm::mat4* mag_rest = nullptr)
     {
         b = glm::translate(glm::mat4{ 1.0f }, glm::vec3{ head[3] }) * glm::rotate(glm::mat4{ 1.0f }, g_body_yaw.load(), glm::vec3{ 0.0f, 1.0f, 0.0f });
         std::lock_guard _{ g_carry_mtx };
         if (!g_carry_on || std::chrono::steady_clock::now() - g_carry_t >= std::chrono::milliseconds(250)) return false;
+        if (mag_rest) *mag_rest = b * g_carry_mag_rest;
         b = b * g_carry[std::clamp(part, 0, int(kCarryParts) - 1)];
         return true;
     }
 }
 
-void set_carry_anchor(bool on, const glm::mat4 (&rel)[kCarryParts])
+void set_carry_anchor(bool on, const glm::mat4 (&rel)[kCarryParts], const glm::mat4* mag_rest)
 {
     std::lock_guard _{ g_carry_mtx };
     g_carry_on = on;
     for (int i = 0; i < kCarryParts; ++i) g_carry[i] = rel[i];
+    g_carry_mag_rest = mag_rest ? *mag_rest : rel[kCarryMag];
     g_carry_t = std::chrono::steady_clock::now();
 }
 
@@ -582,22 +585,29 @@ glm::vec3 pouch_pos(const glm::mat4& head, bool mirror, glm::vec3& fwd)
     fc5::reload::get_pouch(p);
     const float     m    = mirror ? -1.0f : 1.0f;   // reloadpouch's right is the weapon hand's side (its default, -0.22, the other hand's)
     // bodyikworn: at the drawn belt, facing the body's heading (the place's -z).
-    glm::mat4 wb;
-    if (carry_base(head, kCarryMag, wb)) {
+    glm::mat4 wb, wr;
+    if (carry_base(head, kCarryMag, wb, &wr)) {
         // hotfix 1.0.3 (author 17 Nov 09:08Z): the drawn body's belt is used only while it is near the head-based hip place (within kMagWornMax) and well below the eyes
         // (at least kMagWornBelow: the throwables' pouch on the chest is about 0.33 m down, the belt about 0.6 m). Otherwise (the drawn body
         // lagging, lost or posed wrong) the head-based hip place below, as with the full body off; one log line per change.
+        // magheight (tester 1 Dec: "adjusting the magazine height on the lower left side of the body seems to stop working"): the check is made
+        // on the belt's own place (wr: without bodyikwornmag's move), and the player's move is then kept whatever its size. Checked on the moved
+        // place, raising the magazine about 15 cm (under 0.45 m below the eyes) or lowering it about 25 cm (over 0.30 m from the head-based hip
+        // place, which is 0.12-0.13 m from the belt) sent it back to the head-based hip place, so the slider stopped moving it.
         constexpr float   kMagWornMax = 0.30f, kMagWornBelow = 0.45f;
         const glm::mat3   body0 = glm::mat3{ glm::rotate(glm::mat4{ 1.0f }, g_body_yaw.load(), glm::vec3{ 0.0f, 1.0f, 0.0f }) };
         const glm::vec3   hip   = glm::vec3{ head[3] } + body0 * glm::vec3{ m * p[0], -p[1], -p[2] };
         const glm::vec3   worn  = glm::vec3{ wb[3] };
-        const float       off   = glm::length(worn - hip);
-        const float       below = head[3].y - worn.y;
+        const glm::vec3   belt  = glm::vec3{ wr[3] };
+        const float       off   = glm::length(belt - hip);
+        const float       below = head[3].y - belt.y;
         const bool        good  = std::isfinite(off) && off <= kMagWornMax && below >= kMagWornBelow;
         static std::atomic<int> was{ -1 }, said{ 0 };
         if (was.exchange(good ? 1 : 0) != (good ? 1 : 0) && said.fetch_add(1) < 60)
-            spdlog::info("[Gesture] reload magazine: {} (the drawn belt {:.2f} m from the head-based hip place, {:.2f} m below the eyes)",
-                         good ? "at the drawn body's belt" : "the drawn body's belt is off: at the head-based hip place instead", off, below);
+            spdlog::info("[Gesture] reload magazine: {} (the drawn belt {:.2f} m from the head-based hip place, {:.2f} m below the eyes; bodyikwornmag "
+                         "moves it {:.2f} m from there)",
+                         good ? "at the drawn body's belt" : "the drawn body's belt is off: at the head-based hip place instead", off, below,
+                         glm::length(worn - belt));
         if (good) {
             fwd = glm::normalize(glm::vec3{ wb * glm::vec4{ 0.0f, 0.0f, -1.0f, 0.0f } });
             return worn;

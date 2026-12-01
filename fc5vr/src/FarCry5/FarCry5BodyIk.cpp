@@ -5,6 +5,9 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -36,6 +39,18 @@ namespace fc5::bodyik
         constexpr float kZoneSh    = 0.08f;   // the same at the shoulder (the deltoid is wide)
         constexpr float kMinWeight = 1e-4f;   // every slot a vertex uses gets a part (a slot left as the game posed it tears its vertices away)
         constexpr float kPi        = 3.14159265f;
+        // wristlead (set_wrist_lead): the share of each arm's elbow from the hand's own forearm axis, and when it was last asked for.
+        std::atomic<float>   g_wrist_lead[2]{ 0.0f, 0.0f };
+        std::atomic<int64_t> g_wrist_lead_t[2]{ 0, 0 };   // steady_clock ticks (ms)
+        int64_t              now_ms()
+        {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+        float wrist_lead(int side)
+        {
+            if (side < 0 || side > 1 || now_ms() - g_wrist_lead_t[side].load() > 100) return 0.0f;
+            return std::clamp(g_wrist_lead[side].load(), 0.0f, 1.0f);
+        }
         constexpr float kSeatedFollow = 20.0f;   // seated: the hips' slow drift towards under the neck (s), for a player who moves on the seat
         constexpr float kSeatedLeash  = 0.35f;   //   and how far the neck leans from them at most (m)
 
@@ -603,6 +618,17 @@ namespace fc5::bodyik
         const float     ph        = std::clamp(o.pole_hand, 0.0f, 1.0f);
         glm::vec3       raw       = (1.0f - ph) * body_pole + ph * (qh * vr);
         raw                       = glm::length(raw) > 1e-3f ? glm::normalize(raw) : body_pole;
+        // wristlead: the elbow where the hand's own forearm axis puts it (the wrist minus the forearm along the hand's rest forearm
+        // direction), as a direction off the shoulder-wrist line, mixed in by its share: the forearm then meets the hand nearly straight.
+        if (const float wl = wrist_lead(side); wl > 0.0f) {
+            const glm::vec3 e_star = Wt - bb * glm::normalize(qh * fr);
+            glm::vec3       v_star = (e_star - S) - glm::dot(e_star - S, u) * u;
+            if (glm::length(v_star) > 1e-3f && finite3(v_star)) {
+                v_star = glm::normalize(v_star);
+                const glm::vec3 mix = (1.0f - wl) * raw + wl * v_star;
+                if (glm::length(mix) > 1e-3f) raw = glm::normalize(mix);
+            }
+        }
         glm::vec3 pole            = raw;
         if (glm::length(last_pole) > 0.5f && o.elbow_ms > 0.0f) {
             const float t = 1.0f - std::exp(-std::max(0.0f, dt) / (o.elbow_ms / 1000.0f));
@@ -685,6 +711,13 @@ namespace fc5::bodyik
     }
 
     // ---------------------------------------------------------------------------------------------------------------- draws
+
+    void set_wrist_lead(int side, float share)
+    {
+        if (side < 0 || side > 1 || !std::isfinite(share)) return;
+        g_wrist_lead[side]   = std::clamp(share, 0.0f, 1.0f);
+        g_wrist_lead_t[side] = now_ms();
+    }
 
     void begin_frame(Frame& f, int frame, float dt, const BodyPose& body, const glm::mat4& carry_right, const glm::mat4& carry_left)
     {

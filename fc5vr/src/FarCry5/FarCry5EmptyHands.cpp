@@ -307,6 +307,82 @@ void FarCry5Stereo::pistol_support_learn(uint32_t sig, const glm::quat& qw, cons
     }
 }
 
+// pistolsupportwrap (FarCry5Stereo.h): each weapon-pass draw of the right palm on a handgun is kept for its frame; when gunstill has measured
+// the gun mesh in a frame whose right palm is kept, the gun's axes and origin are taken into that palm's axes (smoothed, per weapon).
+void FarCry5Stereo::pistol_support_wrap_note(uint32_t sig, const glm::quat& qw, const glm::vec3& cw)
+{
+    const int fr   = m_frame.load();
+    auto&     slot = m_psw_ring[fr & 3];
+    if (slot.frame != fr) slot = PswPalm{ fr, sig, qw, cw };   // the frame's first draw
+    glm::mat4 Q{ 1.0f };
+    int       qf = -100;
+    if (!gun_still_gun_cam(Q, qf) || qf == m_psw_learn_frame || qf < fr - 3) return;
+    const auto& m = m_psw_ring[qf & 3];
+    if (m.frame != qf || m.sig != sig) return;
+    m_psw_learn_frame = qf;
+    fc5::reload::View rv{};
+    if (fc5::reload::view(rv) && rv.active) return;   // a reload moves the gun in the hand
+    glm::vec3 x = glm::vec3{ Q[0] }, y = glm::vec3{ Q[1] };
+    if (!(glm::length(x) > 1e-4f) || !(glm::length(y) > 1e-4f)) return;
+    x = glm::normalize(x);
+    y = glm::normalize(y - glm::dot(y, x) * x);
+    const glm::mat3 qi = glm::mat3_cast(glm::inverse(m.q));
+    const glm::vec3 xb = qi * x, yb = qi * y, ob = qi * (glm::vec3{ Q[3] } - m.c);
+    if (!std::isfinite(xb.x + xb.y + xb.z + yb.x + yb.y + yb.z + ob.x + ob.y + ob.z) || glm::length(ob) > 0.35f) return;
+    auto& g = m_psw_gun;
+    if (g.sig != sig || g.n == 0) {
+        g = PswGun{ sig, 1, xb, yb, ob, false };
+        return;
+    }
+    // A gun mesh far from its kept place (an animation moving the gun in the hand, a draw) starts it again.
+    if (glm::dot(g.x, xb) < std::cos(glm::radians(15.0f)) || glm::length(g.o - ob) > 0.04f) {
+        if (g.n < 30) g = PswGun{ sig, 1, xb, yb, ob, g.said };
+        return;
+    }
+    g.x = glm::normalize(glm::mix(g.x, xb, 0.1f));
+    g.y = glm::mix(g.y, yb, 0.1f);
+    g.y = glm::normalize(g.y - glm::dot(g.y, g.x) * g.x);
+    g.o = glm::mix(g.o, ob, 0.1f);
+    g.n = std::min(g.n + 1, 1 << 20);
+    if (g.n == 30 && !g.said) {
+        g.said = true;
+        spdlog::info("[Motion] pistolsupportwrap: weapon {}: the gun's axes known in the right palm's (its origin {:.1f} cm from the palm): the left hand wraps "
+                     "round the right one", sig, 100.0f * glm::length(g.o));
+    }
+}
+
+// pistolsupportwrap: the left palm and centre (game camera axes) as the right hand's mirror image across the gun's middle plane, moved by
+// pistolsupportwrapadj. False when off or before the gun's axes are known (the learnt hold is used then).
+bool FarCry5Stereo::pistol_support_wrap(uint32_t sig, const glm::quat& qw, const glm::vec3& cw, glm::quat& qs, glm::vec3& cs)
+{
+    const auto& g = m_psw_gun;
+    if (!m_psw_on.load() || g.sig != sig || g.n < 30) return false;
+    const glm::mat3 W = glm::mat3_cast(qw);
+    const glm::vec3 X = glm::normalize(W * g.x), Y = glm::normalize(W * g.y), Z = glm::normalize(glm::cross(X, Y));
+    const glm::vec3 O = cw + W * g.o;
+    // The mirror across the plane through O with normal X: the right palm's turn mirrored, and the model's left side from its right (x -> -x).
+    const glm::mat3 Mx = glm::mat3{ 1.0f } - 2.0f * glm::outerProduct(X, X);
+    const glm::mat3 Sx{ glm::vec3{ -1.0f, 0.0f, 0.0f }, glm::vec3{ 0.0f, 1.0f, 0.0f }, glm::vec3{ 0.0f, 0.0f, 1.0f } };
+    glm::mat3       L = Mx * W * Sx;
+    glm::vec3       c = cw - 2.0f * glm::dot(cw - O, X) * X;
+    // pistolsupportwrapadj: out (away from the gun's middle, on the left hand's side), fwd (the barrel), up (the gun's top), then the turns
+    // about the gun's right, up and barrel axes through the left palm's centre.
+    const float side = glm::dot(c - O, X) < 0.0f ? -1.0f : 1.0f;
+    c += side * m_psw_adj[0] * X + m_psw_adj[1] * Y + m_psw_adj[2] * Z;
+    const glm::quat turn = glm::angleAxis(glm::radians(m_psw_adj[3]), X) * glm::angleAxis(glm::radians(side * m_psw_adj[4]), Z) *
+                           glm::angleAxis(glm::radians(side * m_psw_adj[5]), Y);
+    L = glm::mat3_cast(turn) * L;
+    if (!(std::abs(glm::determinant(L) - 1.0f) < 0.05f)) return false;
+    qs = glm::normalize(glm::quat_cast(L));
+    cs = c;
+    return std::isfinite(qs.w + qs.x + qs.y + qs.z + cs.x + cs.y + cs.z);
+}
+
+std::string FarCry5Stereo::pistol_support_wrap_adj_line() const
+{
+    return fmt::format("pistolsupportwrapadj {:.3f} {:.3f} {:.3f} {:.1f} {:.1f} {:.1f}", m_psw_adj[0], m_psw_adj[1], m_psw_adj[2], m_psw_adj[3], m_psw_adj[4], m_psw_adj[5]);
+}
+
 // pistolsupport: where the support palm goes (game camera axes) for the weapon palm as the game draws it now.
 bool FarCry5Stereo::pistol_support_target(const glm::quat& qw, const glm::vec3& cw, glm::quat& qs, glm::vec3& cs)
 {
@@ -473,6 +549,33 @@ bool FarCry5Stereo::empty_hands_command(const std::string& cmd, const std::strin
         if (!from_settings) persist_changed = true;
         spdlog::info("[Motion] pistolsupport {}", on ? "on: with a handgun, the left grip near the right hand puts the left hand on its grip (drawn only, the gun follows the right hand)"
                                                      : "off: a handgun's left grip near its fore-end holds it in two hands as before (the gun turned toward the left hand)");
+    } else if (cmd == "pistolsupportwrap") {   // pistolsupportwrap on|off (saved, default on)
+        m_psw_on       = on;
+        m_persist[cmd] = on ? "pistolsupportwrap on" : "pistolsupportwrap off";
+        if (!from_settings) persist_changed = true;
+        spdlog::info("[Motion] pistolsupportwrap {}", on ? "on: the left hand on a pistol wraps round the right one (the right hand's mirror across the gun, moved by pistolsupportwrapadj)"
+                                                         : "off: the left hand at the hold learnt from the game's 1911 (pistolsupportref)");
+    } else if (cmd == "pistolsupportwrapadj") {   // pistolsupportwrapadj out fwd up pitch yaw roll (saved) | default
+        static const float kDef[6]{ 0.025f, 0.020f, -0.010f, 0.0f, 0.0f, 0.0f };
+        float v[6]{};
+        if (arg == "default" || arg.empty()) {
+            std::copy(kDef, kDef + 6, v);
+        } else {
+            v[0] = fv;
+            for (int i = 1; i < 6; ++i) if (!(ls >> v[i])) v[i] = kDef[i];
+        }
+        for (int i = 0; i < 3; ++i) m_psw_adj[i] = std::isfinite(v[i]) ? std::clamp(v[i], -0.10f, 0.10f) : kDef[i];
+        for (int i = 3; i < 6; ++i) m_psw_adj[i] = std::isfinite(v[i]) ? std::clamp(v[i], -90.0f, 90.0f) : kDef[i];
+        m_persist[cmd] = pistol_support_wrap_adj_line();
+        if (!from_settings) persist_changed = true;
+        spdlog::info("[Motion] {} (out fwd up m, pitch yaw roll deg)", m_persist[cmd]);
+    } else if (cmd == "pistolsupportelbow") {   // pistolsupportelbow S (saved, default 0.85, 0 = as before)
+        m_psup_elbow   = std::clamp(arg.empty() ? 0.85f : fv, 0.0f, 1.0f);
+        m_persist[cmd] = fmt::format("pistolsupportelbow {:.2f}", m_psup_elbow.load());
+        if (!from_settings) persist_changed = true;
+        spdlog::info("[Motion] pistolsupportelbow {:.2f}: {}", m_psup_elbow.load(),
+                     m_psup_elbow.load() > 0.0f ? "with the left hand on a pistol's grip, that share of its elbow from the hand's own forearm axis (the wrist kept straighter)"
+                                                : "off: the elbow as for a free hand (down, out and back from the body)");
     } else if (cmd == "pistolgripdist") {   // pistolgripdist m (saved, default 0.20)
         m_psup_dist    = std::clamp(fv, 0.05f, 0.50f);
         m_persist[cmd] = fmt::format("pistolgripdist {:.2f}", m_psup_dist.load());

@@ -502,15 +502,20 @@ namespace fc5::memwatch
                                       mm - m.made_seen);
                 m.made_seen = mm;
             }
+            MEMORYSTATUSEX sys{};   // lowmem: Windows' commit (RAM + page file) and RAM on the line too
+            sys.dwLength = sizeof(sys);
+            GlobalMemoryStatusEx(&sys);
             const double mins = std::chrono::duration<double>(clock::now() - g_t0).count() / 60.0;
             spdlog::info("[Mem] t={:.0f} min | RAM private {:.0f} MB ({} since first line, {} since last), working set {:.0f} MB ({}), handles {}, threads {} | "
                          "VRAM {:.0f} of {:.0f} MB budget ({}, {}), shared {:.0f} MB ({}) | mod heap {:.1f} MB in {} blocks ({:+.1f}, {:+.1f}) | "
-                         "mod GPU {} resources {:.1f} MB, staging {:.1f} MB ({:+.1f}, {:+.1f}), {} made since last line | other modules: {}",
+                         "mod GPU {} resources {:.1f} MB, staging {:.1f} MB ({:+.1f}, {:+.1f}), {} made since last line | other modules: {} | "
+                         "Windows commit {:.0f} MB free of {:.0f} MB, RAM {:.0f} MB free of {:.0f} MB",
                          mins, double(s.priv) / kMB, mb_delta(s.priv, f.priv), mb_delta(s.priv, p.priv), double(s.ws) / kMB, mb_delta(s.ws, f.ws), handles, threads,
                          double(s.vram) / kMB, vm_ok ? double(loc.Budget) / kMB : -1.0, mb_delta(s.vram, f.vram), mb_delta(s.vram, p.vram), double(s.shared) / kMB,
                          mb_delta(s.shared, f.shared), double(s.heap) / kMB, g_heap_blocks.load(std::memory_order_relaxed), double(s.heap - f.heap) / kMB,
                          double(s.heap - p.heap) / kMB, mod.live.load(), double(s.gpu) / kMB, double(mod.staging.load()) / kMB, double(s.gpu - f.gpu) / kMB,
-                         double(s.gpu - p.gpu) / kMB, made_new, others.empty() ? "none" : others);
+                         double(s.gpu - p.gpu) / kMB, made_new, others.empty() ? "none" : others, double(sys.ullAvailPageFile) / kMB,
+                         double(sys.ullTotalPageFile) / kMB, double(sys.ullAvailPhys) / kMB, double(sys.ullTotalPhys) / kMB);
             g_prev = s;
 
             // Call sites: the biggest, and the ones whose live count grew.
@@ -570,6 +575,29 @@ namespace fc5::memwatch
             }
         }
 
+        // lowmem (30 Nov, a tester's DLAA crash inside the game's allocator while a save loaded; Windows had warned "virtual memory
+        // too low" in the run before): every 5 s, whatever sessionlogs says, a warning when Windows has under 2 GB of commit left
+        // (RAM + page file) for the game. At most one line per 30 s and 20 a session, so a crash log shows whether memory ran out.
+        void low_memory_check()
+        {
+            static auto said_t = clock::now() - std::chrono::minutes(1);
+            static int  said   = 0;
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPageFile >= 2048ull * 1024 * 1024) return;
+            if (said >= 20 || clock::now() - said_t < std::chrono::seconds(30)) return;
+            said_t = clock::now();
+            ++said;
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+            spdlog::warn("[Mem] LOW MEMORY: Windows has {:.0f} MB of commit left of {:.0f} MB (RAM {:.0f} MB, {:.0f} MB free); the game has {:.0f} MB committed. "
+                         "Allocations can fail and the game can crash: a larger page file (System managed), a lower render resolution "
+                         "(DLSS Quality instead of DLAA) or fewer programs running helps",
+                         double(ms.ullAvailPageFile) / kMB, double(ms.ullTotalPageFile) / kMB, double(ms.ullTotalPhys) / kMB, double(ms.ullAvailPhys) / kMB,
+                         double(pmc.PrivateUsage) / kMB);
+        }
+
         void worker()
         {
             auto last = clock::now();
@@ -578,8 +606,9 @@ namespace fc5::memwatch
                 const auto deadline = iv > 0 ? last + std::chrono::seconds(iv) : clock::now() + std::chrono::hours(1);
                 {
                     std::unique_lock lk{ g_cv_mtx };
-                    g_cv.wait_until(lk, deadline, [] { return g_req.load() != 0; });
+                    g_cv.wait_until(lk, (std::min)(deadline, clock::now() + std::chrono::seconds(5)), [] { return g_req.load() != 0; });   // lowmem every 5 s
                 }
+                low_memory_check();
                 const int req = g_req.exchange(0);
                 const int iv2 = g_interval.load();
                 if (req == 0 && (iv2 <= 0 || clock::now() < last + std::chrono::seconds(iv2))) continue;   // the interval changed: wait again

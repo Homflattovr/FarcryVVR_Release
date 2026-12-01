@@ -1033,7 +1033,12 @@ void FarCry5Stereo::bodyik_frame(const glm::mat4& head, const glm::vec3& cam, co
                 rel[i] = Ei * to_trk(fc5::bodyik::worn_place(b, o, i, mirror));
                 for (int c = 0; c < 4; ++c) ok = ok && std::isfinite(rel[i][c].x + rel[i][c].y + rel[i][c].z + rel[i][c].w);
             }
-            fc5::gesture::set_carry_anchor(ok, rel);
+            // The magazine's place without bodyikwornmag's move, for the reload's check of the drawn belt (FarCry5Gesture.cpp pouch_pos).
+            fc5::bodyik::Opts o0               = o;
+            o0.worn_adj[fc5::bodyik::kWornMag] = glm::vec3{ 0.0f };
+            const glm::mat4 mag_rest           = Ei * to_trk(fc5::bodyik::worn_place(b, o0, fc5::bodyik::kWornMag, mirror));
+            for (int c = 0; c < 4; ++c) ok = ok && std::isfinite(mag_rest[c].x + mag_rest[c].y + mag_rest[c].z + mag_rest[c].w);
+            fc5::gesture::set_carry_anchor(ok, rel, &mag_rest);
             // Once a minute while worn: where each one is from the eyes (m: right, up, back on the body's heading), for the headset report; and the
             // most the head looked down, the back curled and the torso leaned forward since the last line (author 16:49Z; the lean: hips to neck from upright, + forward, without the curl; the upper back is the lean + the curl).
             const auto      t    = std::chrono::steady_clock::now();

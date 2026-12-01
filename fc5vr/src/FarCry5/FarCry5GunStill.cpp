@@ -1040,6 +1040,15 @@ bool FarCry5Stereo::gun_still_busy(bool reload_only) const
 // sprinthead (FarCry5Walk.cpp): sprinting as gunstill sees it (the left stick pressed since the player was last slower than 1 m/s).
 bool FarCry5Stereo::player_sprinting() const { return m_gst && m_gst->sprinting; }
 
+// pistolsupportwrap (FarCry5EmptyHands.cpp): the gun mesh's pose in the game camera's axes as last measured, and the frame it was measured in.
+bool FarCry5Stereo::gun_still_gun_cam(glm::mat4& q, int& frame) const
+{
+    if (!m_gst) return false;
+    q     = m_gst->q_last;
+    frame = m_gst->meas_frame;
+    return true;
+}
+
 // The player's speed (world Z up, smoothed; frames sharing a camera, stereo pairs, are skipped) and sprint: every weapon pass,
 // with a gun or not (emptyhandstill holds the empty hands while moving), gunstill on or off.
 void FarCry5Stereo::gun_still_pace(const glm::vec3& cam)

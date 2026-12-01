@@ -234,7 +234,9 @@ inline constexpr float kNeckPivotDown = 0.10f, kNeckPivotBack = 0.08f;
 // reloadpouch) are not used; the angles (slingrot, sidearmrot) still turn the weapons. Their grab zones go with them. Not given for 0.25 s
 // (body IK off, bodyikworn off, a vehicle, a menu): from the eyes, as before.
 enum CarryPart : int { kCarrySling = 0, kCarryHolster = 1, kCarryPouch = 2, kCarryMag = 3, kCarryParts };
-void set_carry_anchor(bool on, const glm::mat4 (&rel)[kCarryParts]);
+// mag_rest: the magazine's place on the body without bodyikwornmag's move (as rel), for pouch_pos's check that the drawn belt is where it
+// should be; the player's move is then added whatever its size (null: rel's own magazine place, no move).
+void set_carry_anchor(bool on, const glm::mat4 (&rel)[kCarryParts], const glm::mat4* mag_rest = nullptr);
 bool carry_anchored();
 bool      side_on();          // sidearm and sling both on
 bool      cur_side();         // the game's weapon at the last poll is a sidearm
