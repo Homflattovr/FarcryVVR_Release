@@ -329,6 +329,29 @@ throw a rock), right B throws, the menu button opens the map. **The left grip pr
 does the same on foot and in vehicles (there the right stick only: the D-pad, up: radio), and with the left stick
 click it switches the flat screen.
 
+### Weapon wheel
+
+- **Hold left X** to open the weapon wheel, and pick a slot with the **right stick**. Let go of X to take it.
+- With the wheel open, **hold the left trigger** to switch throwables.
+- With the wheel open, **left trigger + right B** switches the wheel.
+- Without the wheel: the right hand's grip at your **left shoulder** takes wheel slot 1, at your **right shoulder**
+  slot 2, and at your **right hip** the sidearm.
+
+### Gestures and VR features
+
+A light buzz tells you when your hand is in a gesture zone. F11 > Gestures shows the zones in the headset and lets
+you move and resize them.
+
+| What | How |
+| --- | --- |
+| **Hold the weapon** | Right grip. Let go and the weapon goes back on the sling; press the right grip at the sling to take it again. |
+| **Two-handed hold** | Left grip near the gun. Let go of the right grip and the gun stays in your left hand; the right grip at the gun's grip takes it back. |
+| **Switch weapon** | Right grip at your left or right shoulder (wheel slots 1 and 2), or at your right hip (the holster, your sidearm). |
+| **Throwables** | Right grip at your chest to take the throwable, hold the left grip to aim (the arc follows where your left hand points), then let go of the right grip to throw. Let go of the right grip without aiming and it goes back on your chest. |
+| **Scopes** | Hold the gun with two hands and push the right stick up / down to step the zoom. The zoom is kept for each gun. |
+| **Bow** | The bow is in your left hand. Right grip at your right shoulder takes an arrow from the quiver; bring it to the bow to nock it, pull back to draw (a buzz when fully drawn), and let go to shoot. |
+| **Manual reload** | Spare ammo at your left hip, left grip to take it, quick right B to drop a magazine. See [Manual reloading](#manual-reloading). |
+
 ---
 
 ## Building from source
