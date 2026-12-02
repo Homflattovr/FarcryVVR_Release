@@ -90,16 +90,16 @@ the game the usual way also starts the mod with your last launcher choices.
 
 ### 5. In the game
 
+- **Verify the game options once** in the game's Options menu: they should match
+  [Game options the mod needs](#game-options-the-mod-needs). If your options file
+  (`Documents\My Games\Far Cry 5\gamerprofile.xml`) is in a protected folder, the change can fail to save while the
+  launcher still says all options are set.
 - Press **F11** (or click both sticks) for the mod's menu. Its **Main** tab has the choices most players want:
   rendering, cutscenes, sights, scope quality, hands only or full body, walking direction, turning.
 - A short **weapon tips** popup shows the first time you pick up a gun: where your weapons are on your body and how to
   reload by hand.
 - **If you have a problem with the hands or legs, change your skin (outfit) first.**
 - If the picture looks blurry on the very first start, restart the game once.
-- **Verify the game options once** in the game's Options menu: they should match
-  [Game options the mod needs](#game-options-the-mod-needs). If your options file
-  (`Documents\My Games\Far Cry 5\gamerprofile.xml`) is in a protected folder, the change can fail to save while the
-  launcher still says all options are set.
 
 ### Uninstall
 
