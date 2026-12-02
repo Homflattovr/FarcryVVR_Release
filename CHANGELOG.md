@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.3 nightly hotfix (2 December 2026, pre-release)
+Full notes: [release/RELEASE_NOTES_v1.1.3-nightly.md](release/RELEASE_NOTES_v1.1.3-nightly.md). Not tried in the headset yet.
+- **Fixed:** trees and buildings vanishing at some head angles since 1.1.1 (the near culling plane stays the game's; `cullnearplane on` for the 1.1.1-1.1.2 way, test only).
+- **Changed:** pistols in two hands: the left grip alone closes the whole left hand.
+- **Changed:** pistols in two hands: the left arm stays steady when firing (it moved with the slide) and still follows the recoil kick.
+
 ## 1.1.2 nightly hotfix (1 December 2026, pre-release)
 Full notes: [release/RELEASE_NOTES_v1.1.2-nightly.md](release/RELEASE_NOTES_v1.1.2-nightly.md). Not tried in the headset yet.
 - **Fixed:** the Radeon crash fix (kept weapon copies) now applies only on AMD and other non-NVIDIA cards; NVIDIA cards draw the copies as in 1.1.

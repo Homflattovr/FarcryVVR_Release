@@ -381,6 +381,48 @@ bool FarCry5Stereo::pistol_support_wrap(uint32_t sig, const glm::quat& qw, const
     return std::isfinite(qs.w + qs.x + qs.y + qs.z + cs.x + cs.y + cs.z);
 }
 
+// pistolsupportwrap steady (FarCry5Stereo.h): the right palm (game camera axes) that the learnt gun-in-palm place gives from the gun pose this
+// frame's weapon camera was placed for. False (the game's palm kept) when off, before the place is learnt, when gunstill is not fully
+// holding the gun, or when the result is far from the game's own palm (a stale or broken pose).
+bool FarCry5Stereo::pistol_support_wrap_steady(uint32_t sig, glm::quat& qw, glm::vec3& cw)
+{
+    const auto& g = m_psw_gun;
+    if (!m_psw_on.load() || g.sig != sig || g.n < 30) return false;
+    glm::mat4 Q{ 1.0f };
+    const bool have = gun_still_pass_gun(m_frame.load(), sig, Q);
+    glm::vec3  X    = glm::vec3{ Q[0] }, Y = glm::vec3{ Q[1] };
+    bool       ok   = have && glm::length(X) > 1e-4f && glm::length(Y) > 1e-4f;
+    glm::mat3  W{ 1.0f };
+    glm::vec3  c{ 0.0f };
+    if (ok) {
+        X                  = glm::normalize(X);
+        Y                  = glm::normalize(Y - glm::dot(Y, X) * X);
+        const glm::mat3 Gw{ X, Y, glm::cross(X, Y) };
+        const glm::mat3 Gp{ g.x, g.y, glm::normalize(glm::cross(g.x, g.y)) };   // the gun's axes in the palm's (orthonormal)
+        W                  = Gw * glm::transpose(Gp);                           // the palm whose gun axes are the gun's now
+        c                  = glm::vec3{ Q[3] } - W * g.o;
+        const glm::quat qn = glm::normalize(glm::quat_cast(W));
+        const float     off_cm = 100.0f * glm::length(c - cw), off_deg = glm::degrees(2.0f * std::acos(std::clamp(std::abs(glm::dot(qn, glm::normalize(qw))), 0.0f, 1.0f)));
+        ok = std::isfinite(off_cm + off_deg + qn.w + qn.x + qn.y + qn.z) && off_cm < 20.0f && off_deg < 45.0f;
+        if (ok) {
+            qw = qn;
+            cw = c;
+        }
+    }
+    if (m_psw_steady_sig != sig) {
+        m_psw_steady_sig = sig;
+        m_psw_steady_said[0] = m_psw_steady_said[1] = false;
+    }
+    if (!m_psw_steady_said[ok ? 0 : 1]) {
+        m_psw_steady_said[ok ? 0 : 1] = true;
+        spdlog::info("[Motion] pistolsupportwrap: weapon {}: {}", sig,
+                     ok ? "the left hand drawn from the gun as held (steady through the game's fire animation; the mod's recoil moves both hands together)"
+                        : have ? "the gun as held is far from the game's right hand this frame: the left hand from the game's hand"
+                               : "the gun not fully held by gunstill this frame (gunstill off, easing in, or gunstillfire not hold): the left hand from the game's hand");
+    }
+    return ok;
+}
+
 std::string FarCry5Stereo::pistol_support_wrap_adj_line() const
 {
     return fmt::format("pistolsupportwrapadj {:.3f} {:.3f} {:.3f} {:.1f} {:.1f} {:.1f}", m_psw_adj[0], m_psw_adj[1], m_psw_adj[2], m_psw_adj[3], m_psw_adj[4], m_psw_adj[5]);

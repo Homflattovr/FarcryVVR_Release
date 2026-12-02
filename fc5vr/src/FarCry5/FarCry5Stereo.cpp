@@ -9336,7 +9336,11 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
                         } else if (m_psup.load() && have_w) {
                             glm::quat qt{ 1.0f, 0.0f, 0.0f, 0.0f };
                             glm::vec3 ct{ 0.0f };
-                            if (pistol_support_wrap(psig, qw, cw, qt, ct) || pistol_support_target(qw, cw, qt, ct)) {
+                            // pistolsupportwrap steady: the right palm from the gun as this pass holds it, not the game's (trigger finger, fire animation)
+                            glm::quat qws = qw;
+                            glm::vec3 cws = cw;
+                            pistol_support_wrap_steady(psig, qws, cws);
+                            if (pistol_support_wrap(psig, qws, cws, qt, ct) || pistol_support_target(qw, cw, qt, ct)) {
                                 // A rigid move in the game camera's space: the palm to qt, the centre to ct.
                                 const glm::mat3 Rm = glm::mat3_cast(qt) * glm::transpose(glm::mat3_cast(palm_q[support]));
                                 const glm::vec3 tm = ct - Rm * F;
@@ -9391,7 +9395,9 @@ bool FarCry5Stereo::weapon_draw_impl(ID3D11DeviceContext* ctx, UINT count, UINT 
                         ++moved;
                     }
                     // fingergrip: the floating hand open, closing while its grip is held.
-                    if (move_support && !game_hand && m_finger_grip.load()) hand_fingers(bones, m_glove_cent, support, hand_from, scale);
+                    // pistolsupport (author 2 Dec): the left hand on a pistol's
+                    // grip is a full fist, as with grip, trigger and thumbrest all touched, whatever the trigger and thumb do (the grip alone holds it there).
+                    if (move_support && !game_hand && m_finger_grip.load()) hand_fingers(bones, m_glove_cent, support, hand_from, scale, false, psup_drawn, psup_drawn);
                     if (move_support) fc5::fingers::note_drawn_bends(bones, m_glove_cent, m_finger_count, support, scale);   // reloadrec
                     const int lo = support, hi = moved;
                     if (m_hand_axis_log.load() > 0) {
@@ -14959,7 +14965,7 @@ glm::mat4 bone_m4(const float* m)
 }
 }
 
-void FarCry5Stereo::hand_fingers(std::vector<float>& bones, const std::vector<glm::vec4>& cent, int side, float hand_from, float scale, bool record, bool fist)
+void FarCry5Stereo::hand_fingers(std::vector<float>& bones, const std::vector<glm::vec4>& cent, int side, float hand_from, float scale, bool record, bool fist, bool thumb_on)
 {
     if (side < 0 || side > 1 || bones.size() < 3072) return;
     // fingernames (FarCry5Fingers.cpp, default on, 2 Nov): a hand draw the bone map knows has its fingers posed by their bones' names;
@@ -14993,8 +14999,9 @@ void FarCry5Stereo::hand_fingers(std::vector<float>& bones, const std::vector<gl
     }
     // drivegripfist (veh_hands_place): a hand holding the wheel, bars or stick is posed as grip and trigger held, a fist round it.
     const bool grip_in = m_finger_grip_in[side] || fist, trig_in = m_finger_trig_in[side] || fist;
+    const bool thumb_in = m_finger_thumb_in[side] || thumb_on;   // pistolsupport: the thumb closed as on the thumbrest
     if (!record && fc5::fingers::pose(bones, cent, m_finger_count, side, scale,
-                                      { grip_in, trig_in, m_finger_ttouch_in[side], m_finger_thumb_in[side], m_finger_test.load(), hold, hold_sig }, m_frame.load()))
+                                      { grip_in, trig_in, m_finger_ttouch_in[side], thumb_in, m_finger_test.load(), hold, hold_sig }, m_frame.load()))
         return;
     auto in_hand = [&](int bi) {
         const glm::vec4& c = cent[bi];
@@ -15011,7 +15018,7 @@ void FarCry5Stereo::hand_fingers(std::vector<float>& bones, const std::vector<gl
         const bool  grip   = test >= 0 ? test >= 1 : grip_in;
         const bool  trig   = test >= 0 ? test >= 2 : trig_in;
         const bool  ttouch = test >= 0 ? false : m_finger_ttouch_in[side];
-        const bool  thumb  = test >= 0 ? test >= 2 : m_finger_thumb_in[side];
+        const bool  thumb  = test >= 0 ? test >= 2 : thumb_in;
         const float k      = test >= 0 ? 1.0f : 0.3f;   // ~60 ms at 72-90 calls a second; a test pose at once
         const float index  = trig ? (grip ? 1.0f : 0.7f) : ttouch ? (grip ? 0.3f : 0.2f) : (grip ? 0.08f : 0.0f);
         const float thumbc = (thumb || (grip && trig)) ? 1.0f : grip ? 0.35f : 0.0f;

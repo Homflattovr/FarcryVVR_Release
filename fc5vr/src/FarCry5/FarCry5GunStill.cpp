@@ -1049,6 +1049,19 @@ bool FarCry5Stereo::gun_still_gun_cam(glm::mat4& q, int& frame) const
     return true;
 }
 
+// pistolsupportwrap steady (FarCry5EmptyHands.cpp): the gun pose (game camera axes) the weapon camera bound for this frame was placed for,
+// the held pose with the correction given to it taken off: the game's own gun when the pass was placed from it, else the guess it was
+// placed with. Drawn through that camera, anything put at this pose times a fixed offset lands on the drawn gun exactly, whatever the game's
+// fire animation does. Only while the gun is fully held in gunstillfire hold (the correction then is exactly held x inverse(gun)).
+bool FarCry5Stereo::gun_still_pass_gun(int frame, uint32_t sig, glm::mat4& q) const
+{
+    if (!m_gst || !m_gun_still.load() || m_gst_fire.load() != 1) return false;
+    const auto& s = *m_gst;
+    if (s.applied_C_frame != frame || !s.applied_full || s.held_sig != sig || s.held_melee) return false;
+    q = glm::inverse(s.applied_C) * to_mat(s.held);
+    return std::isfinite(q[0][0] + q[1][1] + q[2][2] + q[3][0] + q[3][1] + q[3][2]);
+}
+
 // The player's speed (world Z up, smoothed; frames sharing a camera, stereo pairs, are skipped) and sprint: every weapon pass,
 // with a gun or not (emptyhandstill holds the empty hands while moving), gunstill on or off.
 void FarCry5Stereo::gun_still_pace(const glm::vec3& cam)

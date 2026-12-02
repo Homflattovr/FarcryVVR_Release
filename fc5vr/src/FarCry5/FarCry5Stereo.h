@@ -482,7 +482,7 @@ private:
     float              m_rec_norm[2]{};      // each hand's recorded grip, mean turn per weight: the less closed hand is closed further (20 Oct)
     std::atomic<bool>  m_finger_swap{ false };   // fingerswap (F11 Experimental, saved): the index and thumb on the other side, if the mod picked the wrong finger
     std::map<std::pair<int, int64_t>, HandFrame> m_hand_frames{};
-    void               hand_fingers(std::vector<float>& bones, const std::vector<glm::vec4>& cent, int side, float hand_from, float scale, bool record = false, bool fist = false);
+    void               hand_fingers(std::vector<float>& bones, const std::vector<glm::vec4>& cent, int side, float hand_from, float scale, bool record = false, bool fist = false, bool thumb_on = false);
 public:
     // The controllers by hand (right, left): trigger pressed, trigger touched, thumb on a button / rest / stick.
     void               finger_inputs(bool trig_r, bool trig_l, bool ttouch_r, bool ttouch_l, bool thumb_r, bool thumb_l)
@@ -626,6 +626,15 @@ private:
     bool               pistol_support_wrap(uint32_t sig, const glm::quat& weapon_palm, const glm::vec3& weapon_c, glm::quat& support_palm, glm::vec3& support_c);
     std::string        pistol_support_wrap_adj_line() const;
     bool               gun_still_gun_cam(glm::mat4& q, int& frame) const;   // the gun mesh's last measured pose in the game camera's axes, and its frame
+    // pistolsupportwrap steady (author 2 Dec): the
+    // wrap's right palm is no longer the game's (its centre is the hand's vertices' mean, which the trigger finger moves on every shot, and the
+    // game's fire animation moves the hand on the gun) but the one the learnt gun-in-palm place gives from the gun pose this frame's weapon
+    // camera was placed for (gun_still_pass_gun): the left hand is then rigid on the drawn gun. The mod's recoil kick turns the whole weapon
+    // pass, so both hands ride it together. Falls back to the game's palm when gunstill is not fully holding the gun.
+    bool               gun_still_pass_gun(int frame, uint32_t sig, glm::mat4& q) const;
+    bool               pistol_support_wrap_steady(uint32_t sig, glm::quat& weapon_palm, glm::vec3& weapon_c);
+    uint32_t           m_psw_steady_sig{ 0 };
+    bool               m_psw_steady_said[2]{};   // the steady palm used / not, logged once per weapon
     void               pistol_support_learn(uint32_t sig, const glm::quat& weapon_palm, const glm::vec3& weapon_c, const glm::quat& support_palm, const glm::vec3& support_c);
     bool               pistol_support_target(const glm::quat& weapon_palm, const glm::vec3& weapon_c, glm::quat& support_palm, glm::vec3& support_c);
     std::string        pistol_support_ref_line();

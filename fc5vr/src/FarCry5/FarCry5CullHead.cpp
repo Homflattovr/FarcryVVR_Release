@@ -86,6 +86,11 @@ namespace
     // barrel, magazine) is culled on its own small bounds and vanished whenever the game's copy of it left the head's view.
     std::atomic<float> g_near_r{ 1.2f };
     std::atomic<int>   g_near_n{ 0 };      // culling calls given the near ball (for the 30 s line)
+    // cullnearplane on|off (test, not saved, default off; 2 Dec, author, F6 pair 34616):
+    // off, cullnear moves only the four side planes and the near plane stays the game's. 1.1.1 and 1.1.2 moved the near plane too, M behind
+    // the head: an occluder crossing the eye's own plane (the rock the player stands on) then tested as wholly in front of the camera, and
+    // the game's software occlusion buffer drawn from it hid houses and trees at some head angles. on: as 1.1.1 (for A/B only).
+    std::atomic<bool>  g_near_plane{ false };
     constexpr float    kMarginDeg  = 3.0f;   // side planes opened to hold both eyes' frusta with this much to spare
     constexpr float    kLeadOver   = 1.5f;   // the head's measured turn is carried on to the drawn frame and this much further (it may speed up)
     constexpr float    kJumpDeg    = 12.0f;  // a turn over this much a frame is a jump (snap turn, recentre), not a head turn: not carried on
@@ -463,7 +468,7 @@ namespace
         return count;
     }
 
-    // cullnear (g_near_r): the head made r inside the near plane and the four side planes (the far plane kept), both plane sets. The game
+    // cullnear (g_near_r): the head made r inside the four side planes (the near and far planes kept; cullnearplane on: the near too), both plane sets. The game
     // derives the planes afresh at every call (FC+0x43c3a0), so this never adds up from one frame to the next; a plane already r or more
     // outside the head is left as it is. Called last, after the planes were noted for the true margin (which reads only their normals).
     int near_ball(uint8_t* cam, float r)
@@ -474,6 +479,7 @@ namespace
         int n = 0;
         for (int i = 0; i < kPlanes; ++i) {
             if (i == 1) continue;   // the far plane
+            if (i == 0 && !g_near_plane.load()) continue;   // the near plane (cullnearplane off): never behind the head, see g_near_plane
             float*      a   = fr.f + (kPlanesA + 16 * i) / 4;
             float*      b   = fr.f + (kPlanesB + 16 * i) / 4;
             const float len = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
@@ -520,11 +526,11 @@ namespace
                 spdlog::info("[CullHead] last 30 s: {} drawn eyes checked against the culling planes, {} outside ({} by over 2 deg), worst {:+.1f} deg; "
                              "the game camera swung up to {:.1f} deg against the eye, planes opened in {} frames (up to {:.1f} deg; head turn carried on up to {:.1f} deg), "
                              "{} frames with a snap turn landing, {} after a turn of the view by the mod; {} frames left to the game's own culling; "
-                             "culling frustum on average {:.1f} deg across, {:.1f} deg high; cullnarrow {}{}; cullnear {:.2f} m ({} culling calls); the eye drawn was the one expected in {} frames, the other in {}",
+                             "culling frustum on average {:.1f} deg across, {:.1f} deg high; cullnarrow {}{}; cullnear {:.2f} m{} ({} culling calls); the eye drawn was the one expected in {} frames, the other in {}",
                              g_sum.frames, g_sum.below, g_sum.below2, g_sum.worst, g_sum.disagree_max, g_sum.widened, g_sum.opened_max, g_sum.lead_max, g_sum.snaps, g_sum.turns, g_sum.not_driven,
                              g_sum.w_n ? g_sum.across_sum / g_sum.w_n : 0.0f, g_sum.w_n ? g_sum.high_sum / g_sum.w_n : 0.0f, g_narrow.load() ? "on" : "off",
                              g_narrow.load() ? fmt::format(" (planes closed in from the game's lens in {} frames, up to {:.1f} deg)", g_sum.narrowed, g_sum.narrowed_max) : std::string{},
-                             g_near_r.load(), g_near_n.exchange(0), g_sum.eye_next, g_sum.eye_other);
+                             g_near_r.load(), g_near_plane.load() ? " with the near plane (cullnearplane on)" : " (side planes)", g_near_n.exchange(0), g_sum.eye_next, g_sum.eye_other);
             g_sum    = True{};
             g_sum_t0 = now;
         }
@@ -804,6 +810,12 @@ bool command(const std::string& cmd, const std::string& arg)
     if (cmd == "cullnarrow") {
         g_narrow = arg == "on" || arg == "1" || arg == "true";
         spdlog::info("[CullHead] cullnarrow {}", g_narrow.load() ? "on (the side planes fitted to both eyes plus 3 deg, narrower than the game's lens where it is wider)" : "off (the game's lens, opened where an eye reaches past it)");
+        return true;
+    }
+    if (cmd == "cullnearplane") {   // cullnearplane on|off (test, not saved, default off): see g_near_plane
+        g_near_plane = arg == "on";
+        spdlog::info("[CullHead] cullnearplane {}", g_near_plane.load() ? "on (cullnear moves the near plane behind the head too, as 1.1.1-1.1.2: houses and trees can vanish at some angles)"
+                                                                         : "off (cullnear moves only the side planes; the near plane stays the game's)");
         return true;
     }
     if (cmd == "cullnear") {   // cullnear M (saved, default 1.2, 0 = off; F11 Head tracking and view)
