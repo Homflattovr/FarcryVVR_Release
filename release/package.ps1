@@ -6,6 +6,15 @@
 # Usage (repository root, after build.bat and deps\ngx\nvngx_dlss.dll): release\package.ps1 -Release alpha_0_11 [-Title "alpha 0.11"]
 param([string]$Release = 'test', [string]$Title = '', [string]$Commit = '')
 $ErrorActionPreference = 'Stop'
+# Remove a folder, retrying for a few seconds: on the build runner a file just written (the zip's staging copy, read by
+# tar a moment before) can still be held open by Windows for a moment, and the delete then fails with "The directory is
+# not empty" (the Build run of 2 December 2026, 09:57).
+function Remove-Dir([string]$path) {
+    for ($i = 1; ; $i++) {
+        try { Remove-Item $path -Recurse -Force; return }
+        catch { if ($i -ge 10) { throw }; Start-Sleep -Milliseconds 500 }
+    }
+}
 $repo = Split-Path $PSScriptRoot -Parent
 if (-not $Commit) { $Commit = (git -C $repo rev-parse --short HEAD).Trim() }
 $name = "FC5VR_$Release"
@@ -14,7 +23,7 @@ $date = (Get-Date).ToString('d MMMM yyyy', [Globalization.CultureInfo]::Invarian
 $out = Join-Path $repo 'out'
 $root = Join-Path $out 'zip'
 $stage = Join-Path $root 'bin'
-if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+if (Test-Path $out) { Remove-Dir $out }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
 # The mod, the launcher and the runtime DLLs testers need.
@@ -36,7 +45,7 @@ Copy-Item "$PSScriptRoot\KNOWN_ISSUES.txt", "$repo\ACKNOWLEDGMENTS.txt" $stage
 $zip = Join-Path $out "$name.zip"
 & (Join-Path $env:SystemRoot 'System32\tar.exe') -a -c -f $zip -C $root bin
 if ($LASTEXITCODE -ne 0) { throw 'zip failed' }
-Remove-Item $root -Recurse -Force
+Remove-Dir $root
 
 # Checks: every entry under bin/, no archive inside, no \ in a path.
 Add-Type -AssemblyName System.IO.Compression.FileSystem
