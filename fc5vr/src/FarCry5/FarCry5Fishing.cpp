@@ -69,6 +69,7 @@ namespace
     // fishcastaim, fishlineanchor (round 5; see FarCry5Fishing.h)
     std::atomic<bool>  g_cast_aim{ true };
     std::atomic<bool>  g_move_glyph{ true };   // fishmoveglyph (see FarCry5Fishing.h)
+    std::atomic<bool>  g_line_find{ true };    // fishlinefind (see FarCry5Fishing.h)
     std::atomic<bool>  g_line_anchor{ true };
     std::atomic<int64_t> g_busy_until{ 0 };   // casting(): steady_clock ms until which a cast or strike is under way
 
@@ -166,6 +167,7 @@ bool  line_count(uint32_t count)
 }
 bool  cast_aim() { return g_cast_aim.load(); }
 bool  move_glyph() { return g_move_glyph.load(); }
+bool  line_find() { return g_line_find.load(); }
 bool  line_anchor() { return g_line_anchor.load(); }
 int   line_ms() { return std::clamp(g_line_ms.load(), 0, 5000); }
 bool  casting()
@@ -467,6 +469,7 @@ bool command(const std::string& cmd, const std::string& arg, float fv, std::istr
     }
     if (cmd == "fishcastaim") return flag(g_cast_aim, "");
     if (cmd == "fishmoveglyph") return flag(g_move_glyph, "");
+    if (cmd == "fishlinefind") return flag(g_line_find, "");
     if (cmd == "fishlineanchor") return flag(g_line_anchor, "");
     if (cmd == "fishlinems") return num(g_line_ms, 0.0f, 5000.0f, "ms");
     return false;
@@ -529,6 +532,10 @@ void draw_menu(std::string& cmds, const std::function<void(const char*)>& hint)
         hint("On: the line's start follows the game's own tie point on the rod (the rod bends). Off: the tip of the straight rod.");
         ImGui::Unindent();
     }
+    bool lfd = g_line_find.load();
+    if (ImGui::Checkbox("Find the game's fishing line and tie it to the rod you hold##fishlinefind", &lfd)) cmds += lfd ? "fishlinefind on\n" : "fishlinefind off\n";
+    hint("On: the mod finds the line by its shape (it runs from the game's rod tip), starts it at the tip of the rod in your hand and keeps its "
+         "far end at the lure on the water; the lure stays where the game throws it. Off: the lure is moved to the rod's tip in the world as before.");
     bool cam = g_cast_aim.load();
     if (ImGui::Checkbox("Cast where the rod points##fishcastaim", &cam)) cmds += cam ? "fishcastaim on\n" : "fishcastaim off\n";
     hint("On: when you cast, the game's aim is taken at once to where the rod pointed just before the cast, so the line flies that way. Off: the line goes "

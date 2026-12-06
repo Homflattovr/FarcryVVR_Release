@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.4 nightly hotfix (6 December 2026, pre-release)
+Full notes: [release/RELEASE_NOTES_v1.1.4-nightly.md](release/RELEASE_NOTES_v1.1.4-nightly.md). Not tried in the headset yet, except an earlier version of the fishing line fix.
+- **Fixed:** the grappling hook with motion controls: on the rope the triggers and the right stick climb, the left stick swings, left X lets go, and the right stick no longer drops you off the rope (`grapplepad off` for the old way).
+- **Fixed:** with the gun held low or to the side, the game's aim follows the head (look prompts such as the grapple's anchor show where you look); the trigger still puts it on the barrel (`firereadycone 0` for the old way).
+- **Fixed:** the fishing line starts at the tip of the rod in your hand, also with the rod bent by a fish (`fishlinefind off` for the old way).
+- **Fixed:** two causes of short black flickers on the water: empty light-grid cells (`watergi off`) and the sky reflection dropping out (`waterenv off`).
+- **Added:** F11 > Main picks the weapon slot each shoulder takes.
+
 ## 1.1.3 nightly hotfix (2 December 2026, pre-release)
 Full notes: [release/RELEASE_NOTES_v1.1.3-nightly.md](release/RELEASE_NOTES_v1.1.3-nightly.md). Not tried in the headset yet.
 - **Fixed:** trees and buildings vanishing at some head angles since 1.1.1 (the near culling plane stays the game's; `cullnearplane on` for the 1.1.1-1.1.2 way, test only).

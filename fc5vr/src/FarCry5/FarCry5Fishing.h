@@ -121,6 +121,14 @@ namespace fc5::fishing
     // controller around asked for instead). With a rod in the hands and fishfight on, the pad glyph for the right stick is drawn as a
     // controller with motion arcs (FarCry5PadGlyph.cpp). The prompt's text is the game's own and is unchanged.
     bool  move_glyph();
+    // fishlinefind on|off (saved, default on; 6 Dec, research 2026-11-28_fishing\2026-12-06_fishlineshear_README.md and its correction): the
+    // draws fishlinefix moved in the world pass (3465, and 1464 / 462 / 156 by their learned shader) are the LURE (one small model at its
+    // detail levels), not the line; the line was never identified. On: the lure is left where the game puts it in the world pass (its shader is
+    // learned while the weapon is a rod, from a fishlinecounts draw within 3 m of the game's rod tip); the line is found by its geometry (a
+    // draw whose vertices run from the game's rod tip to over 1.5 m away, its end following the tip; FarCry5Stereo fish_line_find) and drawn
+    // with the eye's camera sheared so its near end sits on the drawn rod's tip and its far end stays at the lure on the water. Off: fishlinefix
+    // in the world pass as before.
+    bool  line_find();
 
     bool command(const std::string& cmd, const std::string& arg, float fv, std::istream& rest, bool& persist);
     void draw_menu(std::string& cmds, const std::function<void(const char*)>& hint);   // F11 Layout, "On foot: switches"

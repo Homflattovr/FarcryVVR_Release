@@ -23,6 +23,7 @@
 #include "FarCry5WristAmmo.h"
 #include "FarCry5PadGlyph.h"
 #include "FarCry5FootPad.h"
+#include "FarCry5Grapple.h"
 #include "FarCry5RoomScale.h"
 #include "FarCry5Fingers.h"
 #include "FarCry5LodFov.h"
@@ -4110,6 +4111,8 @@ void FarCry5Stereo::note_compute_shader(ID3D11ComputeShader* cs, const void* cod
     if (ssbc) m_ssbc_cs.insert(cs);
     m_cs_cbs[cs] = std::move(cbs);
     giw_note_cs(cs, names, res);   // giwater: the hidden-tile mask builder and the lighting pass's depth
+    wgi_note_cs(cs, names, res);   // watergi: the water lighting passes and their light grid slots
+    wev_note_cs(cs, names, res);   // waterenv: the water lighting passes and their environment map slot
     m_cs_res[cs] = std::move(res);
     if (names.find("u:ExposureBuffer") != std::string::npos) m_exposure_cs.insert(cs);
     for (auto& [k, v] : cb_vars) m_cb_vars[k] = std::move(v);
@@ -4541,8 +4544,12 @@ void WINAPI FarCry5Stereo::hk_dispatch(ID3D11DeviceContext* ctx, UINT x, UINT y,
     LabSaved lab = (self->m_lab_any.load(std::memory_order_relaxed) && self->m_cur_cs) ? self->lab_dispatch(ctx, x, y, z, false) : LabSaved{};   // shadow lab
     HazeSaved haze = (self->m_haze_off.load() && self->m_cur_cs) ? self->haze_swap(ctx) : HazeSaved{};   // hazetest
     if (self->m_gi_water.load() && self->m_cur_cs) self->giw_note_light(ctx);   // giwater: the lighting pass's depth (before the water)
+    WgiSaved wgi = (self->m_water_gi.load() && self->m_cur_cs) ? self->wgi_before(ctx) : WgiSaved{};   // watergi: the water pass reads a light grid with no empty cells
+    WgiSaved wev = (self->m_water_env.load() && self->m_cur_cs) ? self->wev_before(ctx) : WgiSaved{};   // waterenv: and a steadied copy of the environment map
     if (!(self->m_ao_exact.load() && self->m_cur_cs && self->m_cur_cs == self->m_ssbc_temporal_cs && self->ao_exact_dispatch(ctx, x, y, z)))
         call_orig<void>(self->m_dispatch_hook, 41, ctx, x, y, z);
+    if (wev.on) self->wgi_after(ctx, wev);
+    if (wgi.on) self->wgi_after(ctx, wgi);
     if (self->m_gi_water.load() && self->m_cur_cs) self->giw_after_build(ctx);   // giwater: after the hidden-tile mask's mip 0, the river bed's layers
     if (haze.n) self->haze_restore(ctx, haze);
     if (lab.n) self->lab_restore(ctx, lab);
@@ -4635,7 +4642,11 @@ void WINAPI FarCry5Stereo::hk_dispatch_indirect(ID3D11DeviceContext* ctx, ID3D11
     LabSaved sunrows = (fc5::sunshare::on() && self->m_cur_cs) ? self->sun_rows_dispatch(ctx) : LabSaved{};   // sunshare
     LabSaved lab = (self->m_lab_any.load(std::memory_order_relaxed) && self->m_cur_cs) ? self->lab_dispatch(ctx, 0, 0, 0, true) : LabSaved{};   // shadow lab
     if (self->m_gi_water.load() && self->m_cur_cs) self->giw_note_light(ctx);   // giwater: the lighting pass's depth (before the water)
+    WgiSaved wgi = (self->m_water_gi.load() && self->m_cur_cs) ? self->wgi_before(ctx) : WgiSaved{};   // watergi
+    WgiSaved wev = (self->m_water_env.load() && self->m_cur_cs) ? self->wev_before(ctx) : WgiSaved{};   // waterenv
     call_orig<void>(self->m_dispatch_ind_hook, 42, ctx, args, offset);
+    if (wev.on) self->wgi_after(ctx, wev);
+    if (wgi.on) self->wgi_after(ctx, wgi);
     if (self->m_gi_water.load() && self->m_cur_cs) self->giw_after_build(ctx);   // giwater: also cover indirect mask dispatches
     if (lab.n) self->lab_restore(ctx, lab);
     if (sunrows.n) self->lab_restore(ctx, sunrows);
@@ -8090,17 +8101,19 @@ bool FarCry5Stereo::weapon_draw(ID3D11DeviceContext* ctx, UINT count, UINT start
     }
     const bool fl_rod = m_vs_cb0 && fline_rod_now();
     const bool fl_wcb = fl_rod && is_weapon_cb(m_vs_cb0);
-    if (fl_rod && !fl_wcb && !skip && !m_flame_cb_swapped && fc5::fishing::line_fix() && fish_line_draw(count))
+    const bool fl_find = fl_rod && fc5::fishing::line_find();   // fishlinefind: the lure stays where the game puts it in the world pass
+    if (fl_rod && !fl_wcb && !skip && !m_flame_cb_swapped && !fl_find && fc5::fishing::line_fix() && fish_line_draw(count, ctx))
         fish_line_cb_swap(ctx, count, true);   // round 7: the line drawn in the world pass, moved to the drawn rod's tip too
     if (fl_wcb) {   // round 5: with the rod as the weapon (not rod_in_hand())
         fish_line_log();   // round 6: also from the draws (the uploads may not come)
         if (skip || !m_motion.load()) {
-            if (fish_line_draw(count)) m_fline_why[kFlSkip]++;
+            if (fish_line_draw(count, ctx)) m_fline_why[kFlSkip]++;
         } else {
             const bool line = fish_line_cb_swap(ctx, count, false);   // fishlinefix (round 4): the cast line from the drawn rod's tip, in the world
             fish_draw_note(ctx, count, line);                  // fishdraws (log only)
         }
     }
+    if (fl_find && !skip && m_motion.load() && !fc5::rec::is_deferred(ctx)) fish_line_find(ctx, count, start, base, fl_wcb);   // fishlinefind: the line by its geometry
     if (!skip && m_flame_world.load() && m_vs_cb0 && is_weapon_cb(m_vs_cb0) && !m_flame_cb_swapped) flame_cb_swap(ctx);   // flameworld: a weapon-pass particle draw in the world
     // asmfloor: a far-shadow tile copied into the atlas keeps its depth off the light's near plane (restored after the draw).
     if (!skip && m_asm_dsv_atlas && m_asm_floor.load() && !m_asm_floor_swapped) asm_floor_swap(ctx);
@@ -14123,24 +14136,31 @@ bool FarCry5Stereo::fline_rod_now()
 // once out on the water it is drawn with other counts (3465 "missing" in every frame after), so nothing moved it. The pixel shaders seen
 // drawing fishlinecounts are learned, and a draw with one of them while the rod is out is the line too (another object with that shader is
 // told apart by its distance in fish_line_cb_swap).
-bool FarCry5Stereo::fish_line_draw(UINT count)
+bool FarCry5Stereo::fish_line_draw(UINT count, ID3D11DeviceContext* ctx)
 {
     // Round 10: shaders are learned and matched only while the rod is in the hands. The author's 30 Nov 12:30 log: after the rod left the
     // hands (12:33:01) two more shaders were learned from other 3465-index draws, and up to 12005 scenery draws per 10 s (origins up to
     // 1381 m off) were moved by them. The shaders learned are dropped once the rod leaves the hands.
-    const bool in_hand = fc5::fishing::rod_in_hand();
+    // fishlinefind (6 Dec): these draws are the lure. rod_in_hand() is the fishing controls' state, which the sling turned off 20-35 ms after
+    // the rod came in (2 Dec logs: no shader ever learned); with fishlinefind on the test is the weapon being a rod with its mesh drawn in
+    // the last frames, and a shader is learned only from a fishlinecounts draw whose own origin lies within 3 m of the game's rod tip.
+    const bool find    = fc5::fishing::line_find();
+    const bool in_hand = find ? (fline_rod_now() && m_frame.load() - m_fline_T.frame <= 30 && m_frame.load() >= m_fline_T.frame) : fc5::fishing::rod_in_hand();
+    const char* what   = find ? "lure" : "line";
     if (!in_hand && !m_fline_ps.empty()) {
-        spdlog::info("[Fish] fishlinefix: the rod left the hands: the {} line shaders learned are dropped", m_fline_ps.size());
+        spdlog::info("[Fish] {}: the rod left the hands: the {} {} shaders learned are dropped", find ? "fishlinefind" : "fishlinefix", m_fline_ps.size(), what);
         m_fline_ps.clear();
     }
     if (fc5::fishing::line_count(count)) {
         if (m_cur_ps && in_hand) {
             bool known = false;
             for (auto* ps : m_fline_ps) if (ps == m_cur_ps) known = true;
-            if (!known && m_fline_ps.size() < 4) {
+            glm::vec3 o{ 0.0f };
+            const bool near_tip = !find || (flf_object_origin(ctx, o) && glm::length(o - m_fline_T.tip) <= 3.0f);
+            if (!known && m_fline_ps.size() < 4 && near_tip) {
                 m_fline_ps.push_back(m_cur_ps);
-                spdlog::info("[Fish] fishlinefix: the line's pixel shader {} learned from draw {} ({} known): its draws with other index counts are the line too",
-                             static_cast<const void*>(m_cur_ps), count, m_fline_ps.size());
+                spdlog::info("[Fish] {}: the {}'s pixel shader {} learned from draw {} ({} known): its draws with other index counts are the {} too",
+                             find ? "fishlinefind" : "fishlinefix", what, static_cast<const void*>(m_cur_ps), count, m_fline_ps.size(), what);
             }
         }
         return true;
@@ -14197,11 +14217,11 @@ void FarCry5Stereo::fish_line_log()
 // pass's move draws it, D = A (p - cam) + off. So the line leaves the drawn rod's tip and runs where the game put it in the world, as
 // flameworld keeps flames (seen by the eye: view = eye_rot (world + shift - eye_cam)). Round 5: p is chosen at the draw (fishlineanchor).
 void FarCry5Stereo::fish_line_upload(const float* d, uint32_t size, int frame, const glm::mat3& eye_rot, const glm::vec3& eye_cam, const glm::vec3& cam,
-                                     const glm::mat3& w_full, const glm::vec3& w_off, const glm::mat4& proj)
+                                     const glm::mat3& w_full, const glm::vec3& w_off, const glm::mat4& proj, const glm::mat3& game_rot)
 {
     if (!fline_rod_now()) return;
     fish_line_log();
-    if (!fc5::fishing::line_fix()) { m_fline_up_why[kFuOff]++; return; }
+    if (!fc5::fishing::line_fix() && !fc5::fishing::line_find()) { m_fline_up_why[kFuOff]++; return; }   // fishlinefind needs G and D too
     // Round 7: AFW too (the author's 30 Nov log: 900-1564 uploads a 10 s window not kept for AFW): the fresh eye's pass gets the line camera;
     // the held eye's second pass (the mod's own buffer) keeps the game's.
     // Round 9: not left out while "slung" (the author's 30 Nov 11:47 log: 760-1273 uploads a 10 s window refused so while the rod and its line
@@ -14232,6 +14252,11 @@ void FarCry5Stereo::fish_line_upload(const float* d, uint32_t size, int frame, c
     c.proj    = proj;
     c.tip     = glm::vec3{ g->Om * glm::vec4{ tip, 1.0f } };
     c.rod_o   = glm::vec3{ g->Om[3] };
+    c.Om      = g->Om;
+    c.game_rot = game_rot;
+    c.ctrl_ok  = m_mo.frame == frame && m_mo.ctrl_valid;   // fishlinefind round 3: the controller the pass places the rod on
+    c.ctrl_rot = m_mo.ctrl_rot_world;
+    c.ctrl_pos = m_mo.ctrl_pos_world;
     if (frame - m_rod_bent.frame <= 4 && frame >= m_rod_bent.frame) {   // round 9: the bent tip, where the game ties the line
         c.tip = m_rod_bent.p;
         m_fline_bent_used++;
@@ -14246,13 +14271,19 @@ void FarCry5Stereo::fish_line_upload(const float* d, uint32_t size, int frame, c
     m_fline_T.w_off  = w_off;
     m_fline_T.tip    = c.tip;
     m_fline_T.rod_o  = c.rod_o;
+    m_fline_T.Om     = c.Om;
+    m_fline_T.game_rot = game_rot;
+    m_fline_T.ctrl_ok  = c.ctrl_ok;
+    m_fline_T.ctrl_rot = c.ctrl_rot;
+    m_fline_T.ctrl_pos = c.ctrl_pos;
 }
 
 // fishlinefix (round 7): at a world camera upload with the rod out, what the line's world-pass draws are moved with: this upload (the eye's
 // camera as written, view = view_rot (x - view_cam)) and the weapon pass's last move (one frame old at most: the world pass comes first).
-void FarCry5Stereo::fish_line_world_upload(const float* d, uint32_t size, int frame, const glm::mat3& view_rot, const glm::vec3& view_cam, const glm::mat4& proj)
+void FarCry5Stereo::fish_line_world_upload(const float* d, uint32_t size, int frame, const glm::mat3& view_rot, const glm::vec3& view_cam, const glm::mat4& proj,
+                                           const glm::mat3& game_rot, const glm::vec3& game_cam)
 {
-    if (!fline_rod_now() || !fc5::fishing::line_fix() || m_scope_call) return;
+    if (!fline_rod_now() || !(fc5::fishing::line_fix() || fc5::fishing::line_find()) || m_scope_call) return;
     if (size < 4 * (kTanHalfFov + 1) || size > 8192 || frame - m_fline_T.frame > 6 || frame < m_fline_T.frame) return;
     int slot = -1;
     for (int i = 0; i < kFlameSlots && slot < 0; ++i) if (m_flinew_cb[i].res == m_unmap_res) slot = i;
@@ -14268,6 +14299,13 @@ void FarCry5Stereo::fish_line_world_upload(const float* d, uint32_t size, int fr
     c.eye_rot = view_rot;
     c.eye_cam = view_cam;
     c.proj    = proj;
+    // fishlinefind round 3: this frame's game camera and weapon controller (the weapon pass of this frame comes after the world pass).
+    c.now_ok       = true;
+    c.now_rot      = game_rot;
+    c.now_cam      = game_cam;
+    c.now_ctrl_ok  = m_mo.frame == frame && m_mo.ctrl_valid;
+    c.now_ctrl_rot = m_mo.ctrl_rot_world;
+    c.now_ctrl_pos = m_mo.ctrl_pos_world;
     m_fline_world_up++;
 }
 
@@ -14278,7 +14316,7 @@ void FarCry5Stereo::fish_line_world_upload(const float* d, uint32_t size, int fr
 bool FarCry5Stereo::fish_line_cb_swap(ID3D11DeviceContext* ctx, UINT count, bool world)
 {
     const uint32_t sig = m_weapon_sig.load();
-    if (count == 0 || sig == 0 || count == sig_mesh(sig) || !fish_line_draw(count)) return false;
+    if (count == 0 || sig == 0 || count == sig_mesh(sig) || !fish_line_draw(count, ctx)) return false;
     const bool by_count = fc5::fishing::line_count(count);   // else by the line's pixel shader (round 8)
     if (!fc5::fishing::line_fix()) { m_fline_why[kFlOff]++; return false; }
     if (m_fp_draw_glove || m_scope_call || m_menu_screen_on) { m_fline_why[kFlBusy]++; return false; }
@@ -14448,6 +14486,1005 @@ void FarCry5Stereo::fish_draw_note(ID3D11DeviceContext* ctx, UINT count, bool sw
                  m_frame.load() & 1, count, skinned ? "skinned" : "rigid", count == sig_mesh(sig) ? ", the rod mesh" : "", sig,
                  have ? fmt::format("at ({:.2f}, {:.2f}, {:.2f}) m in the rod's axes", rel.x, rel.y, rel.z) : std::string{ "not kept" }, have ? glm::length(rel - tip) : -1.0f,
                  measured ? "read" : "assumed", swapped ? ": drawn from the drawn rod's tip (fishlinefix)" : "");
+}
+
+// fishlinefind (6 Dec; FarCry5Fishing.h, FarCry5Stereo.h; research 2026-11-28_fishing\2026-12-06_fishlineshear_README.md and its correction).
+// The draws fishlinefix moved were the lure; the green line itself was never identified. Here it is found by its geometry. Round 2 (6 Dec,
+// Author 10:46 log: round 1, took the terrain shader #FBD89F8D for the line during
+// the first flick and sheared up to 74 ground draws a frame, also after the rod went to the sling): the line is told by its far end, the lure.
+// The search runs only while the lure is out (a lure draw whose origin B lies over 1.5 m from G in the last 10 frames); a draw hits when one of
+// its vertices lies within 1 m of B and the vertex farthest from B, N, within 3 m of G (and the draw is thin along B-N). Vertices are read back
+// without a stall: the draw's index and vertex ranges are copied to staging buffers at the draw and mapped with DO_NOT_WAIT a frame or more
+// later (flf_poll), so G, B and the transforms are those of the draw's frame.
+namespace
+{
+    float flf_half(uint16_t h)
+    {
+        const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
+        float          v = 0.0f;
+        if (e == 0) v = std::ldexp(float(m), -24);
+        else if (e == 31) v = m ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+        else v = std::ldexp(float(m | 0x400u), int(e) - 25);
+        return s ? -v : v;
+    }
+    ID3D11Buffer* flf_staging(ID3D11DeviceContext* ctx, UINT bytes)
+    {
+        D3D11_BUFFER_DESC sd{};
+        sd.ByteWidth      = (bytes + 15u) & ~15u;
+        sd.Usage          = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        ID3D11Buffer* st = nullptr;
+        if (dev) {
+            dev->CreateBuffer(&sd, nullptr, &st);
+            dev->Release();
+        }
+        return st;
+    }
+    const char* flf_space_name(int s) { return s == 0 ? "object matrix" : s == 1 ? "absolute world" : "relative to the game camera"; }
+    const char* flf_topo_name(int t) { return t == 2 ? "line list" : t == 3 ? "line strip" : t == 4 ? "triangle list" : t == 5 ? "triangle strip" : "other"; }
+    std::string flf_vec(const glm::vec3& v) { return fmt::format("({:.2f}, {:.2f}, {:.2f})", v.x, v.y, v.z); }
+    std::string flf_fmt(DXGI_FORMAT f)
+    {
+        switch (f) {
+        case DXGI_FORMAT_R32G32B32_FLOAT: return "R32G32B32_FLOAT";
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: return "R32G32B32A32_FLOAT";
+        case DXGI_FORMAT_R16G16B16A16_SINT: return "R16G16B16A16_SINT";
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
+        case DXGI_FORMAT_R16G16B16A16_SNORM: return "R16G16B16A16_SNORM";
+        case DXGI_FORMAT_R16G16B16A16_UNORM: return "R16G16B16A16_UNORM";
+        case DXGI_FORMAT_R16G16B16A16_UINT: return "R16G16B16A16_UINT";
+        case DXGI_FORMAT_R32G32_FLOAT: return "R32G32_FLOAT";
+        case DXGI_FORMAT_R16G16_FLOAT: return "R16G16_FLOAT";
+        case DXGI_FORMAT_R16G16_SINT: return "R16G16_SINT";
+        case DXGI_FORMAT_R16G16_SNORM: return "R16G16_SNORM";
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+        case DXGI_FORMAT_R8G8B8A8_SNORM: return "R8G8B8A8_SNORM";
+        case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2_UNORM";
+        case DXGI_FORMAT_R11G11B10_FLOAT: return "R11G11B10_FLOAT";
+        default: return fmt::format("DXGI format {}", int(f));
+        }
+    }
+    bool flf_decodable(DXGI_FORMAT f)
+    {
+        return f == DXGI_FORMAT_R32G32B32_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT || f == DXGI_FORMAT_R16G16B16A16_SINT || f == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    }
+    int64_t flf_sec(std::chrono::steady_clock::time_point t) { return std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count(); }
+    std::string flf_range(float lo, float hi) { return hi >= lo ? fmt::format("{:.2f}-{:.2f} m", lo, hi) : std::string{ "-" }; }
+    // Per axis, the smallest and largest of a set of vectors ("x a..b, y c..d, z e..f").
+    std::string flf_spread(const std::vector<glm::vec3>& v)
+    {
+        if (v.empty()) return "-";
+        glm::vec3 lo{ 1e9f }, hi{ -1e9f };
+        for (const auto& q : v) {
+            lo = glm::min(lo, q);
+            hi = glm::max(hi, q);
+        }
+        return fmt::format("x {:.2f}..{:.2f}, y {:.2f}..{:.2f}, z {:.2f}..{:.2f} m (widest {:.2f} m)", lo.x, hi.x, lo.y, hi.y, lo.z, hi.z,
+                           std::max({ hi.x - lo.x, hi.y - lo.y, hi.z - lo.z }));
+    }
+}
+
+bool FarCry5Stereo::flf_object(ID3D11DeviceContext* ctx, glm::mat4& M)
+{
+    if (!ctx) return false;
+    ID3D11Buffer* c1 = nullptr;
+    ctx->VSGetConstantBuffers(1, 1, &c1);
+    if (!c1) return false;
+    bool have = false;
+    {
+        std::lock_guard _{ m_obj_mtx };
+        if (auto it = m_obj_consts.find(c1); it != m_obj_consts.end() && it->second.size >= 48) {
+            M    = obj_mat(it->second.f);
+            have = true;
+            for (int c = 0; c < 4 && have; ++c) for (int r = 0; r < 3; ++r) if (!std::isfinite(M[c][r])) have = false;
+        }
+    }
+    c1->Release();
+    return have;
+}
+
+bool FarCry5Stereo::flf_object_origin(ID3D11DeviceContext* ctx, glm::vec3& o)
+{
+    glm::mat4 M{ 1.0f };
+    if (!flf_object(ctx, M)) return false;
+    o = glm::vec3{ M[3] };
+    return true;
+}
+
+bool FarCry5Stereo::flf_position(ID3D11DeviceContext* ctx, LayoutElem& pe)
+{
+    ID3D11InputLayout* il = nullptr;
+    ctx->IAGetInputLayout(&il);
+    bool have = false;
+    {
+        std::lock_guard _{ m_ps_mtx };
+        if (auto it = m_layouts.find(il); it != m_layouts.end())
+            for (const auto& e : it->second)
+                if (e.index == 0 && _stricmp(e.semantic.c_str(), "POSITION") == 0) { pe = e; have = true; break; }
+    }
+    if (il) il->Release();
+    return have;
+}
+
+// A pixel shader's record, classified once: never the line when its reflection names terrain, or it is a tracer, particle or arm shader.
+FarCry5Stereo::FlfCand& FarCry5Stereo::flf_cand(ID3D11PixelShader* ps)
+{
+    auto& c = m_flf_cand[ps];
+    if (!c.classified) {
+        c.classified = true;
+        std::lock_guard _{ m_ps_mtx };
+        std::string full;
+        if (auto it = m_ps_names.find(ps); it != m_ps_names.end()) full = it->second;
+        c.name = full.substr(0, 100);
+        std::string low = full;
+        for (auto& ch : low) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        if (low.find("terrain") != std::string::npos) c.out = "terrain (its reflection names Terrain)";
+        else if (m_tracer_shaders.contains(ps) || m_tracer_mesh_shaders.contains(ps) || m_world_tracer_shaders.contains(ps)) c.out = "a tracer shader";
+        else if (m_particle_ps.contains(ps)) c.out = "a particle shader";
+        else if (m_arm_shaders.contains(ps)) c.out = "an arm shader";
+    }
+    return c;
+}
+
+// The line let go: the search starts again. reset: its hits are dropped too (it failed to reach the lure), else kept (the lure went in, or the
+// rod left the hands: the same line is taken again at its next hit on the next cast).
+void FarCry5Stereo::flf_lose(const char* why, bool reset)
+{
+    if (!m_flf_ps) return;
+    spdlog::info("[Fish] fishlinefind: the line (pixel shader {}) is let go: {}; {} of its draws sheared since it was found{}", m_flf_name.substr(0, 40), why,
+                 m_flf_sheared_all, reset ? "; its hits are dropped" : "");
+    if (reset)
+        if (auto it = m_flf_cand.find(m_flf_ps); it != m_flf_cand.end()) {
+            it->second.hit_log.clear();
+            it->second.hits   = 0;
+            it->second.misses = 0;
+        }
+    m_flf_ps           = nullptr;
+    m_flf_vb_key       = nullptr;
+    m_flf_count_key    = 0;
+    m_flf_NF_frame     = -1000;
+    m_flf_confirm_fail = 0;
+    m_flf_off_steady   = false;
+    m_flf_sheared_all  = 0;
+    m_flf_line_id++;
+}
+
+// At a draw of either pass with the rod as the weapon and fishlinefind on (weapon_draw, after fishlinefix's own work).
+void FarCry5Stereo::fish_line_find(ID3D11DeviceContext* ctx, UINT count, UINT start, INT base, bool weapon)
+{
+    const int   frame = m_frame.load();
+    const auto  now   = std::chrono::steady_clock::now();
+    const auto& T     = m_fline_T;
+    if (frame != m_flf_frame) {   // the first draw of a frame: the reads made earlier, the line's checks, the census, the 10 s log
+        m_flf_frame     = frame;
+        m_flf_reads_now = 0;
+        m_flf_line_max  = std::max(m_flf_line_max, m_flf_line_now);
+        m_flf_line_now  = 0;
+        flf_poll(ctx);
+        if (m_flf_ps) {
+            // Round 3: the lure draw gone with the lure not seen back at the tip (a fish on it: the author's 11:38 test) does not let the line go;
+            // its reads then follow the line's own far end (flf_result). The lure back at the tip (and none out) does.
+            const bool b_stale = frame - m_flf_B_frame > 10 || frame < m_flf_B_frame;
+            const bool lure_in = b_stale && frame - m_flf_lure_in_frame <= 10 && frame >= m_flf_lure_in_frame;
+            if (frame - T.frame > 30 || frame < T.frame) flf_lose("the rod mesh not drawn for 30 frames", false);
+            else if (lure_in) flf_lose("the lure is back at the rod tip", false);
+            else if (frame - m_flf_NF_frame > 60 || frame < m_flf_NF_frame) flf_lose("no read of the line reached its far end in 60 frames", true);
+            else if (b_stale && !m_flf_gone_said) {
+                m_flf_gone_said = true;
+                spdlog::info("[Fish] fishlinefind: the lure is no longer drawn out (a fish on it?){}: the line is kept on its own far end while its reads find it",
+                             fc5::fishing::in_fight() ? ", the fight is on" : "");
+            }
+        }
+        const bool since = m_flf_lure_out_since != std::chrono::steady_clock::time_point{};
+        if (since && !m_flf_census_done && now - m_flf_lure_out_since >= std::chrono::seconds(5)) {
+            m_flf_census_done = true;
+            if (!m_flf_ps) flf_census_print();
+            m_flf_census.clear();
+        }
+        flf_log();
+    }
+    if (frame - T.frame > 6 || frame < T.frame) return;   // no fresh rod tip: the rod mesh not drawn in the weapon pass lately
+    const uint32_t sig = m_weapon_sig.load();
+    if (count == sig_mesh(sig)) return;   // the rod itself
+    const int       kind    = m_hud_draw_kind;   // set by the draw hooks: 1 DrawIndexed, 2 Draw, 3 DrawIndexedInstanced, 4 DrawInstanced
+    const bool      indexed = kind == 1 || kind == 3;
+    const glm::vec3 G       = T.tip;
+    // The lure (fishlinecounts, or its shader learned by fish_line_draw): never the line. Its origin B over 1.5 m from G: the lure is out.
+    // Back at the tip in the weapon pass it re-arms the shaders set aside (the next cast may draw the line with another detail level).
+    if (fish_line_draw(count, ctx)) {
+        glm::vec3 o{ 0.0f };
+        if (flf_object_origin(ctx, o)) {
+            if (glm::length(o - G) > 1.5f) {
+                const bool since = m_flf_lure_out_since != std::chrono::steady_clock::time_point{};
+                if (!since || now - m_flf_lure_out_t > std::chrono::seconds(2)) {   // a new cast (or the lure seen again after 2 s)
+                    m_flf_lure_out_since = now;
+                    m_flf_census_done    = false;
+                    m_flf_census.clear();
+                }
+                m_flf_lure_out_t = now;
+                m_flf_B          = o;
+                m_flf_B_frame    = frame;
+                m_flf_gone_said  = false;
+            } else if (weapon && fc5::fishing::line_count(count)) {
+                m_flf_lure_in_frame  = frame;   // round 3: the lure back at the tip (with none out) lets the line go
+                m_flf_lure_out_since = {};
+                m_flf_said_none      = false;
+                if (now - m_flf_rearm_t > std::chrono::seconds(2)) {
+                    m_flf_rearm_t = now;
+                    m_flf_epoch++;
+                }
+            }
+        }
+        if (m_cur_ps) {
+            auto& c = flf_cand(m_cur_ps);
+            if (c.out.empty()) c.out = "the lure";
+        }
+        return;
+    }
+    if (!m_cur_ps) return;
+    const bool lure_out = frame - m_flf_B_frame <= 10 && frame >= m_flf_B_frame;
+    if (!lure_out && !m_flf_ps) return;   // round 2: nothing is searched or read with the lure in (round 3: a known line is kept while its reads find it)
+    if (m_flf_ps) {   // the line known: its draws
+        if (m_cur_ps != m_flf_ps) return;
+        glm::mat4  M{ 1.0f };
+        const bool obj = flf_object(ctx, M);
+        if (weapon) {
+            // A weapon-pass draw with the line's shader (the short straight piece from the drawn rod's reel in the author's 30 Nov video): not
+            // moved; its two ends logged in the rod's axes once a second for 10 s after the line is found.
+            if (now - m_flf_found_t < std::chrono::seconds(10) && now - m_flf_piece_t >= std::chrono::seconds(1) && flf_issue(ctx, 2, count, start, base, true, indexed, obj, M) >= 0)
+                m_flf_piece_t = now;
+            return;
+        }
+        m_flf_line_now++;
+        // Only the draws with the line's shader and the vertex buffer (or index count) of the last read that reached the lure.
+        bool match = count == m_flf_count_key;
+        if (!match && m_flf_vb_key) {
+            ID3D11Buffer* vb = nullptr;
+            UINT          st = 0, of = 0;
+            ctx->IAGetVertexBuffers(m_flf_vb_slot, 1, &vb, &st, &of);
+            match = vb && static_cast<const void*>(vb) == m_flf_vb_key;
+            if (vb) vb->Release();
+        }
+        if (match) m_flf_match_frame = frame;
+        // Round 3: where the line's near end is at this draw (S) and where the drawn rod's tip is (D), from this frame's game camera and controller.
+        const int  wslot = flf_world_slot();
+        glm::vec3  S{ 0.0f }, D{ 0.0f };
+        const bool pred  = wslot >= 0 && flf_predict(m_flinew_cb[wslot], S, D);
+        // A confirmation every 2nd frame (round 3; every 6th before): a matching draw, or any with the line's shader when none matched for 6
+        // frames (its keys may change).
+        const bool due = frame - m_flf_F_issue >= 2 || frame < m_flf_F_issue;
+        if (due && (match || frame - m_flf_match_frame > 6)) {
+            const int slot = flf_issue(ctx, 1, count, start, base, false, indexed, obj, M);
+            if (slot >= 0) {
+                m_flf_reads[slot].matching = match;
+                m_flf_reads[slot].pred     = S;
+                m_flf_reads[slot].pred_ok  = pred;
+                m_flf_F_issue              = frame;
+                m_flf_F_reads++;
+            }
+        }
+        if (!match) m_flf_other++;
+        else if (wslot < 0) m_flf_nocam++;   // a buffer with no world camera kept this frame (a reflection or shadow pass?): as the game draws it
+        else if (!pred) m_flf_nopred++;
+        else flf_shear_swap(ctx, wslot, S, D);
+        return;
+    }
+    // The search.
+    auto&      c          = flf_cand(m_cur_ps);
+    const bool filtered   = count >= 2 && count <= 6000 && kind >= 1 && kind <= 4;
+    const int  pass       = weapon ? 1 : 0;
+    if (filtered) {   // draws a frame (by pass): over 6 is no line (round 1's terrain shader: 74)
+        if (c.frame[pass] != frame) {
+            c.frame[pass]       = frame;
+            c.frame_draws[pass] = 0;
+        }
+        c.max_draws = std::max(c.max_draws, ++c.frame_draws[pass]);
+        if (c.frame_draws[pass] > 6 && c.out.empty()) c.out = "drawn over 6 times a frame";
+    }
+    const bool census_now = !m_flf_census_done && m_flf_lure_out_since != std::chrono::steady_clock::time_point{} &&
+                            now - m_flf_lure_out_since >= std::chrono::seconds(4) && now - m_flf_lure_out_since < std::chrono::seconds(5);
+    glm::mat4 M{ 1.0f };
+    bool      obj = false, obj_read = false;
+    if (census_now) {
+        obj      = flf_object(ctx, M);
+        obj_read = true;
+        if (!obj) flf_census_note(ctx, count, weapon, c);
+    }
+    if (!c.out.empty() || !filtered || m_flf_reads_now >= 4) return;
+    if (c.misses >= 2 && c.hits == 0) {
+        if (now < c.blocked_until && c.blocked_epoch == m_flf_epoch) return;
+        c.misses = 0;   // 10 s on, or a new cast
+    }
+    if (!obj_read) obj = flf_object(ctx, M);
+    if (obj && glm::length(glm::vec3{ M[3] } - G) > 60.0f) return;   // an object far from the rod: not read
+    // Small draws with no object matrix (6, 12, 18 indices at 12:32:58 on 30 Nov: quads, very likely the line's ribbon) may take the frame's
+    // fourth read; the others three.
+    const bool priority = !obj && count % 6 == 0 && count <= 600;
+    if (m_flf_reads_now >= (priority ? 4 : 3)) return;
+    if (flf_issue(ctx, 0, count, start, base, weapon, indexed, obj, M) >= 0) m_flf_reads_now++;
+}
+
+// One read: the draw's index range and a window of its vertices copied to this slot's staging buffers (mapped by flf_poll).
+int FarCry5Stereo::flf_issue(ID3D11DeviceContext* ctx, int purpose, UINT count, UINT start, INT base, bool weapon, bool indexed, bool has_obj, const glm::mat4& M)
+{
+    const auto t0   = std::chrono::steady_clock::now();
+    int        slot = -1;
+    for (int i = 0; i < kFlfReads; ++i) {
+        const auto& r = m_flf_reads[i];
+        if (r.busy) {
+            if (r.purpose == purpose && r.ps == m_cur_ps) return -1;   // one read in flight per shader and purpose
+            continue;
+        }
+        if (slot < 0) slot = i;
+    }
+    if (slot < 0) return -1;
+    auto reject = [&](const std::string& why) {
+        if (purpose == 0) {
+            auto& c = flf_cand(m_cur_ps);
+            c.reads++;
+            if (!why.empty()) c.unread = why;
+            if (++c.misses >= 2 && c.hits == 0) {
+                c.blocked_until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                c.blocked_epoch = m_flf_epoch;
+            }
+        }
+        return -1;
+    };
+    D3D11_PRIMITIVE_TOPOLOGY topo{};
+    ctx->IAGetPrimitiveTopology(&topo);
+    if (int(topo) < 2 || int(topo) > 5) return reject(fmt::format("topology {}", int(topo)));   // line or triangle lists and strips
+    LayoutElem pe{};
+    if (!flf_position(ctx, pe)) return reject("no POSITION in its layout");
+    if (pe.inst != 0) return reject("POSITION per instance");
+    UINT psize = 0;
+    switch (pe.format) {
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: psize = 12; break;
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: psize = 6; break;
+    default: return reject("POSITION " + flf_fmt(pe.format) + " (not decoded)");
+    }
+    float scale = 0.0f;
+    if (pe.format == DXGI_FORMAT_R16G16B16A16_SINT) {   // as rod_shape_scan: the object's vertex scale (VS b2 [5])
+        ID3D11Buffer* cb2 = nullptr;
+        ctx->VSGetConstantBuffers(2, 1, &cb2);
+        {
+            std::lock_guard _{ m_obj_mtx };
+            if (cb2) if (auto it = m_obj_consts.find(cb2); it != m_obj_consts.end() && it->second.size >= 24 && it->second.f[5] > 1e-7f && it->second.f[5] < 1e-2f) scale = it->second.f[5];
+        }
+        if (cb2) cb2->Release();
+        if (scale <= 0.0f) return reject("R16G16B16A16_SINT with no vertex scale");
+    }
+    ID3D11Buffer* vb     = nullptr;
+    UINT          stride = 0, voff = 0;
+    ctx->IAGetVertexBuffers(pe.slot, 1, &vb, &stride, &voff);
+    auto& r = m_flf_reads[slot];
+    if (!r.st_vb) r.st_vb = flf_staging(ctx, kFlfVbMax);
+    if (!r.st_ib) r.st_ib = flf_staging(ctx, 6000u * 4u);
+    bool ok = vb && r.st_vb && r.st_ib && stride >= 8 && stride <= 256 && pe.offset + psize <= stride;
+    UINT first_v = start, ib_bytes = 0;
+    bool i32     = false;
+    if (ok && indexed) {
+        ID3D11Buffer* ib   = nullptr;
+        DXGI_FORMAT   ifm  = DXGI_FORMAT_UNKNOWN;
+        UINT          ioff = 0;
+        ctx->IAGetIndexBuffer(&ib, &ifm, &ioff);
+        i32            = ifm == DXGI_FORMAT_R32_UINT;
+        const UINT isz = i32 ? 4u : 2u;
+        ok             = ib && base >= 0 && (ifm == DXGI_FORMAT_R32_UINT || ifm == DXGI_FORMAT_R16_UINT);
+        if (ok) {
+            D3D11_BUFFER_DESC id{};
+            ib->GetDesc(&id);
+            const uint64_t ib0 = uint64_t(ioff) + uint64_t(start) * isz;
+            ib_bytes           = UINT(std::min<uint64_t>(uint64_t(count) * isz, ib0 < id.ByteWidth ? id.ByteWidth - ib0 : 0));
+            ok                 = ib_bytes >= 2 * isz;
+            if (ok) {
+                const D3D11_BOX box{ UINT(ib0), 0, 0, UINT(ib0) + ib_bytes, 1, 1 };
+                ctx->CopySubresourceRegion(r.st_ib, 0, 0, 0, 0, ib, 0, &box);
+            }
+            first_v = UINT(base);   // the indices count from the base vertex
+        }
+        if (ib) ib->Release();
+    } else if (ok && uint64_t(count) * stride > kFlfVbMax) {
+        ok = false;   // over 256 KB of vertices: not the line
+    }
+    UINT vb_bytes = 0;
+    if (ok) {
+        D3D11_BUFFER_DESC vd{};
+        vb->GetDesc(&vd);
+        const uint64_t vb0 = uint64_t(voff) + uint64_t(first_v) * stride;
+        vb_bytes           = UINT(std::min<uint64_t>({ uint64_t(count) * stride, uint64_t(kFlfVbMax), vb0 < vd.ByteWidth ? vd.ByteWidth - vb0 : 0 }));
+        ok                 = vb_bytes >= 2 * stride;
+        if (ok) {
+            const D3D11_BOX box{ UINT(vb0), 0, 0, UINT(vb0) + vb_bytes, 1, 1 };
+            ctx->CopySubresourceRegion(r.st_vb, 0, 0, 0, 0, vb, 0, &box);
+        }
+    }
+    const void* vb_key = vb;   // compared only, not held
+    if (vb) vb->Release();
+    if (!ok) return reject("");
+    const auto& T = m_fline_T;
+    r.busy      = true;
+    r.purpose   = purpose;
+    r.ps        = m_cur_ps;
+    r.frame     = m_frame.load();
+    r.topo      = int(topo);
+    r.space     = purpose == 0 ? -1 : m_flf_space;
+    r.world     = !weapon;
+    r.obj       = has_obj;
+    r.indexed   = indexed;
+    r.i32       = i32;
+    r.fmt       = pe.format;
+    r.scale     = scale;
+    r.count     = count;
+    r.stride    = stride;
+    r.pos_off   = pe.offset;
+    r.vb_slot   = pe.slot;
+    r.vb_key    = vb_key;
+    r.ib_bytes  = ib_bytes;
+    r.vb_bytes  = vb_bytes;
+    r.M         = M;
+    r.Om        = T.Om;
+    r.game_rot  = T.game_rot;
+    r.cam       = T.cam;
+    r.G         = T.tip;
+    r.B         = m_flf_B;
+    r.casting   = fc5::fishing::casting();
+    r.lure_out  = m_frame.load() - m_flf_B_frame <= 10;
+    r.matching  = false;
+    r.line_id   = m_flf_line_id;
+    r.pred_ok   = false;
+    // Round 3: the game camera this draw was made with (its world upload's this frame), else the weapon pass's last.
+    const int ws = weapon ? -1 : flf_world_slot();
+    r.wrot      = ws >= 0 && m_flinew_cb[ws].now_ok ? m_flinew_cb[ws].now_rot : T.game_rot;
+    r.wcam      = ws >= 0 && m_flinew_cb[ws].now_ok ? m_flinew_cb[ws].now_cam : T.cam;    m_flf_reads_n++;
+    m_flf_read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return slot;
+}
+
+// At the first draw of each frame: the reads whose copies are done (DO_NOT_WAIT; a read still busy is tried next frame, given up after 60).
+void FarCry5Stereo::flf_poll(ID3D11DeviceContext* ctx)
+{
+    const int frame = m_frame.load();
+    for (auto& r : m_flf_reads) {
+        if (!r.busy || frame == r.frame) continue;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> ibd, vbd;
+        bool                 done = true, ok = true;
+        auto                 grab = [&](ID3D11Buffer* st, UINT bytes, std::vector<uint8_t>& out) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const HRESULT hr = call_orig<HRESULT>(m_map_hook, 14, ctx, static_cast<ID3D11Resource*>(st), 0u, D3D11_MAP_READ, UINT(D3D11_MAP_FLAG_DO_NOT_WAIT), &m);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { done = false; return; }
+            if (FAILED(hr) || !m.pData) { ok = false; return; }
+            out.assign(static_cast<const uint8_t*>(m.pData), static_cast<const uint8_t*>(m.pData) + bytes);
+            call_orig<void>(m_unmap_hook, 15, ctx, static_cast<ID3D11Resource*>(st), 0u);
+        };
+        if (r.indexed) grab(r.st_ib, r.ib_bytes, ibd);
+        if (done && ok) grab(r.st_vb, r.vb_bytes, vbd);
+        m_flf_read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!done && ok && frame - r.frame < 60 && frame > r.frame) continue;
+        r.busy = false;
+        if (!done || !ok) {
+            m_flf_read_fail++;
+            continue;
+        }
+        // The positions, in the read's own values (mesh space with an object matrix, else as the vertex buffer holds them).
+        std::vector<glm::vec3> pts;
+        auto                   vertex = [&](size_t v) {
+            const size_t at = v * r.stride + r.pos_off;
+            if (at + (r.fmt == DXGI_FORMAT_R32G32B32_FLOAT || r.fmt == DXGI_FORMAT_R32G32B32A32_FLOAT ? 12 : 6) > vbd.size()) return;
+            const uint8_t* p = vbd.data() + at;
+            glm::vec3      q{ 0.0f };
+            if (r.fmt == DXGI_FORMAT_R16G16B16A16_SINT) {
+                int16_t s[3];
+                std::memcpy(s, p, 6);
+                q = glm::vec3{ float(s[0]), float(s[1]), float(s[2]) } * r.scale;
+            } else if (r.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                uint16_t h[3];
+                std::memcpy(h, p, 6);
+                q = glm::vec3{ flf_half(h[0]), flf_half(h[1]), flf_half(h[2]) };
+            } else {
+                std::memcpy(&q, p, 12);
+            }
+            if (std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z)) pts.push_back(q);
+        };
+        if (r.indexed) {
+            const size_t isz = r.i32 ? 4 : 2, n = ibd.size() / isz;
+            std::vector<uint8_t> seen(vbd.size() / std::max<UINT>(r.stride, 1) + 1, 0);
+            for (size_t k = 0; k < n; ++k) {
+                uint32_t idx = 0;
+                std::memcpy(&idx, ibd.data() + k * isz, isz);
+                if (idx < seen.size() && !seen[idx]) {
+                    seen[idx] = 1;
+                    vertex(idx);
+                }
+            }
+        } else {
+            for (size_t v = 0; v * r.stride < vbd.size(); ++v) vertex(v);
+        }
+        flf_result(r, pts);
+    }
+}
+
+// What a read shows: in the search, whether the draw runs from the lure B to the game's rod tip G; for the line, whether it still reaches the
+// lure (and its two ends); for a weapon-pass piece, its ends.
+void FarCry5Stereo::flf_result(const FlfRead& r, const std::vector<glm::vec3>& raw)
+{
+    auto place = [&](const glm::vec3& p, int space) {
+        return space == 0 ? glm::vec3{ r.M * glm::vec4{ p, 1.0f } } : space == 1 ? p : p + r.cam;
+    };
+    // In one space: the vertex nearest to B (F) and the one farthest from it (N), the nearest approach to G, and how far the farthest
+    // vertex lies off the line from B to N (thinness).
+    struct Ends
+    {
+        glm::vec3 F{ 0.0f }, N{ 0.0f };
+        float     dB{ 1e9f }, dN{ -1.0f }, dG{ 1e9f }, width{ 0.0f };
+    };
+    auto ends = [&](int space) {
+        Ends e;
+        for (const auto& q : raw) {
+            const glm::vec3 p = place(q, space);
+            const float     d = glm::length(p - r.B);
+            if (d < e.dB) { e.dB = d; e.F = p; }
+            if (d > e.dN) { e.dN = d; e.N = p; }
+            e.dG = std::min(e.dG, glm::length(p - r.G));
+        }
+        const glm::vec3 ax = e.N - r.B;
+        const float     l2 = glm::dot(ax, ax);
+        if (l2 > 1e-6f)
+            for (const auto& q : raw) {
+                const glm::vec3 p = place(q, space);
+                const float     t = std::clamp(glm::dot(p - r.B, ax) / l2, 0.0f, 1.0f);
+                e.width           = std::max(e.width, glm::length(p - (r.B + ax * t)));
+            }
+        return e;
+    };
+    if (r.purpose == 0) {
+        auto& c = flf_cand(r.ps);
+        c.reads++;
+        if (!raw.empty()) c.decoded++;
+        c.count  = r.count;
+        c.topo   = r.topo;
+        c.stride = r.stride;
+        c.obj    = r.obj;
+        (r.world ? c.world : c.weapon) = true;
+        if (std::find(c.counts.begin(), c.counts.end(), r.count) == c.counts.end() && c.counts.size() < 6) c.counts.push_back(r.count);
+        int  hit_space = -1;
+        Ends h;
+        for (int space : { 0, 1, 2 }) {
+            if ((space == 0) != r.obj || raw.size() < 2) continue;
+            const Ends e = ends(space);
+            c.near_b     = std::min(c.near_b, e.dB);
+            c.near_g     = std::min(c.near_g, e.dG);
+            const float ng = glm::length(e.N - r.G);
+            if (hit_space < 0 && e.dB <= 1.0f && ng <= 3.0f && e.width <= 1.0f + 0.25f * glm::length(e.N - r.B)) {
+                hit_space = space;
+                h         = e;
+            }
+        }
+        if (hit_space < 0) {
+            if (++c.misses >= 2 && c.hits == 0) {
+                c.blocked_until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                c.blocked_epoch = m_flf_epoch;
+            }
+            return;
+        }
+        if (r.casting) {   // a hit during a cast or strike: not counted
+            c.cast_hits++;
+            return;
+        }
+        c.hits++;
+        c.space            = hit_space;
+        const auto   now   = std::chrono::steady_clock::now();
+        const int64_t sec  = flf_sec(now);
+        FlfCand::Hit hit;
+        hit.sec     = sec;
+        hit.B       = r.B;
+        hit.off_rod = glm::inverse(glm::mat3{ r.Om }) * (h.N - r.G);
+        hit.off_cam = r.game_rot * (h.N - r.G);
+        hit.ng      = glm::length(h.N - r.G);
+        hit.width   = h.width;
+        c.hit_log.push_back(hit);
+        std::erase_if(c.hit_log, [&](const FlfCand::Hit& x) { return sec - x.sec > 60; });
+        if (c.hit_log.size() > 64) c.hit_log.erase(c.hit_log.begin());
+        // The line: hits in 3 different seconds with the lure moved 0.5 m between the first and the last, or in 5 different seconds; never
+        // during a cast or strike.
+        std::vector<int64_t> secs;
+        for (const auto& x : c.hit_log) if (std::find(secs.begin(), secs.end(), x.sec) == secs.end()) secs.push_back(x.sec);
+        const float moved = glm::length(c.hit_log.back().B - c.hit_log.front().B);
+        if (!m_flf_ps && !fc5::fishing::casting() && ((secs.size() >= 3 && moved >= 0.5f) || secs.size() >= 5)) flf_accept(c, r, h.N, h.F, hit_space);
+        return;
+    }
+    if (!m_flf_ps || r.ps != m_flf_ps || r.line_id != m_flf_line_id || raw.size() < 2 || r.space < 0) return;   // a read for a line since let go
+    const Ends e = ends(r.space);
+    if (r.purpose == 1) {   // the confirmation: the line still reaches the lure (or, the lure draw gone, its own far end)
+        glm::vec3 cN = e.N, cF = e.F;
+        bool      ok = false;
+        float     miss = e.dB;
+        if (r.lure_out) {
+            ok = e.dB <= 1.0f && glm::length(e.N - r.G) <= 3.0f;
+        } else {
+            // Round 3: no lure drawn out (a fish on the line): the near end is the vertex nearest where the shear took it to be, the far end the
+            // vertex farthest from it, which must lie within 2 m of the last far end.
+            const glm::vec3 anchor = r.pred_ok ? r.pred : r.G;
+            float           dn = 1e9f, df = -1.0f;
+            for (const auto& q : raw) {
+                const glm::vec3 p = place(q, r.space);
+                if (const float d = glm::length(p - anchor); d < dn) { dn = d; cN = p; }
+            }
+            for (const auto& q : raw) {
+                const glm::vec3 p = place(q, r.space);
+                if (const float d = glm::length(p - cN); d > df) { df = d; cF = p; }
+            }
+            miss = glm::length(cF - m_flf_F);
+            ok   = miss <= 2.0f && glm::length(cN - r.G) <= 3.0f;
+            m_flf_gone_n++;
+        }
+        if (ok) {
+            if (r.pred_ok) {   // the wobble the shear adds: where it took the near end to be at that draw, against where the read found it
+                if (m_flf_resid.size() < 4096) m_flf_resid.push_back(glm::length(cN - r.pred));
+                m_flf_pred_n++;
+            }
+            m_flf_ng_min       = std::min(m_flf_ng_min, glm::length(cN - r.G));
+            m_flf_ng_max       = std::max(m_flf_ng_max, glm::length(cN - r.G));
+            m_flf_qN           = r.wrot * (cN - r.wcam);
+            m_flf_N            = cN;
+            m_flf_F            = cF;
+            m_flf_NF_frame     = r.frame;
+            m_flf_confirm_fail = 0;
+            m_flf_vb_key       = r.vb_key;
+            m_flf_vb_slot      = r.vb_slot;
+            m_flf_count_key    = r.count;
+            m_flf_confirm_ok++;
+            const glm::vec3 off = glm::inverse(glm::mat3{ r.Om }) * (cN - r.G);
+            if (m_flf_off_steady && glm::length(off - m_flf_off_rod) > 0.05f) {
+                m_flf_off_steady = false;
+                spdlog::info("[Fish] fishlinefind: the line's near end moved {:.2f} m off its place on the rod ({} in the rod's axes, was {}): from now its near "
+                             "end is the last read's (it lags a few frames)", glm::length(off - m_flf_off_rod), flf_vec(off), flf_vec(m_flf_off_rod));
+            }
+        } else if (r.matching) {
+            m_flf_confirm_miss++;
+            if (++m_flf_confirm_fail >= 2) flf_lose(fmt::format("two confirmation reads in a row did not reach the {} (the last {:.2f} m from it)", r.lure_out ? "lure" : "line's last far end", miss).c_str(), true);
+        } else {
+            m_flf_other_miss++;   // a draw with the line's shader but other buffers: not the line
+        }
+        return;
+    }
+    const glm::mat4 inv = glm::inverse(r.Om);
+    spdlog::info("[Fish] fishlinefind: a weapon-pass draw with the line's shader ({} indices, {} vertices): its end nearest the lure at {}, its other end at {} m "
+                 "in the rod's axes ({:.2f} and {:.2f} m from the game's rod tip)", r.count, raw.size(), flf_vec(glm::vec3{ inv * glm::vec4{ e.F, 1.0f } }),
+                 flf_vec(glm::vec3{ inv * glm::vec4{ e.N, 1.0f } }), glm::length(e.F - r.G), glm::length(e.N - r.G));
+}
+
+// The line found: its near end's offset from G in the rod's axes (the median of the hits) is used every frame when the hits agree within
+// 0.05 m; else the last read's near end N (a few frames late).
+void FarCry5Stereo::flf_accept(FlfCand& c, const FlfRead& r, const glm::vec3& N, const glm::vec3& F, int space)
+{
+    std::vector<glm::vec3> rod, cam;
+    float                  ng_lo = 1e9f, ng_hi = 0.0f, w_hi = 0.0f;
+    std::vector<int64_t>   secs;
+    for (const auto& x : c.hit_log) {
+        rod.push_back(x.off_rod);
+        cam.push_back(x.off_cam);
+        ng_lo = std::min(ng_lo, x.ng);
+        ng_hi = std::max(ng_hi, x.ng);
+        w_hi  = std::max(w_hi, x.width);
+        if (std::find(secs.begin(), secs.end(), x.sec) == secs.end()) secs.push_back(x.sec);
+    }
+    glm::vec3 med{ 0.0f };
+    for (int k = 0; k < 3; ++k) {
+        std::vector<float> v;
+        for (const auto& o : rod) v.push_back(o[k]);
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        med[k] = v[v.size() / 2];
+    }
+    float spread = 0.0f;
+    for (const auto& o : rod) spread = std::max(spread, glm::length(o - med));
+    m_flf_off_rod      = med;
+    m_flf_off_steady   = spread <= 0.05f;
+    m_flf_ps           = r.ps;
+    m_flf_name         = c.name.empty() ? fmt::format("{}", static_cast<const void*>(r.ps)) : c.name;
+    m_flf_space        = space;
+    m_flf_found_t      = std::chrono::steady_clock::now();
+    m_flf_piece_t      = {};
+    m_flf_N            = N;
+    m_flf_F            = F;
+    m_flf_NF_frame     = r.frame;
+    m_flf_confirm_fail = 0;
+    m_flf_vb_key       = r.vb_key;
+    m_flf_vb_slot      = r.vb_slot;
+    m_flf_count_key    = r.count;
+    m_flf_match_frame  = r.frame;
+    m_flf_F_issue      = m_frame.load();
+    m_flf_sheared_all  = 0;
+    m_flf_line_id++;
+    m_flf_qN        = r.wrot * (N - r.wcam);   // round 3: the near end in the game camera's axes
+    m_flf_gone_said = false;
+    c.was_line = true;
+    std::string counts;
+    for (auto n : c.counts) counts += fmt::format("{}{}", counts.empty() ? "" : " ", n);
+    spdlog::info("[Fish] fishlinefind: the line is pixel shader {} (index counts {}, {}, stride {}, {} pass, object matrix {}, positions {}); {} hits in {} "
+                 "different seconds, the lure moved {:.2f} m between the first and the last; its near end N {} from the game's rod tip G, widest {:.2f} m "
+                 "off the lure-N line; N - G in the rod's axes {}, in the game camera's axes {}; near end used: {}",
+                 m_flf_name, counts, flf_topo_name(c.topo), c.stride, c.world && c.weapon ? "world and weapon" : c.world ? "world" : "weapon",
+                 c.obj ? "yes" : "no", flf_space_name(space), c.hit_log.size(), secs.size(), glm::length(c.hit_log.back().B - c.hit_log.front().B),
+                 flf_range(ng_lo, ng_hi), w_hi, flf_spread(rod), flf_spread(cam),
+                 m_flf_off_steady ? fmt::format("G + {} in the rod's axes every frame (the hits agree within {:.2f} m)", flf_vec(med), spread)
+                                  : fmt::format("the last read's N (the hits differ by up to {:.2f} m in the rod's axes: it lags a few frames)", spread));
+}
+
+// At a world-pass draw of the line: this eye's world camera (fish_line_world_upload's copy of this buffer) with the affine shear
+// A(p) = p + s (u . (p - F)) / L, s = D - Gn, u = (Gn - F) / L, L = |Gn - F|: the near end Gn goes to D (where the weapon pass draws the
+// game's rod tip G), the far end F (the line's vertex nearest the lure) stays, every point keeps its place along the line (the tracer
+// streak's method, streak_cb_swap). L under 1.5 m: the plain slide by s. No read reaching the lure in 30 frames: not moved. Put back by
+// flame_cb_restore (its swap state shared).
+int FarCry5Stereo::flf_world_slot()
+{
+    const int frame = m_frame.load();
+    for (int i = 0; i < kFlameSlots; ++i) if (m_flinew_cb[i].res == m_vs_cb0 && m_flinew_cb[i].frame == frame) return i;
+    return -1;
+}
+
+// Round 3 (6 Dec, author 11:38 test, and the line left the tip when the rod bent with a fish on). The game ties the line to its
+// rod's bent tip, which nothing read shows (rod_bent_tip's palette slot 0 carries the whole rod: 0.00 m of bend all session); the line's own near
+// end, read every 2nd frame, does. Kept in the game camera's axes (qN), it is carried to this draw with this frame's game camera (the game's rod
+// rides it): S = cam_now + R_now^T qN. The weapon pass places the game's rod rigidly, so the drawn tip is that same point as the pass draws it:
+// D = the last pass's move of it (w_full, w_off, from the previous frame), moved on by the controller's motion since that pass (this frame's
+// pass places the rod on this frame's controller). With the near end steady on the rod (within 5 cm), qN comes from G + its offset instead.
+bool FarCry5Stereo::flf_predict(const FlineCb& c, glm::vec3& S, glm::vec3& D)
+{
+    const int frame = m_frame.load();
+    if (frame - m_flf_NF_frame > 30 || frame < m_flf_NF_frame) { m_flf_stale++; return false; }
+    const glm::vec3 q   = m_flf_off_steady ? c.game_rot * (c.tip + glm::mat3{ c.Om } * m_flf_off_rod - c.cam) : m_flf_qN;
+    const glm::mat3 Rn  = c.now_ok ? c.now_rot : c.game_rot;
+    const glm::vec3 cn  = c.now_ok ? c.now_cam : c.cam;
+    S                   = cn + glm::transpose(Rn) * q;
+    const glm::vec3 Dp  = c.w_full * (glm::transpose(c.game_rot) * q) + c.w_off;   // = the last pass's move of p, p - cam = R^T q
+    D                   = c.ctrl_ok && c.now_ctrl_ok ? c.now_ctrl_pos + c.now_ctrl_rot * glm::transpose(c.ctrl_rot) * (Dp - c.ctrl_pos) : Dp;
+    if (!m_flf_off_steady) m_flf_lag_n++;
+    m_flf_d_min = std::min(m_flf_d_min, glm::length(D - Dp));
+    m_flf_d_max = std::max(m_flf_d_max, glm::length(D - Dp));
+    return std::isfinite(S.x + S.y + S.z + D.x + D.y + D.z);
+}
+
+bool FarCry5Stereo::flf_shear_swap(ID3D11DeviceContext* ctx, int slot, const glm::vec3& S, const glm::vec3& D)
+{
+    if (m_fp_draw_glove || m_scope_call || m_menu_screen_on) { m_flf_why[kFlBusy]++; return false; }
+    if (m_hand_cb_swapped || m_streak_cb_swapped || m_flame_cb_swapped) { m_flf_why[kFlOtherSwap]++; return false; }
+    if (slot < 0 || slot >= kFlameSlots) { m_flf_nocam++; return false; }
+    auto&           c  = m_flinew_cb[slot];
+    const glm::vec3 Gn = S;
+    const glm::vec3 s  = D - Gn;
+    const float     sl = glm::length(s);
+    if (!std::isfinite(sl) || sl > 4.0f) { m_flf_why[kFlShift]++; return false; }
+    glm::mat4   A{ 1.0f };
+    const float L     = glm::length(Gn - m_flf_F);
+    bool        shear = false;
+    if (std::isfinite(L) && L >= 1.5f) {
+        const glm::vec3 u = (Gn - m_flf_F) / L;
+        // Column-vector form: p' = M p + t, M = I + s u^T / L, t = -s (u . F) / L.
+        for (int col = 0; col < 3; ++col) for (int row = 0; row < 3; ++row) A[col][row] += s[row] * u[col] / L;
+        A[3]  = glm::vec4{ -s * (glm::dot(u, m_flf_F) / L), 1.0f };
+        shear = true;
+    }
+    if (!shear) A[3] = glm::vec4{ s, 1.0f };
+    ID3D11Buffer* orig = nullptr;
+    ctx->VSGetConstantBuffers(0, 1, &orig);
+    if (!orig) { m_flf_nocam++; return false; }
+    D3D11_BUFFER_DESC bd{};
+    orig->GetDesc(&bd);
+    if (bd.ByteWidth > c.data.size() * 4 || c.data.size() < size_t(kViewRotProjPv + 16) || c.data.size() < size_t(kCameraPos + 3)) {
+        orig->Release();
+        m_flf_why[kFlSize]++;
+        return false;
+    }
+    if (!m_flinew_standin[slot] || m_flinew_standin_size[slot] != bd.ByteWidth) {
+        if (m_flinew_standin[slot]) m_flinew_standin[slot]->Release();
+        m_flinew_standin[slot] = nullptr;
+        D3D11_BUFFER_DESC sd{};
+        sd.ByteWidth = bd.ByteWidth;
+        sd.Usage     = D3D11_USAGE_DEFAULT;
+        sd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        if (dev) {
+            dev->CreateBuffer(&sd, nullptr, &m_flinew_standin[slot]);
+            dev->Release();
+        }
+        m_flinew_standin_size[slot] = bd.ByteWidth;
+    }
+    if (!m_flinew_standin[slot]) {
+        orig->Release();
+        m_flf_why[kFlStandin]++;
+        return false;
+    }
+    // The eye's own matrices as the buffer holds them, applied after A. Camera-relative positions (ViewRotProjection) are relative to the
+    // buffer's CameraPosition, or to the game camera when the finder matched them so: q' = M q + (M ref + t - ref).
+    auto&           f   = m_fline_scratch;
+    f.assign(c.data.begin(), c.data.end());
+    const glm::vec3 ref = m_flf_space == 2 ? c.cam : glm::vec3{ f[kCameraPos], f[kCameraPos + 1], f[kCameraPos + 2] };
+    glm::mat4       Ar  = A;
+    Ar[3]               = glm::vec4{ glm::vec3{ A * glm::vec4{ ref, 1.0f } } - ref, 1.0f };
+    const glm::mat4 vrp = load_rows(f.data() + kViewRotProj) * Ar;
+    store_rows(load_rows(f.data() + kView) * A, f.data() + kView);
+    store_rows(load_rows(f.data() + kViewProj) * A, f.data() + kViewProj);
+    store_rows(vrp, f.data() + kViewRotProj);
+    store_rows(vrp, f.data() + kViewRotProjPv);   // no motion vectors for the line (its previous camera is this one)
+    call_orig<void>(m_update_sub_hook, 48, ctx, static_cast<ID3D11Resource*>(m_flinew_standin[slot]), 0u, static_cast<const D3D11_BOX*>(nullptr),
+                    static_cast<const void*>(f.data()), 0u, 0u);
+    ID3D11Buffer* b = m_flinew_standin[slot];
+    call_orig<void>(m_vs_cb_hook, 7, ctx, 0u, 1u, static_cast<ID3D11Buffer* const*>(&b));
+    m_flame_cb_orig    = orig;   // released at the restore (flame_cb_restore)
+    m_flame_cb_swapped = true;
+    (shear ? m_flf_sheared : m_flf_slid)++;
+    m_flf_sheared_all++;
+    m_flf_s_min = std::min(m_flf_s_min, sl);
+    m_flf_s_max = std::max(m_flf_s_max, sl);
+    if (shear) {
+        m_flf_L_min = std::min(m_flf_L_min, L);
+        m_flf_L_max = std::max(m_flf_L_max, L);
+    }
+    return true;
+}
+
+// The census (during the last second before it is printed): a shader drawing geometry with no object matrix.
+void FarCry5Stereo::flf_census_note(ID3D11DeviceContext* ctx, UINT count, bool weapon, const FlfCand& c)
+{
+    auto it = m_flf_census.find(m_cur_ps);
+    if (it == m_flf_census.end()) {
+        if (m_flf_census.size() >= 200) return;
+        it = m_flf_census.emplace(m_cur_ps, FlfCensus{}).first;
+        auto& e = it->second;
+        e.name  = c.name;
+        e.why   = c.out;
+        D3D11_PRIMITIVE_TOPOLOGY topo{};
+        ctx->IAGetPrimitiveTopology(&topo);
+        e.topo = int(topo);
+        LayoutElem pe{};
+        if (flf_position(ctx, pe)) {
+            e.fmt       = pe.format;
+            e.decodable = flf_decodable(pe.format) && pe.inst == 0;
+            ID3D11Buffer* vb = nullptr;
+            UINT          st = 0, of = 0;
+            ctx->IAGetVertexBuffers(pe.slot, 1, &vb, &st, &of);
+            e.stride = st;
+            if (vb) vb->Release();
+        }
+    }
+    auto&     e     = it->second;
+    const int frame = m_frame.load();
+    (weapon ? e.weapon : e.world) = true;
+    if (e.frame != frame) {
+        e.frame = frame;
+        e.fd    = 0;
+    }
+    e.max_fd = std::max(e.max_fd, ++e.fd);
+    if (e.last != 0 && e.last != count) e.changed = true;
+    e.last = count;
+    e.cmin = std::min(e.cmin, count);
+    e.cmax = std::max(e.cmax, count);
+}
+
+// Once per cast, 5 s after the lure first went out with no line known: up to 30 shaders that drew no-object geometry in the last second.
+void FarCry5Stereo::flf_census_print()
+{
+    std::vector<std::pair<ID3D11PixelShader*, const FlfCensus*>> v;
+    for (const auto& [ps, e] : m_flf_census) v.emplace_back(ps, &e);
+    auto near_b = [&](ID3D11PixelShader* ps) {
+        auto it = m_flf_cand.find(ps);
+        return it != m_flf_cand.end() && it->second.decoded > 0 ? it->second.near_b : 1e9f;
+    };
+    std::sort(v.begin(), v.end(), [&](const auto& a, const auto& b) {
+        const float na = near_b(a.first), nb = near_b(b.first);
+        return na != nb ? na < nb : a.second->max_fd < b.second->max_fd;
+    });
+    spdlog::info("[Fish] fishlinefind census (5 s after the lure went out, no line found; the lure at {}, the game's rod tip at {}, {:.1f} m apart): {} pixel shaders "
+                 "drew geometry with no object matrix in the last second{}", flf_vec(m_flf_B), flf_vec(m_fline_T.tip), glm::length(m_flf_B - m_fline_T.tip), v.size(),
+                 v.size() > 30 ? " (the 30 nearest the lure, then the fewest draws a frame)" : "");
+    int n = 0;
+    for (const auto& [ps, e] : v) {
+        if (++n > 30) break;
+        const auto  it   = m_flf_cand.find(ps);
+        const auto* cand = it != m_flf_cand.end() ? &it->second : nullptr;
+        std::string read = "not read";
+        if (cand && cand->decoded > 0) read = fmt::format("read and decoded ({} reads): nearest vertex {:.2f} m from the lure, {:.2f} m from the rod tip", cand->decoded, cand->near_b, cand->near_g);
+        else if (cand && !cand->unread.empty()) read = "not decoded: " + cand->unread;
+        else if (cand && cand->reads > 0) read = fmt::format("{} reads, none decoded", cand->reads);
+        spdlog::info("[Fish]   census {:2}: {} | {} pass, {}, stride {}, POSITION {}{}, {} indices{}, up to {} draws a frame | {}{}", n, e->name.empty() ? std::string{ "(no name)" } : e->name,
+                     e->world && e->weapon ? "world and weapon" : e->world ? "world" : "weapon", flf_topo_name(e->topo), e->stride,
+                     e->fmt == DXGI_FORMAT_UNKNOWN ? std::string{ "none" } : flf_fmt(e->fmt), e->fmt != DXGI_FORMAT_UNKNOWN && !e->decodable ? " (undecodable)" : "",
+                     e->cmin == e->cmax ? fmt::format("{}", e->cmin) : fmt::format("{}-{}", e->cmin, e->cmax), e->changed ? " (changing)" : "", e->max_fd, read,
+                     e->why.empty() ? "" : " | never the line: " + e->why);
+    }
+}
+
+// Every 10 s with the rod as the weapon: the search's progress and its 3 best candidates, or what became of the line's draws.
+void FarCry5Stereo::flf_log()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_flf_log_t < std::chrono::seconds(10)) return;
+    m_flf_log_t        = now;
+    const bool lure_out = m_frame.load() - m_flf_B_frame <= 10;
+    const int  frames   = m_flf_log_frame >= 0 ? m_frame.load() - m_flf_log_frame : 0;
+    m_flf_log_frame     = m_frame.load();
+    if (!m_flf_ps) {
+        int                                read = 0, aside = 0, out = 0;
+        std::vector<const FlfCand*>        top;
+        for (const auto& [ps, c] : m_flf_cand) {
+            if (c.reads > 0) read++;
+            if (c.misses >= 2 && c.hits == 0) aside++;
+            if (!c.out.empty()) out++;
+            if (c.reads > 0) top.push_back(&c);
+        }
+        auto secs = [](const FlfCand* c) {
+            std::vector<int64_t> s;
+            for (const auto& x : c->hit_log) if (std::find(s.begin(), s.end(), x.sec) == s.end()) s.push_back(x.sec);
+            return s.size();
+        };
+        std::sort(top.begin(), top.end(), [&](const FlfCand* a, const FlfCand* b) {
+            const size_t sa = secs(a), sb = secs(b);
+            if (sa != sb) return sa > sb;
+            if (a->hits != b->hits) return a->hits > b->hits;
+            return a->near_b < b->near_b;
+        });
+        if (lure_out || m_flf_reads_n > 0 || m_flf_read_fail > 0) {
+            spdlog::info("[Fish] fishlinefind: searching for the line (the lure {}), last 10 s: {} reads ({} given up, {:.2f} ms in all); {} pixel shaders read so far, "
+                         "{} set aside (missed twice), {} never the line (terrain, tracer, particle, arm, lure, over 6 draws a frame)",
+                         lure_out ? fmt::format("out, {:.1f} m from the rod tip", glm::length(m_flf_B - m_fline_T.tip)) : std::string{ "in: nothing searched" },
+                         m_flf_reads_n, m_flf_read_fail, m_flf_read_ms, read, aside, out);
+            for (size_t k = 0; k < top.size() && k < 3; ++k) {
+                const auto* c = top[k];
+                std::string counts;
+                for (auto n : c->counts) counts += fmt::format("{}{}", counts.empty() ? "" : " ", n);
+                spdlog::info("[Fish]   candidate {}: {} | index counts {}, up to {} draws a frame, {} pass, object matrix {} | nearest {:.2f} m from the lure, "
+                             "{:.2f} m from the rod tip | {} hits in {} seconds (the last 60 s: {}), {} during casts{}", k + 1, c->name.empty() ? std::string{ "(no name)" } : c->name,
+                             counts.empty() ? std::string{ "-" } : counts, c->max_draws, c->world && c->weapon ? "world and weapon" : c->world ? "world" : "weapon",
+                             c->obj ? "yes" : "no", c->near_b, c->near_g, c->hits, secs(c), c->hit_log.size(), c->cast_hits, c->out.empty() ? "" : " | never the line: " + c->out);
+            }
+        }
+        const bool out_now = m_flf_lure_out_since != std::chrono::steady_clock::time_point{} && now - m_flf_lure_out_t < std::chrono::seconds(2);
+        if (out_now && now - m_flf_lure_out_since >= std::chrono::seconds(30) && !m_flf_said_none) {
+            m_flf_said_none = true;
+            spdlog::info("[Fish] fishlinefind: no draw runs from the lure to the game's rod tip (30 s with the lure out on the water, {} pixel shaders read)", read);
+        }
+    } else {
+        spdlog::info("[Fish] fishlinefind, last 10 s: {} line draws sheared in the world pass, {} slid (the line under 1.5 m); {} draws with the line's shader not "
+                     "moved (other buffers and count); not moved: {} no read reaching the lure in 30 frames, {} glove/scope/menu, {} another swap on, {} move over "
+                     "4 m, {} buffer too big, {} no stand-in, {} no line camera for their buffer (a reflection or shadow pass?); |D - Gn| {}, L {}; near end {}; "
+                     "confirmations: {} reached the lure, {} missed, {} other draws missed; {} reads in all ({} given up, {:.2f} ms); up to {} line draws a frame "
+                     "(pixel shader {})",
+                     m_flf_sheared, m_flf_slid, m_flf_other, m_flf_stale, m_flf_why[kFlBusy], m_flf_why[kFlOtherSwap], m_flf_why[kFlShift], m_flf_why[kFlSize],
+                     m_flf_why[kFlStandin], m_flf_nocam, m_flf_s_max > 0.0f ? flf_range(m_flf_s_min, m_flf_s_max) : std::string{ "-" },
+                     m_flf_L_max > 0.0f ? fmt::format("{:.1f}-{:.1f} m", m_flf_L_min, m_flf_L_max) : std::string{ "-" },
+                     m_flf_off_steady ? "G + its offset in the rod's axes" : fmt::format("the last read's (lagging, {} draws)", m_flf_lag_n), m_flf_confirm_ok,
+                     m_flf_confirm_miss, m_flf_other_miss, m_flf_reads_n, m_flf_read_fail, m_flf_read_ms, std::max(m_flf_line_max, m_flf_line_now), m_flf_name.substr(0, 12));
+        // Round 3: the wobble the shear adds (the near end it assumed at a draw against the one read from that draw), the bend (the read near end
+        // from the straight tip G), the controller carry of D, the frame rate and AFW.
+        std::string res = "no read with a prediction";
+        if (!m_flf_resid.empty()) {
+            auto v = m_flf_resid;
+            std::sort(v.begin(), v.end());
+            res = fmt::format("median {:.3f} m, 95th percentile {:.3f} m, max {:.3f} m ({} reads)", v[v.size() / 2], v[std::min(v.size() - 1, v.size() * 95 / 100)], v.back(), v.size());
+        }
+        spdlog::info("[Fish] fishlinefind round 3, last 10 s: near end assumed vs read (the shear's wobble): {}; the read near end {} from the game's straight rod tip "
+                     "(the bend); D moved by the controller since the weapon pass {}; {} confirmations with the lure draw gone (its own far end followed); {} draws "
+                     "with no prediction; {:.1f} frames/s, AFW {}",
+                     res, m_flf_ng_max > 0.0f ? flf_range(m_flf_ng_min, m_flf_ng_max) : std::string{ "-" },
+                     m_flf_d_max > 0.0f ? flf_range(m_flf_d_min, m_flf_d_max) : std::string{ "-" }, m_flf_gone_n, m_flf_nopred, frames / 10.0f, afw_mode() ? "on" : "off");
+    }
+    m_flf_resid.clear();
+    m_flf_ng_min = m_flf_d_min = 1e9f;
+    m_flf_ng_max = m_flf_d_max = 0.0f;
+    m_flf_gone_n = m_flf_pred_n = m_flf_nopred = 0;
+    m_flf_sheared = m_flf_slid = m_flf_nocam = m_flf_F_reads = m_flf_reads_n = m_flf_read_fail = 0;
+    m_flf_other = m_flf_stale = m_flf_lag_n = m_flf_confirm_ok = m_flf_confirm_miss = m_flf_other_miss = 0;
+    for (auto& n : m_flf_why) n = 0;
+    m_flf_s_min = m_flf_L_min = 1e9f;
+    m_flf_s_max = m_flf_L_max = 0.0f;
+    m_flf_read_ms  = 0.0;
+    m_flf_line_max = 0;
 }
 
 // afwfpeye, at a weapon camera upload (written for this frame's eye): the gun's placement for this eye, and, in AFW, the
@@ -16673,8 +17710,8 @@ void FarCry5Stereo::on_viewport_constants(float* d, uint32_t size)
     }
     if (weapon_view) fp_eye_upload(d, size, frame, base, base_cam, w_axes, cam, w_floating, w_full, w_off, game_proj, proj, headset_fov, view_rot, view_cam);
     if (weapon_view && w_floating) flame_upload(d, size, frame, eye_rot, eye_cam, cam, w_full, w_off, proj);   // flameworld
-    if (weapon_view && w_floating) fish_line_upload(d, size, frame, eye_rot, eye_cam, cam, w_full, w_off, proj);   // fishlinefix (round 4)
-    if (!weapon_view && motion) fish_line_world_upload(d, size, frame, view_rot, view_cam, proj);                  // fishlinefix (round 7)
+    if (weapon_view && w_floating) fish_line_upload(d, size, frame, eye_rot, eye_cam, cam, w_full, w_off, proj, rot);   // fishlinefix (round 4)
+    if (!weapon_view && motion) fish_line_world_upload(d, size, frame, view_rot, view_cam, proj, rot, cam);                  // fishlinefix (round 7)
     if (!weapon_view) {
         // For the tracer-from-the-gun draws (streak_cb_swap): this upload as written, and the game camera.
         const uint32_t n = std::min<uint32_t>(size / 4, 2048);
@@ -17700,6 +18737,7 @@ bool FarCry5Stereo::update_motion(int frame, const glm::mat3& game_rot, const gl
     }
     m_mo.ev_ok     = fc5::tobii::installed() && fc5::tobii::read_float(0x6C, m_mo.ev_oy) && fc5::tobii::read_float(0x70, m_mo.ev_op);
     m_mo.cam       = cam;
+    fc5::grapple::note_cam_z(cam.z);   // grapplepad: learns which trigger climbs the rope from the camera's height
     m_mo.ev_seq    = fc5::tobii::seq();
     m_mo.ev_l_ok   = false;
     if (m_mo.ev_ok) {
@@ -18832,7 +19870,9 @@ void FarCry5Stereo::motion_post_present(float dt)
     // keeps the drawn and culled camera on the head through Extended View), so a trigger press fires at once: no swing of the
     // game's aim from the head to the barrel (12-40 deg in one or two sends) before the first shot.
     const bool      ready      = m_fire_ready.load() && can_split && !throwing && m_mo.valid && m_mo.ctrl_valid && !m_mo.slung && !m_mo.kept && !m_unarmed && !m_menu_screen_on &&
-                                 !m_wheel_open.load() && !m_sh_sprinting;   // sprinthead: the aim on the head while sprinting; twohandkeep (kept): the right hand is off the weapon
+                                 !m_wheel_open.load() && !m_sh_sprinting &&   // sprinthead: the aim on the head while sprinting; twohandkeep (kept): the right hand is off the weapon
+                                 !fc5::grapple::on_rope() &&                  // grapplepad: on the rope the aim follows the head (the next anchor's prompt)
+                                 fc5::grapple::ready_cone_ok(m_mo.aim_world, m_mo.head_world);   // firereadycone: a lowered gun leaves the aim on the head
     // mountedweapon: on a mount the aim is on the controller's pointing at all times (mountedaim hand), or never off the head (head).
     const bool      aim_barrel = mounted ? mounted_hand : (trigger || ready);
     if (ready != m_fire_ready_was) {
@@ -22849,6 +23889,18 @@ void FarCry5Stereo::poll_commands()
             }
         }
         {
+            // grapplepad, grappleup, firereadycone (saved), grapplelog (FarCry5Grapple.cpp): own block (nesting limit).
+            bool keep_it = false;
+            if (fc5::grapple::command(cmd, arg, fv, ls, keep_it)) {
+                if (keep_it) {
+                    if (!from_settings) persist_changed = true;
+                    m_persist[cmd] = line;
+                }
+                spdlog::info("[FC5 cmd] {}", line);
+                continue;
+            }
+        }
+        {
             // stickjump, footbuttons (saved; FarCry5FootPad.cpp): own block (nesting limit).
             bool keep_it = false;
             if (fc5::footpad::command(cmd, arg, fv, ls, keep_it)) {
@@ -24023,6 +25075,8 @@ void FarCry5Stereo::poll_commands()
         else if (cmd == "lakeview") m_lake_view = on;
         else if (cmd == "reflhist") m_refl_hist = on;
         else if (cmd == "lakeearly") { m_lake_early = on; spdlog::info("[LakeEarly] lakeearly {}", on ? "on" : "off"); }
+        else if (cmd == "watergi") { m_water_gi = on; spdlog::info("[WaterGI] watergi {}", on ? "on" : "off"); }
+        else if (cmd == "waterenv") { m_water_env = on; spdlog::info("[WaterEnv] waterenv {}", on ? "on" : "off"); }
         else if (cmd == "fogtrace") m_fog_trace = arg.empty() ? 4 : (int)fv;
         else if (cmd == "foglate") m_fog_late = on;
         else if (cmd == "hist3dshape") m_hist3d_shape = on;
@@ -25591,6 +26645,24 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
             }
         }
     };
+    // The weapon slot (1-4) a shoulder takes: Gestures > Shoulders: weapon slots, and Main (author 6 Dec). The same commands and saved
+    // lines (shoulderleftslot / shoulderrightslot); the label is the caller's, the radios on its line.
+    auto shoulder_slot_choice = [&](int right, const char* label) {
+        ImGui::PushID(right ? "shoulderslotR" : "shoulderslotL");
+        int slot = fc5::gesture::shoulder_slot(right);
+        ImGui::TextUnformatted(label);
+        bool ch = false;
+        for (int k = 1; k <= 4; ++k) {
+            ImGui::SameLine();
+            ch |= ImGui::RadioButton(fmt::format("{}##slot{}", k, k).c_str(), &slot, k);
+        }
+        if (ch) {
+            const char* cmd = right ? "shoulderrightslot" : "shoulderleftslot";
+            fc5::gesture::set_shoulder_slot(right, slot);
+            keep(cmd, fmt::format("{} {}", cmd, slot));
+        }
+        ImGui::PopID();
+    };
 
     // Scope quality preset (author 16 Nov 11:39Z): one choice that sets the scope pass's cost switches (scopepass, scoperes, scopeskip,
     // scopeevery). Nothing new is saved: the choice shown is read back from those settings, "Custom" when they match no preset, and each
@@ -25625,6 +26697,9 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
         draw_walk_basis(keep, hint);                  // Motion control > Walking
         turn_choice();                                // Comfort > Turning
         fc5::reload::draw_hint_choice(m_ui_cmds, hint);   // Gestures > Manual reload: Show hints (reloadhighlight)
+        shoulder_slot_choice(0, "Shoulders: left takes slot");   // Gestures > Shoulders: weapon slots
+        shoulder_slot_choice(1, "right takes slot");
+        hint("Which weapon slot you draw from each shoulder.");
         {
             // sessionlogs (author 22 Nov 12:36Z; also in the launcher): the default-on probes and the log while playing (FarCry5SessionLogs.h).
             bool sl = fc5::sessionlogs::on();
@@ -26162,19 +27237,7 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
             auto slot_row = [&](int g, int right) {
                 if (g < 0) return;
                 gesture_row(g);
-                ImGui::PushID(100 + g);
-                int slot = fc5::gesture::shoulder_slot(right);
-                ImGui::TextUnformatted(right ? "Right shoulder takes slot" : "Left shoulder takes slot");
-                bool ch = false;
-                for (int k = 1; k <= 4; ++k) {
-                    ImGui::SameLine();
-                    ch |= ImGui::RadioButton(fmt::format("{}##slot{}", k, k).c_str(), &slot, k);
-                }
-                if (ch) {
-                    fc5::gesture::set_shoulder_slot(right, slot);
-                    keep(right ? "shoulderrightslot" : "shoulderleftslot", fmt::format("{} {}", right ? "shoulderrightslot" : "shoulderleftslot", slot));
-                }
-                ImGui::PopID();
+                shoulder_slot_choice(right, right ? "Right shoulder takes slot" : "Left shoulder takes slot");   // also in Main
             };
             slot_row(g_shoulder_l, 0);
             slot_row(g_shoulder, 1);
@@ -27298,6 +28361,7 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
         section("On foot: switches");
         fc5::footpad::draw_menu(m_ui_cmds, hint);
         fc5::fishing::draw_menu(m_ui_cmds, hint);   // fishing (FarCry5Fishing.cpp; author 27 Nov)
+        fc5::grapple::draw_menu(m_ui_cmds, hint);   // grapplepad, firereadycone (FarCry5Grapple.cpp; author 6 Dec)
         // menutabs (FarCry5Stereo.h; author 7 Nov 13:56): the triggers switch the game menus' tabs.
         section("Game menus and the map: switches");
         {

@@ -698,6 +698,14 @@ private:
     void giw_note_range(const float* c);
     void giw_note_light(ID3D11DeviceContext* ctx);
     void giw_after_build(ID3D11DeviceContext* ctx);
+    // watergi (6 Dec 2026): the water lighting passes read a copy of the light grid's visibility volume with no empty cells (FarCry5WaterGi.cpp)
+    struct WgiSaved { bool on{ false }; UINT slot{ 0 }; ID3D11ShaderResourceView* srv{ nullptr }; };
+    void     wgi_note_cs(ID3D11ComputeShader* cs, const std::string& names, const std::vector<std::tuple<std::string, int, UINT>>& res);
+    WgiSaved wgi_before(ID3D11DeviceContext* ctx);
+    void     wgi_after(ID3D11DeviceContext* ctx, WgiSaved& s);
+    // waterenv (6 Dec 2026): the water lighting passes read a steadied copy of the environment map; its drops are logged (FarCry5WaterEnv.cpp)
+    void     wev_note_cs(ID3D11ComputeShader* cs, const std::string& names, const std::vector<std::tuple<std::string, int, UINT>>& res);
+    WgiSaved wev_before(ID3D11DeviceContext* ctx);   // put back with wgi_after
     // glowfix (28 Nov 2026, lamp glows drawn below and beside their lamps; research\2026-11-28_lightglow\README.md): the light-effect
     // glow draws get the game camera's InvProjection and InvView (c0-c7), the eye's everything else.
     static constexpr int                      kLglowMax = 8;
@@ -2297,6 +2305,8 @@ public:
     std::atomic<uint32_t> m_gi_layered_fixed{ 0 }, m_gi_layered_stale{ 0 }, m_gi_layered_other{ 0 };
     std::atomic<bool>     m_light_glow_fix{ true };   // glowfix (28 Nov, lamp glows off their lamps): glow sprites placed from the game camera, drawn for the eye (saved, default on)
     std::atomic<bool>     m_gi_water{ true };   // giwater (28 Nov, black blinking on the water): the river bed's light grid tiles not judged hidden behind the water (saved, default on)
+    std::atomic<bool>     m_water_gi{ true };   // watergi (6 Dec, black blinking on the water): the water passes read a light grid with no empty cells (cmd watergi on|off, not saved, default on)
+    std::atomic<bool>     m_water_env{ true };  // waterenv (6 Dec, the water losing its sky reflection): the water passes read a steadied copy of the environment map (cmd waterenv on|off, not saved, default on)
     std::atomic<bool> m_cap_f6{ false };   // capf6 (14 Nov, black squares): F6 also starts the capture (not saved)
     // capturein (F11 Debug "Capture in 3 s", cmd capturein S): the F11 menu closes and the capture starts S seconds later
     // (steady-clock ns, 0 none). m_pd_snap: the capture's eye pictures are armed by the dump's own first frame (same pair as the layers).
@@ -5114,6 +5124,13 @@ private:
         glm::vec3          tip{ 0.0f };      // the straight rod's tip in the world (the rod mesh's last transform times rod_shape's tip)
         glm::vec3          rod_o{ 0.0f };    // the rod mesh's origin in the world
         glm::mat4          proj{ 1.0f };
+        glm::mat4          Om{ 1.0f };       // fishlinefind: the rod mesh's world transform (its axes for the line's near-end offset)
+        glm::mat3          game_rot{ 1.0f }; // fishlinefind: the game camera's rotation (q = game_rot (p - cam)), for the near end's spread in its axes
+        // fishlinefind round 3: the weapon controller at the weapon upload (ctrl_*), and at a world upload this frame's game camera and controller
+        // (now_*): the line's near end carried to this frame with the game camera, its drawn place moved with the controller since the weapon pass.
+        glm::mat3          ctrl_rot{ 1.0f }, now_rot{ 1.0f }, now_ctrl_rot{ 1.0f };
+        glm::vec3          ctrl_pos{ 0.0f }, now_cam{ 0.0f }, now_ctrl_pos{ 0.0f };
+        bool               ctrl_ok{ false }, now_ok{ false }, now_ctrl_ok{ false };
     };
     FlineCb            m_fline_cb[kFlameSlots]{};
     std::vector<float> m_fline_scratch{};
@@ -5136,9 +5153,10 @@ private:
     std::unordered_map<uint32_t, FishDrawSeen> m_fish_draws_seen{};
     int                m_fish_draws_lines{ 0 };
     void               fish_line_upload(const float* d, uint32_t size, int frame, const glm::mat3& eye_rot, const glm::vec3& eye_cam, const glm::vec3& cam,
-                                        const glm::mat3& w_full, const glm::vec3& w_off, const glm::mat4& proj);
+                                        const glm::mat3& w_full, const glm::vec3& w_off, const glm::mat4& proj, const glm::mat3& game_rot);
     bool               fish_line_cb_swap(ID3D11DeviceContext* ctx, UINT count, bool world);
-    void               fish_line_world_upload(const float* d, uint32_t size, int frame, const glm::mat3& view_rot, const glm::vec3& view_cam, const glm::mat4& proj);
+    void               fish_line_world_upload(const float* d, uint32_t size, int frame, const glm::mat3& view_rot, const glm::vec3& view_cam, const glm::mat4& proj,
+                                              const glm::mat3& game_rot, const glm::vec3& game_cam);
     // round 7: the line's world-pass cameras per game buffer, and the weapon pass's last move they take
     FlineCb            m_flinew_cb[kFlameSlots]{};
     ID3D11Buffer*      m_flinew_standin[kFlameSlots]{};
@@ -5150,8 +5168,119 @@ private:
     uint64_t                                     m_fline_by_ps{ 0 };
     struct FlinePsCount { UINT count{ 0 }; uint32_t n{ 0 }; float od_min{ 1e9f }, od_max{ 0.0f }; };
     std::vector<FlinePsCount>                    m_fline_ps_counts{};
-    bool                                         fish_line_draw(UINT count);
+    bool                                         fish_line_draw(UINT count, ID3D11DeviceContext* ctx);
     void               fish_draw_note(ID3D11DeviceContext* ctx, UINT count, bool swapped);
+    // fishlinefind (6 Dec; FarCry5Fishing.h, FarCry5Stereo.cpp after fish_draw_note): the line found by its geometry. Round 2 (6 Dec, the author's
+    // 10:46 log: round 1 took the terrain shader #FBD89F8D for the line during the first flick and sheared ground draws): the search runs only
+    // while the lure is out (a lure draw more than 1.5 m from the game's rod tip G in the last 10 frames, its origin B), and a hit is a draw
+    // reaching B (a vertex within 1 m) whose far end from B, N, lies within 3 m of G. A pixel shader is the line with hits in 3 different seconds
+    // and B moved 0.5 m, or hits in 5 different seconds; never during a cast or strike; terrain, tracer, particle and arm shaders and those
+    // drawn over 6 times a frame are never taken. Reads go to staging buffers at the draw, mapped a frame or more later (DO_NOT_WAIT), at most
+    // 4 per frame. The line's world-pass draws (same vertex buffer or index count as the last confirmed read) get the eye's camera sheared so
+    // its near end Gn sits on the drawn rod's tip D and its lure end F stays; a read every 6th frame must still reach B, two misses in a row,
+    // the lure in or the rod mesh not drawn for 30 frames let the line go (back to the search).
+    struct FlfCand
+    {
+        std::string            name;
+        std::string            out;          // why it is never taken (terrain, tracer, particle, arm, drawn over 6 times a frame)
+        struct Hit
+        {
+            int64_t   sec{ 0 };
+            glm::vec3 B{ 0.0f }, off_rod{ 0.0f }, off_cam{ 0.0f };   // the lure's origin; N - G in the rod's and in the game camera's axes
+            float     ng{ 0.0f }, width{ 0.0f };                    // |N - G|; the farthest vertex from the line B-N
+        };
+        std::vector<Hit>       hit_log;      // the hits of the last 60 s (up to 64)
+        int                    hits{ 0 }, misses{ 0 }, reads{ 0 }, decoded{ 0 }, cast_hits{ 0 };
+        bool                   was_line{ false };
+        float                  near_b{ 1e9f }, near_g{ 1e9f };
+        std::vector<UINT>      counts;       // index counts seen (up to 6)
+        int                    frame[2]{ -1, -1 }, frame_draws[2]{}, max_draws{ 0 };   // by pass (0 world, 1 weapon)
+        UINT                   count{ 0 }, stride{ 0 };
+        int                    topo{ 0 }, space{ 0 };   // space: 0 object matrix, 1 absolute world, 2 relative to the game camera
+        bool                   world{ false }, weapon{ false }, obj{ false }, classified{ false };
+        std::string            unread;       // why its reads were refused (an undecodable POSITION format, ...)
+        std::chrono::steady_clock::time_point blocked_until{};
+        int                    blocked_epoch{ -1 };
+    };
+    struct FlfRead
+    {
+        bool               busy{ false };
+        ID3D11Buffer*      st_ib{ nullptr };
+        ID3D11Buffer*      st_vb{ nullptr };
+        UINT               ib_bytes{ 0 }, vb_bytes{ 0 }, count{ 0 }, stride{ 0 }, pos_off{ 0 }, vb_slot{ 0 };
+        int                purpose{ 0 };   // 0 the search, 1 the line's confirmation (its two ends), 2 a weapon-pass line piece's ends (log)
+        ID3D11PixelShader* ps{ nullptr };
+        const void*        vb_key{ nullptr };   // the draw's vertex buffer (compared only, not held)
+        int                frame{ 0 }, topo{ 0 }, space{ -1 };
+        bool               world{ false }, obj{ false }, indexed{ false }, i32{ false }, casting{ false }, matching{ false }, lure_out{ false };
+        int                line_id{ 0 };   // the line known at the issue (m_flf_line_id)
+        glm::mat3          wrot{ 1.0f };   // round 3: the game camera the draw was made with (its world upload's), for the near end in its axes
+        glm::vec3          wcam{ 0.0f };
+        glm::vec3          pred{ 0.0f };   // round 3: where the shear took the line's near end to be at that draw
+        bool               pred_ok{ false };
+        DXGI_FORMAT        fmt{};
+        float              scale{ 0.0f };
+        glm::mat4          M{ 1.0f }, Om{ 1.0f };
+        glm::mat3          game_rot{ 1.0f };
+        glm::vec3          G{ 0.0f }, B{ 0.0f }, cam{ 0.0f };
+    };
+    // The census (once per cast, 5 s after the lure is first out, no line known): the shaders that drew geometry with no object matrix in the
+    // last second.
+    struct FlfCensus
+    {
+        std::string name, why;
+        bool        world{ false }, weapon{ false }, decodable{ false };
+        int         topo{ 0 }, frame{ -1 }, fd{ 0 }, max_fd{ 0 };
+        UINT        stride{ 0 }, cmin{ 0xffffffffu }, cmax{ 0 }, last{ 0 };
+        bool        changed{ false };
+        DXGI_FORMAT fmt{};
+    };
+    static constexpr int kFlfReads = 8;
+    static constexpr UINT kFlfVbMax = 256u * 1024u;
+    FlfRead            m_flf_reads[kFlfReads]{};
+    std::unordered_map<ID3D11PixelShader*, FlfCand>   m_flf_cand{};
+    std::unordered_map<ID3D11PixelShader*, FlfCensus> m_flf_census{};
+    ID3D11PixelShader* m_flf_ps{ nullptr };
+    std::string        m_flf_name;
+    int                m_flf_space{ 0 };
+    bool               m_flf_off_steady{ false };
+    glm::vec3          m_flf_off_rod{ 0.0f };
+    glm::vec3          m_flf_N{ 0.0f }, m_flf_F{ 0.0f }, m_flf_B{ 0.0f };
+    const void*        m_flf_vb_key{ nullptr };
+    UINT               m_flf_count_key{ 0 }, m_flf_vb_slot{ 0 };
+    int                m_flf_NF_frame{ -1000 }, m_flf_F_issue{ -1000 }, m_flf_B_frame{ -1000 }, m_flf_confirm_fail{ 0 }, m_flf_match_frame{ -1000 }, m_flf_line_id{ 0 };
+    int                m_flf_epoch{ 0 }, m_flf_frame{ -1 }, m_flf_reads_now{ 0 }, m_flf_line_now{ 0 }, m_flf_line_max{ 0 };
+    std::chrono::steady_clock::time_point m_flf_rearm_t{}, m_flf_log_t{}, m_flf_found_t{}, m_flf_piece_t{}, m_flf_lure_out_t{}, m_flf_lure_out_since{}, m_flf_census_t0{};
+    bool               m_flf_said_none{ false }, m_flf_census_done{ false };
+    uint64_t           m_flf_sheared{ 0 }, m_flf_slid{ 0 }, m_flf_nocam{ 0 }, m_flf_F_reads{ 0 }, m_flf_reads_n{ 0 }, m_flf_read_fail{ 0 }, m_flf_why[kFlWhyN]{};
+    uint64_t           m_flf_lag_n{ 0 }, m_flf_other{ 0 }, m_flf_confirm_ok{ 0 }, m_flf_confirm_miss{ 0 }, m_flf_other_miss{ 0 }, m_flf_stale{ 0 }, m_flf_sheared_all{ 0 };
+    float              m_flf_s_min{ 1e9f }, m_flf_s_max{ 0.0f }, m_flf_L_min{ 1e9f }, m_flf_L_max{ 0.0f };
+    double             m_flf_read_ms{ 0.0 };
+    bool               flf_object(ID3D11DeviceContext* ctx, glm::mat4& M);
+    bool               flf_object_origin(ID3D11DeviceContext* ctx, glm::vec3& o);
+    void               fish_line_find(ID3D11DeviceContext* ctx, UINT count, UINT start, INT base, bool weapon);
+    int                flf_issue(ID3D11DeviceContext* ctx, int purpose, UINT count, UINT start, INT base, bool weapon, bool indexed, bool has_obj, const glm::mat4& M);   // the slot, -1 none
+    bool               flf_position(ID3D11DeviceContext* ctx, LayoutElem& pe);   // the bound layout's POSITION (per vertex)
+    FlfCand&           flf_cand(ID3D11PixelShader* ps);                          // its record, classified at the first sight
+    void               flf_accept(FlfCand& c, const FlfRead& r, const glm::vec3& N, const glm::vec3& F, int space);
+    void               flf_poll(ID3D11DeviceContext* ctx);
+    void               flf_result(const FlfRead& r, const std::vector<glm::vec3>& raw);
+    bool               flf_shear_swap(ID3D11DeviceContext* ctx, int slot, const glm::vec3& S, const glm::vec3& D);
+    int                flf_world_slot();   // this draw's world camera copy (m_flinew_cb) this frame, -1 none
+    bool               flf_predict(const FlineCb& c, glm::vec3& S, glm::vec3& D);   // the line's near end S at this draw and where the drawn rod's tip D is
+    // round 3 (6 Dec, the author's 11:38 test: 'a bit wobbly', the line left the tip when the rod bent with a fish on; rod_bent_tip read 0.00 m of bend):
+    // the near end is the line's own (the last read's, in the game camera's axes), carried to each draw with the game camera; D is that point as the
+    // weapon pass draws it, moved with the controller since the pass; reads every 2nd frame; the lure gone (a fish) keeps the line on its own far end.
+    glm::vec3          m_flf_qN{ 0.0f };
+    int                m_flf_lure_in_frame{ -1000 }, m_flf_log_frame{ -1 };
+    bool               m_flf_gone_said{ false };
+    std::vector<float> m_flf_resid{};
+    float              m_flf_ng_min{ 1e9f }, m_flf_ng_max{ 0.0f }, m_flf_d_min{ 1e9f }, m_flf_d_max{ 0.0f };
+    uint64_t           m_flf_gone_n{ 0 }, m_flf_pred_n{ 0 }, m_flf_nopred{ 0 };
+    void               flf_lose(const char* why, bool reset);
+    void               flf_census_note(ID3D11DeviceContext* ctx, UINT count, bool weapon, const FlfCand& c);
+    void               flf_census_print();
+    void               flf_log();
     std::atomic<float> m_debug_yaw_amp{ 0.0f };     // flat test: simulated head yaw sweep (degrees)
     std::atomic<int>   m_debug_yaw_period{ 90 };    // frames per sweep
     std::atomic<float> m_debug_sway_pos{ 0.0f };    // test head sideways sway, metres

@@ -18,6 +18,7 @@
 #include "FarCry5/FarCry5BulletSpeed.h"
 #include "FarCry5/FarCry5FootPad.h"
 #include "FarCry5/FarCry5RoomScale.h"
+#include "FarCry5/FarCry5Grapple.h"
 #include <mutex>
 
 namespace ModSettings {
@@ -258,6 +259,23 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     if (!is_left_a_button_down) fb_x_wait = false;
     if (!left_trig_in) fb_lt_wait = false;
 
+    // grapplepad (FarCry5Grapple.h; author 6 Dec): hanging on the grapple's
+    // rope (the game's stance 3) the triggers are the game's RT / LT as pressed (its climb), the right stick's up / down climbs (never jump or
+    // crouch: crouch is the game's B, which let go of the rope), the left stick is the game's own (the swing; no D-pad, walk basis or roomscale
+    // push) and left X is B (let go), not the weapon wheel. Applied below where each of those is sent.
+    fc5::grapple::Out rope{};
+    {
+        fc5::grapple::In gin{};
+        gin.allowed = FarCry5Stereo::Get()->motion_enabled() && !FarCry5Stereo::Get()->flat_screen_on() && !FarCry5Stereo::Get()->in_any_vehicle() && !load_block;
+        gin.ltrig   = !load_block && is_action_active(m_action_trigger, left_joystick);
+        gin.rtrig   = !load_block && is_action_active(m_action_trigger, right_joystick);
+        const auto ra = axis_of(right_joystick);
+        gin.rsx     = ra.x;
+        gin.rsy     = ra.y;
+        gin.left_x  = !load_block && is_left_a_button_down;
+        rope        = fc5::grapple::poll(gin);
+    }
+
     // One button layout (the F11 Layout tab; the "A jump, B reload, X interact, Y switch weapon" choice was removed 24 Oct, author).
     // drivebuttons: right A is the throttle and left X the brake there (no change of seat, no B but the double press's handbrake).
     if (is_right_a_button_down && !btn_layout) {
@@ -267,7 +285,7 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     if ((is_left_a_button_down && !btn_layout && !foot_now) || btn.handbrake) {
         pXinputGamepad->wButtons |= XINPUT_GAMEPAD_B;
     }
-    if (foot_now && is_left_a_button_down && !fb_x_wait.load()) {   // footbuttons: the weapon wheel (crouch: the right stick down, stickjump)
+    if (foot_now && is_left_a_button_down && !fb_x_wait.load() && !rope.active) {   // grapplepad: on the rope left X lets go (B, below); footbuttons: the weapon wheel (crouch: the right stick down, stickjump)
         pXinputGamepad->wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
     }
 
@@ -381,7 +399,7 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     // when the weapon wheel was open only work with the old left grip to head. Have all dpad work with the new left grip"; his 14:27:35 log: the
     // wheel open, the left grip at the ear + right B for RB), + right B (RB: the throw) and + the menu button (the map). Not the flat screen's
     // toggle (+ left stick click is sprint with a trigger held): that stays the grip's.
-    const bool lt_mod            = foot_now && is_left_trigger_down && !fb_lt_wait.load() && !fish_ltrig;   // fishing: the left trigger reels
+    const bool lt_mod            = foot_now && is_left_trigger_down && !fb_lt_wait.load() && !fish_ltrig && !rope.active;   // fishing: the left trigger reels; grapplepad: climbs
     // reloadmanual (FarCry5Reload.cpp): right B and the throw's modifier (the left grip, or on foot the left trigger) go to the gestures too: a
     // quick B press with a listed weapon in hand drops its magazine and is not the pad's Y (gesture.y_off below).
     const auto gesture           = FarCry5Stereo::Get()->gesture_poll(lh ? is_left_grip_raw : is_right_grip_raw, lh ? is_right_grip_raw : is_left_grip_raw,
@@ -610,7 +628,7 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     }
     const bool menu_rt       = menu_tabs && is_right_grip_down;
     bool       menu_rb       = false;   // menutabs: RB sent from the right trigger this poll (not a throw: note_rb below)
-    const bool right_grip_lt = is_right_grip_down && FarCry5Stereo::Get()->grip_sends_lt() && !veh_left && !btn_layout && !menu_tabs;
+    const bool right_grip_lt = is_right_grip_down && FarCry5Stereo::Get()->grip_sends_lt() && !veh_left && !btn_layout && !menu_tabs && !rope.active;   // grapplepad: LT climbs
     // mortarview (FarCry5Mounted.cpp): on a mortar on foot either grip held is the pad's aim button, the game's mortar view.
     const bool mortar_lt = FarCry5Stereo::Get()->mortar_view_grip() && (is_left_grip_raw || is_right_grip_raw);
     if (right_grip_lt || left_grip_lt || menu_lt || mortar_lt || FarCry5Stereo::Get()->debug_lt() || FarCry5Stereo::Get()->scope_probe_lt()) {
@@ -905,6 +923,11 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     FarCry5Stereo::Get()->walk_left_stick(pXinputGamepad->sThumbLX, pXinputGamepad->sThumbLY);
     // roomscale (FarCry5RoomScale.cpp): the push that walks the body under the headset, added to a left stick the player has let go.
     fc5::roomscale::left_stick(pXinputGamepad->sThumbLX, pXinputGamepad->sThumbLY, load_block);
+    if (rope.active) {
+        // grapplepad: the rope's swing is the game's left stick Y: the stick as held (no walk basis turn, no roomscale push).
+        pXinputGamepad->sThumbLX = (int16_t)std::clamp(left_joystick_axis.x * 32767.0f, -32767.0f, 32767.0f);
+        pXinputGamepad->sThumbLY = (int16_t)std::clamp(left_joystick_axis.y * 32767.0f, -32767.0f, 32767.0f);
+    }
     // drive: the wheel's or handlebars' turn is the left stick's X, the stick's move the left stick (added to the thumbstick's).
     if (!load_block && (drive.steer_on || drive.stick_on)) {
         const float dx = drive.steer_on ? drive.steer : drive.sx, dy = drive.stick_on ? drive.sy : 0.0f;
@@ -973,7 +996,7 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
         const auto st      = FarCry5Stereo::Get();
         const bool lb_now  = (pXinputGamepad->wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
         const bool allowed = motion_view && !load_block && !in_vehicle && !st->in_any_vehicle() && !st->wheel_open() && !lb_now && !gesture.wheel && !dpad_mod && !st->mortar_view_now() &&
-                             !st->scope_stick_owned() && !st->popup_esc_now();
+                             !st->scope_stick_owned() && !st->popup_esc_now() && !rope.active;   // grapplepad: the stick climbs on the rope
         const auto sj = fc5::footpad::stick_poll(right_joystick_axis.x, right_joystick_axis.y, allowed);
         if (sj.a) pXinputGamepad->wButtons |= XINPUT_GAMEPAD_A;
         if (sj.b) pXinputGamepad->wButtons |= XINPUT_GAMEPAD_B;
@@ -985,8 +1008,9 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
         FarCry5Stereo::Get()->set_turn_input(0.0f);
     } else if (motion_view) {
         // Fire waits for the game camera to reach the barrel line (see FarCry5Stereo::motion_post_present).
-        FarCry5Stereo::Get()->set_trigger(!in_vehicle && pXinputGamepad->bRightTrigger > 128);
-        if (!in_vehicle) pXinputGamepad->bRightTrigger = FarCry5Stereo::Get()->fire_open() ? 255 : 0;
+        // grapplepad: on the rope the right trigger climbs (set below): no turn of the game's aim onto the barrel, no fire gate.
+        FarCry5Stereo::Get()->set_trigger(!in_vehicle && !rope.active && pXinputGamepad->bRightTrigger > 128);
+        if (!in_vehicle && !rope.active) pXinputGamepad->bRightTrigger = FarCry5Stereo::Get()->fire_open() ? 255 : 0;
         FarCry5Stereo::Get()->set_turn_input(FarCry5Stereo::Get()->mortar_view_now() ? 0.0f : float(pXinputGamepad->sThumbRX) / 32767.0f);   // mortarview: no turn
         // vehstick: piloting with head look the mouse no longer turns the aircraft: the right stick does (left / right only).
         bool veh_stick = FarCry5Stereo::Get()->vehicle_stick_pass();
@@ -1157,6 +1181,14 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
         }
     }
     if (btn.lt) pXinputGamepad->bLeftTrigger = 255;
+    if (rope.active) {
+        // grapplepad: on the rope the triggers (and the right stick's climb) are the game's RT / LT as they are, whatever the sling, the fire gate
+        // or the aim button said above; left X is B (let go); no weapon wheel (LB).
+        pXinputGamepad->bRightTrigger = rope.rt;
+        pXinputGamepad->bLeftTrigger  = rope.lt;
+        pXinputGamepad->wButtons &= ~XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (rope.b) pXinputGamepad->wButtons |= XINPUT_GAMEPAD_B;
+    }
     if (load_block) {
         // loadpopup: a swing's melee press is the player's too; the gesture's buttons and the wheel's LB stay, and the left stick's click (loadmove: sprint).
         pXinputGamepad->wButtons &= gesture.buttons | (gesture.wheel ? XINPUT_GAMEPAD_LEFT_SHOULDER : 0) | XINPUT_GAMEPAD_LEFT_THUMB;

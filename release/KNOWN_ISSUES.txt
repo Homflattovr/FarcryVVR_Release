@@ -1,4 +1,4 @@
-Far Cry 5 VR - 1.1.3 (nightly hotfix): known issues
+Far Cry 5 VR - 1.1.4 (nightly hotfix): known issues
 
 Things we already know about (no need to report them, unless they look worse than described):
 
@@ -10,10 +10,10 @@ Things we already know about (no need to report them, unless they look worse tha
 - The full body (F11 > Main > You see) is newer than the hands-only view: arms or legs can sometimes take an odd pose, mostly in vehicles and scripted scenes. It is on by default: F11 > Main > You see > Hands only turns it off.
 - Melee with the weapon in your hand is experimental (its hits are on by default).
 - Small culling flashes can still happen at the edges of the view.
-- Water: short black flickers on the water while turning, and far rivers that end in a straight line (that last one is the game's own).
+- Water: short black flickers on the water, or the water briefly losing the sky's reflection, while turning (1.1.4 has two fixes for these, not yet confirmed in the headset), and far rivers that end in a straight line (that last one is the game's own).
 - With frame generation, menus can blink black.
 - AFW is experimental, with visible artifacts: Stereo is the recommended mode.
-- 1.1.3 is a nightly build: most of what is new since 1.0.6 (fishing, pistols in two hands, the OFXR menu, the lamp and water fixes) has not been tried in the headset yet. Fishing: the line is not always drawn in the right place.
+- 1.1.4 is a nightly build: most of what is new since 1.0.6 (fishing, the grappling hook controls, pistols in two hands, the OFXR menu, the lamp and water fixes) has not been tried in the headset yet. Fishing: the line now starts at the rod tip, but it can still wobble a little, and with a fish on and the rod bent it may not start exactly at the tip (1.1.4 has a fix for both, not yet tried in the headset).
 - Radeon (AMD) cards: the fix for the crash on the second and later starts (a driver timeout about a second into play) is not yet tried on an AMD card. It applies only on AMD and other non-NVIDIA cards.
 
 When something looks wrong, please send: what you did, Stereo or AFW, a short video if you can, and the file fc5vr_log.txt from the game's bin folder (right after closing the game).
