@@ -1,5 +1,7 @@
 #define NOMINMAX
+#include "FarCry5DesktopInput.h"
 
+#include "FarCry5OfxrControl.h"
 #include <algorithm>
 #include <string_view>
 #include "math/Math.hpp"
@@ -373,6 +375,14 @@ std::optional<std::string> VR::initialize_openxr() {
                 ext_props.resize(ext_count, XrExtensionProperties{XR_TYPE_EXTENSION_PROPERTIES});
                 xrEnumerateInstanceExtensionProperties(nullptr, ext_count, &ext_count, ext_props.data());
             }
+            // [FCVVR-ENHANCED] Extension availability alone does not establish wear.
+            for (const auto& ext : ext_props) {
+                if (std::string_view(ext.extensionName) == fc5::desktop::presence_extension) {
+                    extensions.push_back(fc5::desktop::presence_extension);
+                    m_openxr->enabled_extensions.insert(fc5::desktop::presence_extension);
+                    break;
+                }
+            }
             const bool has_refresh_rate = std::any_of(ext_props.begin(), ext_props.end(), [](const XrExtensionProperties& p) {
                 return std::string_view{p.extensionName} == XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
             });
@@ -523,7 +533,15 @@ std::optional<std::string> VR::initialize_openxr() {
     spdlog::info("[VR] Getting OpenXR system properties");
 
     XrSystemProperties system_properties{XR_TYPE_SYSTEM_PROPERTIES};
+    // [FCVVR-ENHANCED] Verify system support before accepting presence events.
+    fc5::desktop::PresenceProperties presence{};
+    if (m_openxr->enabled_extensions.contains(fc5::desktop::presence_extension))
+        system_properties.next = &presence;
     result = xrGetSystemProperties(m_openxr->instance, m_openxr->system, &system_properties);
+    fc5::desktop::xr_reset(result == XR_SUCCESS && presence.supported == XR_TRUE);
+    XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
+    if (xrGetInstanceProperties(m_openxr->instance, &runtime) == XR_SUCCESS)
+        fc5::ofxr::runtime_name(runtime.runtimeName);
 
     if (result != XR_SUCCESS) {
         m_openxr->error = "Could not get system properties: " + m_openxr->get_result_string(result);

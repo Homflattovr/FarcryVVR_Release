@@ -1,3 +1,4 @@
+#include "FarCry5DesktopInput.h"
 #include "FarCry5Scope.h"
 #include "FarCry5Quad.h"
 #include "FarCry5Stereo.h"
@@ -1264,6 +1265,8 @@ namespace
     {
         INPUT in{};
         in.type       = INPUT_MOUSE;
+        if (down && !fc5::desktop::mouse_aim()) return; // [FCVVR-ENHANCED]
+        in.mi.dwExtraInfo = fc5::desktop::synthetic_mouse;
         in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
         SendInput(1, &in, sizeof(INPUT));
     }

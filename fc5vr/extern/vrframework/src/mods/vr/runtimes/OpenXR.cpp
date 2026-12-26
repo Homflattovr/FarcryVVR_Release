@@ -1,3 +1,5 @@
+#include "FarCry5DesktopInput.h"
+#include "FarCry5OfxrControl.h"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -16,6 +18,7 @@
 #include "Fc5Boot.hpp"
 
 #include "OpenXR.hpp"
+#include "OpenXRSubmission.hpp"
 #include "mods/VR.hpp"
 
 using namespace nlohmann;
@@ -128,6 +131,19 @@ VRRuntime::Error OpenXR::synchronize_frame(int frame) {
     s_fc5_last_wait_return = std::chrono::steady_clock::now();
 
     this->end_profile("xrWaitFrame");
+    // [FCVVR-ENHANCED] Never infer panel Hz from OFXR's paced wait period.
+    fc5::desktop::xr_render(result == XR_SUCCESS && pipeline_state.frame_state.shouldRender == XR_TRUE);
+    static thread_local ULONGLONG next_rate{};
+    if (result == XR_SUCCESS && GetTickCount64() >= next_rate) {
+        next_rate = GetTickCount64() + 1000;
+        PFN_xrGetDisplayRefreshRateFB get_rate{};
+        float hz{};
+        if (enabled_extensions.contains(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) &&
+            xrGetInstanceProcAddr(instance, "xrGetDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&get_rate)) == XR_SUCCESS &&
+            get_rate && get_rate(session, &hz) == XR_SUCCESS)
+            fc5::ofxr::refresh_rate(hz);
+        else fc5::ofxr::refresh_rate(0);
+    }
 
     if (result != XR_SUCCESS) {
         spdlog::error("[VR] xrWaitFrame failed: {}", this->get_result_string(result));
@@ -624,9 +640,15 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
             callback(&edb);
         }
 
+        // [FCVVR-ENHANCED] Event layout also works with the pinned older SDK.
+        if (int(bh->type) == fc5::desktop::presence_changed) {
+            const auto* wear = reinterpret_cast<const fc5::desktop::PresenceEvent*>(&edb);
+            if (wear->session == session) fc5::desktop::xr_presence(wear->present == XR_TRUE);
+        }
         if (bh->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const auto ev = (XrEventDataSessionStateChanged*)&edb;
             this->session_state = ev->state;
+            if (ev->session == session) fc5::desktop::xr_focus(ev->state == XR_SESSION_STATE_FOCUSED); // [FCVVR-ENHANCED]
 
             spdlog::info("VR: XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {}", ev->state);
             spdlog::default_logger()->flush();   // fc5vr: a quit often follows a focus change; the buffered log keeps its last second
@@ -901,10 +923,14 @@ void OpenXR::destroy() {
     std::scoped_lock _{sync_mtx};
 
     if (this->session != nullptr) {
-        if (this->session_ready) {
+        // Forced teardown can destroy a session directly. xrEndSession is
+        // legal only after STOPPING, even when the session is running.
+        if (this->session_ready && this->session_state == XR_SESSION_STATE_STOPPING) {
             xrEndSession(this->session);
         }
 
+        fc5::desktop::xr_reset(false);
+        fc5::ofxr::refresh_rate(0);
         xrDestroySession(this->session);
     }
 
@@ -1938,8 +1964,10 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     const bool menu_proj = this->fc5_menu_proj_ready;
     this->fc5_menu_proj_ready = false;
     if (current_pipeline->frame_state.shouldRender == XR_TRUE) {
-        projection_layer_views.resize(current_pipeline->stage_views.size(), {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
-        if (!flat || keep_projection || menu_proj) {
+        // An incomplete pair cannot index both eyes or form a PRIMARY_STEREO layer.
+        if ((!flat || keep_projection || menu_proj) && stage_space &&
+            fc5::submission::stereo(current_pipeline->stage_views.size())) {
+            projection_layer_views.resize(current_pipeline->stage_views.size(), {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
             for (auto i = 0; i < projection_layer_views.size(); ++i) {
                 const auto& swapchain = this->swapchains[this->eye_swapchain((uint32_t)i)];
                 int         actual_frame = i == 0 ? l_frame : r_frame;
@@ -2053,13 +2081,22 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                     projection_layer_views[i].subImage.imageRect.extent = {(int32_t)swapchain.width, (int32_t)swapchain.height};
                 }
             }
+            // Validate after the last override (including the menu) and before
+            // caching a backdrop. Never submit only one eye of a stereo pair.
+            bool valid_projection = true;
+            for (size_t i = 0; i < projection_layer_views.size(); ++i) {
+                auto& view = projection_layer_views[i];
+                const auto& sc = swapchains[eye_swapchain((uint32_t)i)];
+                if (!fc5::submission::valid_image(view.subImage, sc) || !fc5::submission::prepare_pose(view.pose))
+                    valid_projection = false;
+            }
             // Menus in VR: the pose, field and rectangle each kept play image went to the headset with (D3D11Component fc5_backdrop_keep).
             if (!menu_proj && !flat) {
                 for (size_t i = 0; i < projection_layer_views.size() && i < 2; ++i) {
                     if (!this->fc5_backdrop_pending[i]) continue;
                     const auto& v  = projection_layer_views[i];
                     const auto& sc = this->swapchains[this->eye_swapchain((uint32_t)i)];
-                    if (sc.width > 0 && sc.height > 0 && v.fov.angleRight > v.fov.angleLeft && v.fov.angleUp > v.fov.angleDown) {
+                    if (valid_projection && sc.width > 0 && sc.height > 0 && v.fov.angleRight > v.fov.angleLeft && v.fov.angleUp > v.fov.angleDown) {
                         this->fc5_backdrop_pose[i]    = v.pose;
                         this->fc5_backdrop_fov[i]     = v.fov;
                         this->fc5_backdrop_rect[i][0] = (float)v.subImage.imageRect.offset.x / (float)sc.width;
@@ -2074,7 +2111,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             layer.space = this->stage_space;
             layer.viewCount = (uint32_t)projection_layer_views.size();
             layer.views = projection_layer_views.data();
-            layers.push_back((XrCompositionLayerBaseHeader*)&layer);
+            if (valid_projection) layers.push_back((XrCompositionLayerBaseHeader*)&layer);
 
         }
         if (flat && !menu_proj) {
@@ -2104,15 +2141,20 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                 }
 
                 // Set size (2m wide, maintain aspect ratio; Far Cry 5 menuminview, VR.hpp: wider when too small a share of the view)
+                if (swapchain.width <= 0 || swapchain.height <= 0) continue;
                 float aspect_ratio = (float)swapchain.width / (float)swapchain.height;
                 const float quad_w = std::max(2.0f, VR::fc5_menu_min_size(current_pipeline->stage_views, m_flat_screen_distance, false));
                 l_quad_layers[i].size = {quad_w, quad_w / aspect_ratio};
 
-                layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&l_quad_layers[i]));
+                if (fc5::submission::prepare_quad(l_quad_layers[i], swapchains))
+                    layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&l_quad_layers[i]));
             }
         }
-        for(auto layer : quad_layers) {
-            layers.push_back(layer);
+        for (auto* extra : quad_layers) {
+            if (!extra) continue;
+            if (extra->type == XR_TYPE_COMPOSITION_LAYER_QUAD &&
+                !fc5::submission::prepare_quad(*reinterpret_cast<XrCompositionLayerQuad*>(extra), swapchains)) continue;
+            layers.push_back(extra);
         }
     }
 

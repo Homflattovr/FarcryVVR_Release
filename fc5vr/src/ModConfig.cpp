@@ -1,3 +1,4 @@
+#include "FarCry5/FarCry5DesktopInput.h"  // [FCVVR-ENHANCED]
 #include "ModConfig.h"
 #include "Mods.hpp"
 #include <mods/VR.hpp>
@@ -496,7 +497,7 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     }
 
 
-    if(!Framework::s_fc5_test_mode.load() && ((is_left_joystick_click_down && is_left_grip_down) || (GetAsyncKeyState(VK_F12) & 1))) {
+    if(!Framework::s_fc5_test_mode.load() && ((is_left_joystick_click_down && is_left_grip_down) || ((GetAsyncKeyState(VK_F12) & 1) && fc5::desktop::keyboard()))) {
         static std::chrono::steady_clock::time_point m_last_grip_click = std::chrono::steady_clock::now();
         if(std::chrono::steady_clock::now() - m_last_grip_click > std::chrono::milliseconds(500)) {
             m_last_grip_click                           = std::chrono::steady_clock::now();

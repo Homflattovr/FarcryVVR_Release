@@ -1,3 +1,4 @@
+#include "FarCry5VodkaStyle.h"
 // fishing (see FarCry5Fishing.h; author 27 Nov 2026): the game's fishing rod with motion controls. The reel (pad LT) from the left trigger or a
 // cranking hand, the cast (pad RT) from a flick of the rod, and the aim loop's fight state (FarCry5Stereo::motion_post_present).
 #include "FarCry5Fishing.h"
@@ -478,66 +479,66 @@ bool command(const std::string& cmd, const std::string& arg, float fv, std::istr
 void draw_menu(std::string& cmds, const std::function<void(const char*)>& hint)
 {
     bool f = g_on.load();
-    if (ImGui::Checkbox("Fishing rod: motion fishing##fishing", &f)) cmds += f ? "fishing on\n" : "fishing off\n";
+    if (fc5::vodka::toggle("Fishing rod: motion fishing##fishing", &f)) cmds += f ? "fishing on\n" : "fishing off\n";
     hint("With a fishing rod in your hand: flick the rod back then forward to cast (or hold and let go of the right trigger), hold the left trigger or turn "
          "circles with your left hand near the rod to reel, flick the rod up to set the hook, and point the rod away from the fish to tire it.");
     if (!f) return;
     ImGui::Indent();
     bool rt = g_reel_trig.load();
-    if (ImGui::Checkbox("Left trigger reels##fishreeltrigger", &rt)) cmds += rt ? "fishreeltrigger on\n" : "fishreeltrigger off\n";
+    if (fc5::vodka::toggle("Left trigger reels##fishreeltrigger", &rt)) cmds += rt ? "fishreeltrigger on\n" : "fishreeltrigger off\n";
     bool cr = g_crank.load();
-    if (ImGui::Checkbox("Turning the left hand near the rod reels##fishcrank", &cr)) cmds += cr ? "fishcrank on\n" : "fishcrank off\n";
+    if (fc5::vodka::toggle("Turning the left hand near the rod reels##fishcrank", &cr)) cmds += cr ? "fishcrank on\n" : "fishcrank off\n";
     bool ca = g_cast.load();
-    if (ImGui::Checkbox("Flick the rod to cast##fishcast", &ca)) cmds += ca ? "fishcast on\n" : "fishcast off\n";
+    if (fc5::vodka::toggle("Flick the rod to cast##fishcast", &ca)) cmds += ca ? "fishcast on\n" : "fishcast off\n";
     bool fi = g_fight.load();
-    if (ImGui::Checkbox("Point the rod to fight the fish##fishfight", &fi)) cmds += fi ? "fishfight on\n" : "fishfight off\n";
+    if (fc5::vodka::toggle("Point the rod to fight the fish##fishfight", &fi)) cmds += fi ? "fishfight on\n" : "fishfight off\n";
     hint("Off: the right stick is not sent while a fish is on; the mouse aim keeps trying to turn the game camera onto the rod.");
     if (fi) {
         bool mg = g_move_glyph.load();
         ImGui::Indent();
-        if (ImGui::Checkbox("The fight's prompt shows a controller to move around##fishmoveglyph", &mg))
+        if (fc5::vodka::toggle("The fight's prompt shows a controller to move around##fishmoveglyph", &mg))
             cmds += mg ? "fishmoveglyph on\n" : "fishmoveglyph off\n";
         hint("Off: the prompt shows the game's right stick (the mod sends that stick from where the rod points).");
         ImGui::Unindent();
     }
     bool calm = g_aim_calm.load();
-    if (ImGui::Checkbox("Calmer rod: small hand moves do not move the game's rod##fishaimcalm", &calm)) cmds += calm ? "fishaimcalm on\n" : "fishaimcalm off\n";
+    if (fc5::vodka::toggle("Calmer rod: small hand moves do not move the game's rod##fishaimcalm", &calm)) cmds += calm ? "fishaimcalm on\n" : "fishaimcalm off\n";
     hint("On: the game follows the rod smoothly, ignores moves under the dead zone below, and turns at most a little per frame. Off: as before 28 Nov.");
     if (calm) {
         ImGui::Indent();
         float hold = g_aim_hold.load();
-        if (ImGui::SliderFloat("Dead zone (deg)##fishaimhold", &hold, 0.0f, 6.0f, "%.1f")) cmds += fmt::format("fishaimhold {:.1f}\n", hold);
+        if (fc5::vodka::slider("Dead zone (deg)##fishaimhold", &hold, 0.0f, 6.0f, "%.1f")) cmds += fmt::format("fishaimhold {:.1f}\n", hold);
         int sm = g_aim_smooth_ms.load();
-        if (ImGui::SliderInt("Smoothing (ms)##fishaimsmooth", &sm, 0, 500)) cmds += fmt::format("fishaimsmooth {}\n", sm);
+        if (fc5::vodka::slider("Smoothing (ms)##fishaimsmooth", &sm, 0, 500, "%d")) cmds += fmt::format("fishaimsmooth {}\n", sm);
         float mx = g_aim_max.load();
-        if (ImGui::SliderFloat("Fastest turn (deg per frame)##fishaimmax", &mx, 0.5f, 10.0f, "%.1f")) cmds += fmt::format("fishaimmax {:.1f}\n", mx);
+        if (fc5::vodka::slider("Fastest turn (deg per frame)##fishaimmax", &mx, 0.5f, 10.0f, "%.1f")) cmds += fmt::format("fishaimmax {:.1f}\n", mx);
         ImGui::Unindent();
     }
     bool rh = g_rod_hold.load();
-    if (ImGui::Checkbox("Rod lies along your controller, handle in your hand##fishrodhold", &rh)) cmds += rh ? "fishrodhold on\n" : "fishrodhold off\n";
+    if (fc5::vodka::toggle("Rod lies along your controller, handle in your hand##fishrodhold", &rh)) cmds += rh ? "fishrodhold on\n" : "fishrodhold off\n";
     hint("On: the rod points where your controller points, a little raised, its handle in your hand; the left hand never grabs it. Off: held as any other weapon.");
     if (rh) {
         ImGui::Indent();
         float pr = g_rod_pitch.load();
-        if (ImGui::SliderFloat("Rod raised above the controller (deg)##fishrodpitch", &pr, -30.0f, 60.0f, "%.0f")) cmds += fmt::format("fishrodpitch {:.0f}\n", pr);
+        if (fc5::vodka::slider("Rod raised above the controller (deg)##fishrodpitch", &pr, -30.0f, 60.0f, "%.0f")) cmds += fmt::format("fishrodpitch {:.0f}\n", pr);
         ImGui::Unindent();
     }
     bool lf = g_line_fix.load();
-    if (ImGui::Checkbox("Cast line from the rod's tip into the world##fishlinefix", &lf)) cmds += lf ? "fishlinefix on\n" : "fishlinefix off\n";
+    if (fc5::vodka::toggle("Cast line from the rod's tip into the world##fishlinefix", &lf)) cmds += lf ? "fishlinefix on\n" : "fishlinefix off\n";
     hint("On: the cast line leaves the tip of the rod in your hand and stays where the game put it in the world. Off: it moves with the rod in your hand.");
     if (lf) {
         ImGui::Indent();
         bool la = g_line_anchor.load();
-        if (ImGui::Checkbox("Start the line where the game ties it to the rod##fishlineanchor", &la)) cmds += la ? "fishlineanchor on\n" : "fishlineanchor off\n";
+        if (fc5::vodka::toggle("Start the line where the game ties it to the rod##fishlineanchor", &la)) cmds += la ? "fishlineanchor on\n" : "fishlineanchor off\n";
         hint("On: the line's start follows the game's own tie point on the rod (the rod bends). Off: the tip of the straight rod.");
         ImGui::Unindent();
     }
     bool lfd = g_line_find.load();
-    if (ImGui::Checkbox("Find the game's fishing line and tie it to the rod you hold##fishlinefind", &lfd)) cmds += lfd ? "fishlinefind on\n" : "fishlinefind off\n";
+    if (fc5::vodka::toggle("Find the game's fishing line and tie it to the rod you hold##fishlinefind", &lfd)) cmds += lfd ? "fishlinefind on\n" : "fishlinefind off\n";
     hint("On: the mod finds the line by its shape (it runs from the game's rod tip), starts it at the tip of the rod in your hand and keeps its "
          "far end at the lure on the water; the lure stays where the game throws it. Off: the lure is moved to the rod's tip in the world as before.");
     bool cam = g_cast_aim.load();
-    if (ImGui::Checkbox("Cast where the rod points##fishcastaim", &cam)) cmds += cam ? "fishcastaim on\n" : "fishcastaim off\n";
+    if (fc5::vodka::toggle("Cast where the rod points##fishcastaim", &cam)) cmds += cam ? "fishcastaim on\n" : "fishcastaim off\n";
     hint("On: when you cast, the game's aim is taken at once to where the rod pointed just before the cast, so the line flies that way. Off: the line goes "
          "where the game's view is turned (it follows the rod slowly with the calmer rod).");
     ImGui::Unindent();

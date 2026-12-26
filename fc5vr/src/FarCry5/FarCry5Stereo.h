@@ -2396,7 +2396,7 @@ public:
         return type == 0 || type == 1 || type == 3;
     }
     float stick_y() const { return m_stick_y.load(); }
-    bool fire_open() const { return m_fire_open; }
+    bool fire_open() const { return m_fire_open.load(); }
 
 private:
     bool update_motion(int frame, const glm::mat3& game_rot, const glm::vec3& cam);
@@ -3246,7 +3246,8 @@ private:
     std::atomic<int>   m_stick_retry_s{ 10 };   // cmd aimstickretry N (tester 28 Oct): the fallback tries the mouse again after N s with the trigger up (0 = never)
     std::atomic<int>   m_fire_wait_max_ms{ 250 };   // cmd firewaitmax N (tester 28 Oct): a held trigger goes through after N ms even off the gate, aim error under 5 deg (0 = never)
     std::atomic<bool>  m_mouse_drop{ false };   // cmd mousedrop (test): the aim loop's mouse moves are dropped, as when the game ignores the mouse
-    bool               m_fire_open{ false }, m_trigger_was{ false }, m_mouse_fire_down{ false };
+    std::atomic<bool>  m_fire_open{ false };   // consumed by the virtual pad poll
+    bool               m_trigger_was{ false }, m_mouse_fire_down{ false };
     std::chrono::steady_clock::time_point m_trigger_since{};
     std::atomic<float> m_dbg_ctrl[3]{ 0.15f, -0.25f, -0.35f };   // flat test: the simulated controller (reference space, m)
     std::atomic<float> m_dbg_ctrl_yaw{ 0.0f }, m_dbg_ctrl_pitch{ 0.0f };

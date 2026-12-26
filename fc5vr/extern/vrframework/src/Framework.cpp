@@ -1,3 +1,4 @@
+#include "FarCry5DesktopInput.h"  // [FCVVR-ENHANCED]
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -44,6 +45,7 @@ extern "C" {
 #include "mods/VRConfig.hpp"
 //#include "mods/IntegrityCheckBypass.hpp"
 #include "Framework.hpp"
+#include "WindowShutdown.hpp"
 
 namespace fs = std::filesystem;
 using namespace std::literals;
@@ -51,11 +53,12 @@ using namespace std::literals;
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 std::unique_ptr<Framework> g_framework{};
+extern std::recursive_mutex g_proc_mutex; // WindowsMessageHook.cpp, also held by window_proc
 
 void Framework::hook_monitor() {
     std::scoped_lock _{ m_hook_monitor_mutex };
 
-    if (g_framework == nullptr) {
+    if (g_framework == nullptr || m_terminating || (m_wnd && !fc5::shutdown::monitor(m_wnd))) {
         return;
     }
 
@@ -103,7 +106,9 @@ void Framework::hook_monitor() {
             m_has_last_chance = true;
         }
 
-        if (m_initialized && m_wnd != 0 && now - m_last_message_time > std::chrono::seconds(5)) {
+        if (m_initialized && fc5::shutdown::monitor(m_wnd) && now - m_last_message_time > std::chrono::seconds(5)) {
+            std::unique_lock proc_lock{g_proc_mutex, std::try_to_lock};
+            if (!proc_lock || m_terminating || !fc5::shutdown::monitor(m_wnd)) return;
             if (m_windows_message_hook != nullptr && m_windows_message_hook->is_hook_intact()) {
                 spdlog::info("Windows message hook is still intact, ignoring...");
                 m_last_message_time = now;
@@ -120,7 +125,7 @@ void Framework::hook_monitor() {
 
                 m_hook_test_calls = WindowsMessageHook::calls();
 
-                if (proc != nullptr) {
+                if (proc != nullptr && !m_terminating && fc5::shutdown::monitor(m_wnd)) {
                     const auto ret = CallWindowProc(proc, m_wnd, WM_NULL, 0, 0);
 
                     spdlog::info("Hook test message sent");
@@ -141,6 +146,7 @@ void Framework::hook_monitor() {
 
                 // if we don't get a message for 5 seconds, assume the hook is broken
                 //m_initialized = false; // causes the hook to be re-initialized next frame
+                if (m_terminating || !fc5::shutdown::monitor(m_wnd)) return;
                 m_message_hook_requested = true;
                 m_last_message_time = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 m_last_present_time = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -368,6 +374,7 @@ Framework::~Framework() {
     spdlog::info("VR shutting down...");
 
     m_terminating = true;
+    fc5::shutdown::track(nullptr);
     m_d3d_monitor_thread->request_stop();
     if (m_d3d_monitor_thread->joinable()) {
         m_d3d_monitor_thread->join();
@@ -629,7 +636,6 @@ void Framework::on_frame_d3d12() {
 #ifdef HOOK_XINPUT
         initialize_xinput_hook();
 #endif
-        // initialize_dinput_hook();
     }
 
     auto device = m_d3d12_hook->get_device();
@@ -813,31 +819,6 @@ void Framework::on_reset() {
     m_initialized = false;
 }
 
-void Framework::patch_set_cursor_pos() {
-    std::scoped_lock _{ m_patch_mtx };
-
-    if (m_set_cursor_pos_patch.get() == nullptr) {
-        // Make SetCursorPos ret early
-        const auto set_cursor_pos_addr = (uintptr_t)GetProcAddress(GetModuleHandleA("user32.dll"), "SetCursorPos");
-
-        if (set_cursor_pos_addr != 0) {
-            spdlog::info("Patching SetCursorPos");
-            m_set_cursor_pos_patch = Patch::create(set_cursor_pos_addr, {0xC3});
-        }
-    }
-}
-
-void Framework::remove_set_cursor_pos_patch() {
-    std::scoped_lock _{ m_patch_mtx };
-
-    if (m_set_cursor_pos_patch.get() != nullptr) {
-        spdlog::info("Removing SetCursorPos patch");
-    }
-
-    m_set_cursor_pos_patch.reset();
-}
-
-
 void Framework::on_screen_to_client(auto result, auto wnd, auto point) {
     static auto vr = VR::get();
 
@@ -908,6 +889,10 @@ void Framework::on_adjust_window_rect(auto result, auto wnd, auto rect, auto men
 
 
 bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_param) {
+    if (fc5::shutdown::passthrough(message, w_param)) {
+        if (wnd == m_wnd && !m_terminating) fc5::shutdown::observe(wnd, message, m_logger);
+        return true;
+    }
     m_last_message_time = std::chrono::steady_clock::now();
 
     if (!m_initialized) {
@@ -915,29 +900,28 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
     }
 
     bool is_mouse_moving{false};
+    unsigned button{};
+    bool button_up{};
     switch (message) {
-    case WM_LBUTTONDOWN:
-        m_last_keys[VK_LBUTTON] = true;
-        break;
-    case WM_LBUTTONUP:
-        m_last_keys[VK_LBUTTON] = false;
-        break;
-    case WM_RBUTTONDOWN:
-        m_last_keys[VK_RBUTTON] = true;
-        break;
-    case WM_RBUTTONUP:
-        m_last_keys[VK_RBUTTON] = false;
-        break;
-    case WM_MBUTTONDOWN:
-        m_last_keys[VK_MBUTTON] = true;
-        break;
-    case WM_MBUTTONUP:
-        m_last_keys[VK_MBUTTON] = false;
-        break;
+    case WM_LBUTTONUP: button_up = true; [[fallthrough]];
+    case WM_LBUTTONDOWN: m_last_keys[VK_LBUTTON] = !button_up; [[fallthrough]];
+    case WM_LBUTTONDBLCLK: button = MK_LBUTTON; break;
+    case WM_RBUTTONUP: button_up = true; [[fallthrough]];
+    case WM_RBUTTONDOWN: m_last_keys[VK_RBUTTON] = !button_up; [[fallthrough]];
+    case WM_RBUTTONDBLCLK: button = MK_RBUTTON; break;
+    case WM_MBUTTONUP: button_up = true; [[fallthrough]];
+    case WM_MBUTTONDOWN: m_last_keys[VK_MBUTTON] = !button_up; [[fallthrough]];
+    case WM_MBUTTONDBLCLK: button = MK_MBUTTON; break;
+    case WM_XBUTTONUP: button_up = true; [[fallthrough]];
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: button = HIWORD(w_param) == XBUTTON1 ? MK_XBUTTON1 : MK_XBUTTON2; break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         const auto menu_key = VRConfig::get()->get_menu_key()->value();
 
+        // [FCVVR-ENHANCED] Preserve F11 and its key-binding editor. Ignore
+        // released desktop presses before they can become framework hotkeys.
+        if (w_param >= m_last_keys.size() || GetForegroundWindow() != wnd ||
+            (!m_draw_ui && w_param != menu_key && !fc5::desktop::keyboard())) return false;
         if (w_param == menu_key && !m_last_keys[w_param] && !s_fc5_test_mode.load()) {
             std::lock_guard _{m_input_mutex};
             set_draw_ui(!m_draw_ui);
@@ -949,7 +933,7 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
     }
     case WM_KEYUP:
     case WM_SYSKEYUP:
-        m_last_keys[w_param] = false;
+        if (w_param < m_last_keys.size()) m_last_keys[w_param] = false;
         break;
     case WM_KILLFOCUS:
         std::fill(std::begin(m_last_keys), std::end(m_last_keys), false);
@@ -960,12 +944,10 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
             uint32_t size = sizeof(RAWINPUT);
             RAWINPUT raw{};
 
-            // obtain size
-            GetRawInputData((HRAWINPUT)l_param, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
-
+            // [FCVVR-ENHANCED] Keep the actual stack buffer capacity even for larger HID packets.
             auto result = GetRawInputData((HRAWINPUT)l_param, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER));
 
-            if (raw.header.dwType == RIM_TYPEMOUSE) {
+            if (result != UINT(-1) && raw.header.dwType == RIM_TYPEMOUSE && (m_draw_ui || fc5::desktop::keyboard())) {
                 m_accumulated_mouse_delta[0] += (float)raw.data.mouse.lLastX;
                 m_accumulated_mouse_delta[1] += (float)raw.data.mouse.lLastY;
 
@@ -992,7 +974,19 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
         break;
     }
 
-    ImGui_ImplWin32_WndProcHandler(wnd, message, w_param, l_param);
+    // The Win32 backend calls SetCapture/ReleaseCapture even for hidden UI.
+    // Pair each release with a down delivered to F11, including across close.
+    bool forward_to_imgui = true;
+    if (button) {
+        forward_to_imgui = button_up ? (m_imgui_mouse_buttons & button) != 0 : m_draw_ui;
+        if (button_up) m_imgui_mouse_buttons &= ~button;
+        else if (forward_to_imgui) m_imgui_mouse_buttons |= button;
+    }
+    if (forward_to_imgui) ImGui_ImplWin32_WndProcHandler(wnd, message, w_param, l_param);
+    // [FCVVR-ENHANCED] F11 sees input first. Releases bypass UI capture.
+    const auto route = fc5::desktop::message(wnd, message, w_param, l_param, m_draw_ui);
+    if (route == fc5::desktop::Route::Block) return false;
+    if (route == fc5::desktop::Route::Release) return true;
 
     {
         // If the user is interacting with the UI we block the message from going to the game.
@@ -1187,16 +1181,35 @@ void Framework::update_fonts() {
     // replace '?' to most flag in WorldObjectsViewer
     ImFontConfig custom_icons{};
     custom_icons.FontDataOwnedByAtlas = false;
-    ImFont* fsload = (INVALID_FILE_ATTRIBUTES != ::GetFileAttributesA("vr_pictographic.mode"))
-        ? fonts->AddFontFromMemoryTTF((void*)af_baidu_ptr, af_baidu_size, (float)m_font_size, &custom_icons, fonts->GetGlyphRangesChineseFull())
-        : fonts->AddFontFromMemoryCompressedTTF(RobotoMedium_compressed_data, RobotoMedium_compressed_size, (float)m_font_size);
+    const bool pictographic = INVALID_FILE_ATTRIBUTES != ::GetFileAttributesA("vr_pictographic.mode");
+    const float size = pictographic ? (float)m_font_size : 38.0f;
+    ImFontConfig ui_font{};
+    ui_font.Flags |= ImFontFlags_NoLoadError;
+    ui_font.OversampleH = 3;
+    ui_font.OversampleV = 2;
+    ImFont* fsload = nullptr;
+    if (pictographic) {
+        fsload = fonts->AddFontFromMemoryTTF((void*)af_baidu_ptr, af_baidu_size, size, &custom_icons, fonts->GetGlyphRangesChineseFull());
+    } else {
+        constexpr auto segoe = R"(C:\Windows\Fonts\segoeui.ttf)";
+        if (::GetFileAttributesA(segoe) != INVALID_FILE_ATTRIBUTES)
+            fsload = fonts->AddFontFromFileTTF(segoe, size, &ui_font);
+    }
+    if (!fsload)
+        fsload = fonts->AddFontFromMemoryCompressedTTF(RobotoMedium_compressed_data, RobotoMedium_compressed_size, size, &ui_font);
 
     // https://fontawesome.com/
     custom_icons.PixelSnapH = true;
     custom_icons.MergeMode = true;
     custom_icons.FontDataOwnedByAtlas = false;
     static const ImWchar icon_ranges[] = {0xF000, 0xF976, 0}; // ICON_MIN_FA ICON_MAX_FA
-    fonts->AddFontFromMemoryTTF((void*)af_faprolight_ptr, af_faprolight_size, (float)m_font_size, &custom_icons, icon_ranges);
+    fonts->AddFontFromMemoryTTF((void*)af_faprolight_ptr, af_faprolight_size, size, &custom_icons, icon_ranges);
+
+    constexpr auto bold = R"(C:\Windows\Fonts\segoeuib.ttf)";
+    if (!pictographic && ::GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) {
+        strcpy_s(ui_font.Name, "Vice Glass Bold");
+        fonts->AddFontFromFileTTF(bold, size, &ui_font);
+    }
 
     for (auto& font : m_additional_fonts) {
         const ImWchar* ranges = nullptr;
@@ -1244,18 +1257,11 @@ void Framework::draw_ui() {
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 
     if (!m_draw_ui) {
-        // remove SetCursorPos patch (ofxrmenu: kept while OFXR's own menu is open, so the game does not hold the cursor in the middle)
-        if (!VRConfig::get()->is_always_show_cursor() && !s_fc5_hold_cursor.load()) {
-            remove_set_cursor_pos_patch();
-        } else {
-            patch_set_cursor_pos();
-        }
-
+        // [FCVVR-ENHANCED] Game imports honor Always Show Cursor. Leave OFXR's USER32 hook intact.
         m_is_ui_focused = false;
         if (m_last_draw_ui) {
-            m_windows_message_hook->window_toggle_cursor(m_cursor_state);
+            if (m_windows_message_hook) m_windows_message_hook->window_toggle_cursor(m_cursor_state);
         }
-        //m_dinput_hook->acknowledge_input();
         // ImGui::GetIO().MouseDrawCursor = false;
         m_fc5_notice_on = m_fc5_notice && m_error.empty() && m_game_data_initialized && m_fc5_notice();
         return;
@@ -1265,7 +1271,7 @@ void Framework::draw_ui() {
     // UI Specific code:
     m_is_ui_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow);
 
-    if (m_ui_option_transparent) {
+    if (m_ui_option_transparent && !m_custom_menu) {
         auto& style = ImGui::GetStyle();
         if (m_is_ui_focused) {
             style.Alpha = 1.0f;
@@ -1281,34 +1287,25 @@ void Framework::draw_ui() {
         style.Alpha = 1.0f;
     }
 
-    auto& io = ImGui::GetIO();
-
-    if (io.WantCaptureKeyboard) {
-        m_dinput_hook->ignore_input();
-    } else {
-        m_dinput_hook->acknowledge_input();
-    }
-
     // ImGui::GetIO().MouseDrawCursor = true;
     if (!m_last_draw_ui || m_cursor_state_changed) {
         m_cursor_state_changed = false;
-        m_windows_message_hook->window_toggle_cursor(true);
+        if (m_windows_message_hook) m_windows_message_hook->window_toggle_cursor(true);
     }
 
     bool is_open = true;
     if (m_custom_menu && m_error.empty() && m_game_data_initialized) {
         const auto framework_items = [this] {
-            ImGui::Checkbox("Transparency", &m_ui_option_transparent);
-            ImGui::SameLine();
-            ImGui::TextDisabled("(makes the menu transparent when not focused)");
             ImGui::Checkbox("Input Passthrough", &m_ui_passthrough);
             ImGui::SameLine();
             ImGui::TextDisabled("(mouse and keyboard also reach the game while the menu is open)");
             m_mods->on_draw_ui();
         };
         m_custom_menu(0, &is_open, framework_items);
-        ImGui::Begin("FAR CRY 5 VR###fc5vr_menu", &is_open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar);
-        m_custom_menu(1, &is_open, framework_items);
+        if (ImGui::Begin("FAR CRY 5 VR###fc5vr_menu", &is_open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+                        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize))
+            m_custom_menu(1, &is_open, framework_items);
         m_last_window_pos  = ImGui::GetWindowPos();
         m_last_window_size = ImGui::GetWindowSize();
         ImGui::End();
@@ -1356,7 +1353,7 @@ void Framework::draw_ui() {
 
     // if we pressed the X button to close the menu.
     if (m_last_draw_ui && !m_draw_ui) {
-        m_windows_message_hook->window_toggle_cursor(m_cursor_state);
+        if (m_windows_message_hook) m_windows_message_hook->window_toggle_cursor(m_cursor_state);
     }
 }
 
@@ -1578,7 +1575,9 @@ bool Framework::initialize() {
         DXGI_SWAP_CHAIN_DESC swap_desc{};
         swap_chain->GetDesc(&swap_desc);
 
+        if (m_wnd != swap_desc.OutputWindow) m_message_hook_requested = true;
         m_wnd = swap_desc.OutputWindow;
+        if (m_wnd && IsWindow(m_wnd)) fc5::shutdown::track(m_wnd);
 
 
         spdlog::info("Window Handle: {0:x}", (uintptr_t)m_wnd);
@@ -1644,7 +1643,9 @@ bool Framework::initialize() {
         DXGI_SWAP_CHAIN_DESC swap_desc{};
         swap_chain->GetDesc(&swap_desc);
 
+        if (m_wnd != swap_desc.OutputWindow) m_message_hook_requested = true;
         m_wnd = swap_desc.OutputWindow;
+        if (m_wnd && IsWindow(m_wnd)) fc5::shutdown::track(m_wnd);
 
 
         IMGUI_CHECKVERSION();
@@ -1674,12 +1675,6 @@ bool Framework::initialize() {
 #ifdef HOOK_XINPUT
         initialize_xinput_hook();
 #endif
-
-    if (m_first_frame) {
-        m_dinput_hook = std::make_unique<DInputHook>(m_wnd);
-    } else {
-        m_dinput_hook->set_window(m_wnd);
-    }
 
     if (m_first_frame) {
         m_first_frame = false;
@@ -1764,7 +1759,11 @@ void Framework::post_message(UINT message, WPARAM w_param, LPARAM l_param) {
 
 
 bool Framework::initialize_windows_message_hook() {
-    if (m_wnd == 0) {
+    // Recheck after acquiring the procedure lock: a queued rehook may have
+    // raced WM_CLOSE. Keep the original chain available throughout dispatch.
+    std::lock_guard proc_lock{g_proc_mutex};
+    if (m_terminating || !fc5::shutdown::monitor(m_wnd)) {
+        m_message_hook_requested = false;
         return false;
     }
 

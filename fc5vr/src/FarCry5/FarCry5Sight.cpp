@@ -13,6 +13,7 @@
 //
 // The line is learned per weapon (saved as sightcal) whenever the game aims down sights; a weapon with none yet gets a short
 // aim-down-sights press (sightlearn, like scopelearn's) the first time the eye comes behind its sights.
+#include "FarCry5DesktopInput.h"  // [FCVVR-ENHANCED]
 #include "FarCry5Stereo.h"
 #include "FarCry5BulletSpeed.h"
 
@@ -39,6 +40,8 @@ namespace
     {
         INPUT in{};
         in.type       = INPUT_MOUSE;
+        if (down && !fc5::desktop::mouse_aim()) return; // [FCVVR-ENHANCED]
+        in.mi.dwExtraInfo = fc5::desktop::synthetic_mouse;
         in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
         SendInput(1, &in, sizeof(INPUT));
     }
