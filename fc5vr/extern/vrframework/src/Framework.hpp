@@ -302,7 +302,7 @@ private:
 
     bool m_sent_message{false};
     uint32_t m_hook_test_calls{0};   // WindowsMessageHook::calls() when the hook test message was sent
-    bool m_message_hook_requested{false};
+    std::atomic<bool> m_message_hook_requested{false};
     bool m_has_engine_thread{false};
 
     RendererType m_renderer_type{RendererType::D3D11};

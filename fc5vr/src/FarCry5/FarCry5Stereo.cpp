@@ -23321,7 +23321,7 @@ void FarCry5Stereo::store_xr_views(int frame)
                      "display when not 0); the game culls with its own camera, at most 120 deg wide{}",
                      span_h, edge[0], edge[1], span_v, cant[0], cant[1],
                      span_h > 116.0f ? ": this headset sees past it at the sides even with the head still (objects at the far edges can pop in)" : "");
-        if (GetEnvironmentVariableA("XR_RUNTIME_JSON", nullptr, 0) == 0) {   // the real headset, not a test runtime
+        if (!runtimes::OpenXR::fc5_simulator_runtime()) {   // the real headset, not a test runtime
             if (g_headset_id.empty()) std::ofstream{ fc5::mod_file("fc5vr_xr_fov.txt") } << rx << ' ' << ry << '\n';
             else std::ofstream{ fc5::mod_file("fc5vr_xr_fov.txt") } << rx << ' ' << ry << ' ' << g_headset_id << '\n';
             // For the launcher: what the headset reported this run.
@@ -25711,8 +25711,8 @@ void FarCry5Stereo::on_post_present()
         // The headset's recommended eye size, for the next run's swap chain (see fc5vr_resolution.txt).
         static bool saved = false;
         static auto vrx   = VR::get();
-        // Not with a test runtime (XR_RUNTIME_JSON, the simulator): the size kept is the headset's.
-        static const bool test_runtime = GetEnvironmentVariableA("XR_RUNTIME_JSON", nullptr, 0) > 0;
+        // Skip only the simulator (real headsets may also set XR_RUNTIME_JSON): the size kept is the headset's.
+        static const bool test_runtime = runtimes::OpenXR::fc5_simulator_runtime();
         live_tick();
         static bool out_set = false;
         if (!out_set) {

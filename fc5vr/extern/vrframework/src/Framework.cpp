@@ -44,6 +44,7 @@ extern "C" {
 #include "mods/VRConfig.hpp"
 //#include "mods/IntegrityCheckBypass.hpp"
 #include "Framework.hpp"
+#include "WindowShutdown.hpp"
 
 namespace fs = std::filesystem;
 using namespace std::literals;
@@ -51,11 +52,12 @@ using namespace std::literals;
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 std::unique_ptr<Framework> g_framework{};
+extern std::recursive_mutex g_proc_mutex; // WindowsMessageHook.cpp, also held by window_proc
 
 void Framework::hook_monitor() {
     std::scoped_lock _{ m_hook_monitor_mutex };
 
-    if (g_framework == nullptr) {
+    if (g_framework == nullptr || m_terminating || (m_wnd && !fc5::shutdown::monitor(m_wnd))) {
         return;
     }
 
@@ -103,7 +105,9 @@ void Framework::hook_monitor() {
             m_has_last_chance = true;
         }
 
-        if (m_initialized && m_wnd != 0 && now - m_last_message_time > std::chrono::seconds(5)) {
+        if (m_initialized && fc5::shutdown::monitor(m_wnd) && now - m_last_message_time > std::chrono::seconds(5)) {
+            std::unique_lock proc_lock{g_proc_mutex, std::try_to_lock};
+            if (!proc_lock || m_terminating || !fc5::shutdown::monitor(m_wnd)) return;
             if (m_windows_message_hook != nullptr && m_windows_message_hook->is_hook_intact()) {
                 spdlog::info("Windows message hook is still intact, ignoring...");
                 m_last_message_time = now;
@@ -120,7 +124,7 @@ void Framework::hook_monitor() {
 
                 m_hook_test_calls = WindowsMessageHook::calls();
 
-                if (proc != nullptr) {
+                if (proc != nullptr && !m_terminating && fc5::shutdown::monitor(m_wnd)) {
                     const auto ret = CallWindowProc(proc, m_wnd, WM_NULL, 0, 0);
 
                     spdlog::info("Hook test message sent");
@@ -141,6 +145,7 @@ void Framework::hook_monitor() {
 
                 // if we don't get a message for 5 seconds, assume the hook is broken
                 //m_initialized = false; // causes the hook to be re-initialized next frame
+                if (m_terminating || !fc5::shutdown::monitor(m_wnd)) return;
                 m_message_hook_requested = true;
                 m_last_message_time = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 m_last_present_time = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -368,6 +373,7 @@ Framework::~Framework() {
     spdlog::info("VR shutting down...");
 
     m_terminating = true;
+    fc5::shutdown::track(nullptr);
     m_d3d_monitor_thread->request_stop();
     if (m_d3d_monitor_thread->joinable()) {
         m_d3d_monitor_thread->join();
@@ -908,6 +914,10 @@ void Framework::on_adjust_window_rect(auto result, auto wnd, auto rect, auto men
 
 
 bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_param) {
+    if (fc5::shutdown::passthrough(message, w_param)) {
+        if (wnd == m_wnd && !m_terminating) fc5::shutdown::observe(wnd, message, m_logger);
+        return true;
+    }
     m_last_message_time = std::chrono::steady_clock::now();
 
     if (!m_initialized) {
@@ -1578,7 +1588,9 @@ bool Framework::initialize() {
         DXGI_SWAP_CHAIN_DESC swap_desc{};
         swap_chain->GetDesc(&swap_desc);
 
+        if (m_wnd != swap_desc.OutputWindow) m_message_hook_requested = true;
         m_wnd = swap_desc.OutputWindow;
+        if (m_wnd && IsWindow(m_wnd)) fc5::shutdown::track(m_wnd);
 
 
         spdlog::info("Window Handle: {0:x}", (uintptr_t)m_wnd);
@@ -1644,7 +1656,9 @@ bool Framework::initialize() {
         DXGI_SWAP_CHAIN_DESC swap_desc{};
         swap_chain->GetDesc(&swap_desc);
 
+        if (m_wnd != swap_desc.OutputWindow) m_message_hook_requested = true;
         m_wnd = swap_desc.OutputWindow;
+        if (m_wnd && IsWindow(m_wnd)) fc5::shutdown::track(m_wnd);
 
 
         IMGUI_CHECKVERSION();
@@ -1764,7 +1778,11 @@ void Framework::post_message(UINT message, WPARAM w_param, LPARAM l_param) {
 
 
 bool Framework::initialize_windows_message_hook() {
-    if (m_wnd == 0) {
+    // Recheck after acquiring the procedure lock: a queued rehook may have
+    // raced WM_CLOSE. Keep the original chain available throughout dispatch.
+    std::lock_guard proc_lock{g_proc_mutex};
+    if (m_terminating || !fc5::shutdown::monitor(m_wnd)) {
+        m_message_hook_requested = false;
         return false;
     }
 
