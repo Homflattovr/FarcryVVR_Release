@@ -12,6 +12,7 @@
 // clip 30, a reload 2.05 s (0.83 + 0.83 + 0.56), from empty 2.75 s (0.83 + 0.83 + 1.53). Clip and reserve are read from the game every
 // 100 ms on its script thread (FarCry5Lua.cpp, GetPlayerAmmoIsEmpty's own route); without them, timers stand in.
 #include "FarCry5Reload.h"
+#include "FarCry5VodkaStyle.h"
 #include "FarCry5GameSound.h"
 #include "FarCry5Fingers.h"
 #include "FarCry5Lua.h"
@@ -5119,7 +5120,7 @@ bool command(const std::string& cmd, const std::string& arg, float fv, std::istr
 void draw_hint_choice(std::string& cmds, const std::function<void(const char*)>& hint)
 {
     bool hlt = g_hl_on.load();
-    if (ImGui::Checkbox("Show reload hints: the part of the gun to work next lights up##reloadhighlight", &hlt)) cmds += hlt ? "reloadhighlight on\n" : "reloadhighlight off\n";
+    if (fc5::vodka::toggle("Show reload hints: the part of the gun to work next lights up##reloadhighlight", &hlt)) cmds += hlt ? "reloadhighlight on\n" : "reloadhighlight off\n";
     hint("Lights up the part of the gun to work next during a reload: the empty magazine, the magazine well or the charging handle.");
 }
 

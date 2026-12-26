@@ -1,5 +1,6 @@
 #define NOMINMAX
 
+#include "FarCry5OfxrControl.h"
 #include <algorithm>
 #include <string_view>
 #include "math/Math.hpp"
@@ -524,6 +525,9 @@ std::optional<std::string> VR::initialize_openxr() {
 
     XrSystemProperties system_properties{XR_TYPE_SYSTEM_PROPERTIES};
     result = xrGetSystemProperties(m_openxr->instance, m_openxr->system, &system_properties);
+    XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
+    if (xrGetInstanceProperties(m_openxr->instance, &runtime) == XR_SUCCESS)
+        fc5::ofxr::runtime_name(runtime.runtimeName);
 
     if (result != XR_SUCCESS) {
         m_openxr->error = "Could not get system properties: " + m_openxr->get_result_string(result);

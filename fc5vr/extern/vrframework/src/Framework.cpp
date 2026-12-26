@@ -44,6 +44,7 @@ extern "C" {
 #include "mods/VRConfig.hpp"
 //#include "mods/IntegrityCheckBypass.hpp"
 #include "Framework.hpp"
+#include "WindowShutdown.hpp"
 
 namespace fs = std::filesystem;
 using namespace std::literals;
@@ -51,11 +52,12 @@ using namespace std::literals;
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 std::unique_ptr<Framework> g_framework{};
+extern std::recursive_mutex g_proc_mutex; // WindowsMessageHook.cpp, also held by window_proc
 
 void Framework::hook_monitor() {
     std::scoped_lock _{ m_hook_monitor_mutex };
 
-    if (g_framework == nullptr) {
+    if (g_framework == nullptr || m_terminating || (m_wnd && !fc5::shutdown::monitor(m_wnd))) {
         return;
     }
 
@@ -103,7 +105,9 @@ void Framework::hook_monitor() {
             m_has_last_chance = true;
         }
 
-        if (m_initialized && m_wnd != 0 && now - m_last_message_time > std::chrono::seconds(5)) {
+        if (m_initialized && fc5::shutdown::monitor(m_wnd) && now - m_last_message_time > std::chrono::seconds(5)) {
+            std::unique_lock proc_lock{g_proc_mutex, std::try_to_lock};
+            if (!proc_lock || m_terminating || !fc5::shutdown::monitor(m_wnd)) return;
             if (m_windows_message_hook != nullptr && m_windows_message_hook->is_hook_intact()) {
                 spdlog::info("Windows message hook is still intact, ignoring...");
                 m_last_message_time = now;
@@ -120,7 +124,7 @@ void Framework::hook_monitor() {
 
                 m_hook_test_calls = WindowsMessageHook::calls();
 
-                if (proc != nullptr) {
+                if (proc != nullptr && !m_terminating && fc5::shutdown::monitor(m_wnd)) {
                     const auto ret = CallWindowProc(proc, m_wnd, WM_NULL, 0, 0);
 
                     spdlog::info("Hook test message sent");
@@ -141,6 +145,7 @@ void Framework::hook_monitor() {
 
                 // if we don't get a message for 5 seconds, assume the hook is broken
                 //m_initialized = false; // causes the hook to be re-initialized next frame
+                if (m_terminating || !fc5::shutdown::monitor(m_wnd)) return;
                 m_message_hook_requested = true;
                 m_last_message_time = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 m_last_present_time = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -368,6 +373,7 @@ Framework::~Framework() {
     spdlog::info("VR shutting down...");
 
     m_terminating = true;
+    fc5::shutdown::track(nullptr);
     m_d3d_monitor_thread->request_stop();
     if (m_d3d_monitor_thread->joinable()) {
         m_d3d_monitor_thread->join();
@@ -908,6 +914,10 @@ void Framework::on_adjust_window_rect(auto result, auto wnd, auto rect, auto men
 
 
 bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_param) {
+    if (fc5::shutdown::passthrough(message, w_param)) {
+        if (wnd == m_wnd && !m_terminating) fc5::shutdown::observe(wnd, message, m_logger);
+        return true;
+    }
     m_last_message_time = std::chrono::steady_clock::now();
 
     if (!m_initialized) {
@@ -1187,16 +1197,35 @@ void Framework::update_fonts() {
     // replace '?' to most flag in WorldObjectsViewer
     ImFontConfig custom_icons{};
     custom_icons.FontDataOwnedByAtlas = false;
-    ImFont* fsload = (INVALID_FILE_ATTRIBUTES != ::GetFileAttributesA("vr_pictographic.mode"))
-        ? fonts->AddFontFromMemoryTTF((void*)af_baidu_ptr, af_baidu_size, (float)m_font_size, &custom_icons, fonts->GetGlyphRangesChineseFull())
-        : fonts->AddFontFromMemoryCompressedTTF(RobotoMedium_compressed_data, RobotoMedium_compressed_size, (float)m_font_size);
+    const bool pictographic = INVALID_FILE_ATTRIBUTES != ::GetFileAttributesA("vr_pictographic.mode");
+    const float size = pictographic ? (float)m_font_size : 38.0f;
+    ImFontConfig ui_font{};
+    ui_font.Flags |= ImFontFlags_NoLoadError;
+    ui_font.OversampleH = 3;
+    ui_font.OversampleV = 2;
+    ImFont* fsload = nullptr;
+    if (pictographic) {
+        fsload = fonts->AddFontFromMemoryTTF((void*)af_baidu_ptr, af_baidu_size, size, &custom_icons, fonts->GetGlyphRangesChineseFull());
+    } else {
+        constexpr auto segoe = R"(C:\Windows\Fonts\segoeui.ttf)";
+        if (::GetFileAttributesA(segoe) != INVALID_FILE_ATTRIBUTES)
+            fsload = fonts->AddFontFromFileTTF(segoe, size, &ui_font);
+    }
+    if (!fsload)
+        fsload = fonts->AddFontFromMemoryCompressedTTF(RobotoMedium_compressed_data, RobotoMedium_compressed_size, size, &ui_font);
 
     // https://fontawesome.com/
     custom_icons.PixelSnapH = true;
     custom_icons.MergeMode = true;
     custom_icons.FontDataOwnedByAtlas = false;
     static const ImWchar icon_ranges[] = {0xF000, 0xF976, 0}; // ICON_MIN_FA ICON_MAX_FA
-    fonts->AddFontFromMemoryTTF((void*)af_faprolight_ptr, af_faprolight_size, (float)m_font_size, &custom_icons, icon_ranges);
+    fonts->AddFontFromMemoryTTF((void*)af_faprolight_ptr, af_faprolight_size, size, &custom_icons, icon_ranges);
+
+    constexpr auto bold = R"(C:\Windows\Fonts\segoeuib.ttf)";
+    if (!pictographic && ::GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) {
+        strcpy_s(ui_font.Name, "Vice Glass Bold");
+        fonts->AddFontFromFileTTF(bold, size, &ui_font);
+    }
 
     for (auto& font : m_additional_fonts) {
         const ImWchar* ranges = nullptr;
@@ -1265,7 +1294,7 @@ void Framework::draw_ui() {
     // UI Specific code:
     m_is_ui_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow);
 
-    if (m_ui_option_transparent) {
+    if (m_ui_option_transparent && !m_custom_menu) {
         auto& style = ImGui::GetStyle();
         if (m_is_ui_focused) {
             style.Alpha = 1.0f;
@@ -1292,23 +1321,22 @@ void Framework::draw_ui() {
     // ImGui::GetIO().MouseDrawCursor = true;
     if (!m_last_draw_ui || m_cursor_state_changed) {
         m_cursor_state_changed = false;
-        m_windows_message_hook->window_toggle_cursor(true);
+        if (m_windows_message_hook) m_windows_message_hook->window_toggle_cursor(true);
     }
 
     bool is_open = true;
     if (m_custom_menu && m_error.empty() && m_game_data_initialized) {
         const auto framework_items = [this] {
-            ImGui::Checkbox("Transparency", &m_ui_option_transparent);
-            ImGui::SameLine();
-            ImGui::TextDisabled("(makes the menu transparent when not focused)");
             ImGui::Checkbox("Input Passthrough", &m_ui_passthrough);
             ImGui::SameLine();
             ImGui::TextDisabled("(mouse and keyboard also reach the game while the menu is open)");
             m_mods->on_draw_ui();
         };
         m_custom_menu(0, &is_open, framework_items);
-        ImGui::Begin("FAR CRY 5 VR###fc5vr_menu", &is_open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar);
-        m_custom_menu(1, &is_open, framework_items);
+        if (ImGui::Begin("FAR CRY 5 VR###fc5vr_menu", &is_open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+                        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize))
+            m_custom_menu(1, &is_open, framework_items);
         m_last_window_pos  = ImGui::GetWindowPos();
         m_last_window_size = ImGui::GetWindowSize();
         ImGui::End();
@@ -1356,7 +1384,7 @@ void Framework::draw_ui() {
 
     // if we pressed the X button to close the menu.
     if (m_last_draw_ui && !m_draw_ui) {
-        m_windows_message_hook->window_toggle_cursor(m_cursor_state);
+        if (m_windows_message_hook) m_windows_message_hook->window_toggle_cursor(m_cursor_state);
     }
 }
 
@@ -1578,7 +1606,9 @@ bool Framework::initialize() {
         DXGI_SWAP_CHAIN_DESC swap_desc{};
         swap_chain->GetDesc(&swap_desc);
 
+        if (m_wnd != swap_desc.OutputWindow) m_message_hook_requested = true;
         m_wnd = swap_desc.OutputWindow;
+        if (m_wnd && IsWindow(m_wnd)) fc5::shutdown::track(m_wnd);
 
 
         spdlog::info("Window Handle: {0:x}", (uintptr_t)m_wnd);
@@ -1644,7 +1674,9 @@ bool Framework::initialize() {
         DXGI_SWAP_CHAIN_DESC swap_desc{};
         swap_chain->GetDesc(&swap_desc);
 
+        if (m_wnd != swap_desc.OutputWindow) m_message_hook_requested = true;
         m_wnd = swap_desc.OutputWindow;
+        if (m_wnd && IsWindow(m_wnd)) fc5::shutdown::track(m_wnd);
 
 
         IMGUI_CHECKVERSION();
@@ -1764,7 +1796,11 @@ void Framework::post_message(UINT message, WPARAM w_param, LPARAM l_param) {
 
 
 bool Framework::initialize_windows_message_hook() {
-    if (m_wnd == 0) {
+    // Recheck after acquiring the procedure lock: a queued rehook may have
+    // raced WM_CLOSE. Keep the original chain available throughout dispatch.
+    std::lock_guard proc_lock{g_proc_mutex};
+    if (m_terminating || !fc5::shutdown::monitor(m_wnd)) {
+        m_message_hook_requested = false;
         return false;
     }
 

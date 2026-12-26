@@ -1,3 +1,4 @@
+#include "FarCry5VodkaStyle.h"
 // Grappling hook: the rope's pad (grapplepad) and fireready's cone (firereadycone). See FarCry5Grapple.h (author 6 Dec 2026).
 #include "FarCry5Grapple.h"
 #include "FarCry5Lua.h"
@@ -208,18 +209,18 @@ namespace fc5::grapple
     void draw_menu(std::string& cmds, const std::function<void(const char*)>& hint)
     {
         bool gp = g_on.load();
-        if (ImGui::Checkbox("Grappling hook: triggers and right stick climb the rope, left X lets go##grapplepad", &gp)) cmds += gp ? "grapplepad on\n" : "grapplepad off\n";
+        if (fc5::vodka::toggle("Grappling hook: triggers and right stick climb the rope, left X lets go##grapplepad", &gp)) cmds += gp ? "grapplepad on\n" : "grapplepad off\n";
         hint("Hanging on the grapple's rope: the triggers and the right stick (up / down) climb, the left stick swings, left X lets go. The right stick no "
              "longer jumps or crouches there (crouch let go of the rope). Off: the on-foot buttons, as before.");
         if (gp) {
             bool up_rt = g_up_rt.load();
             ImGui::Indent();
-            if (ImGui::Checkbox("Right trigger climbs up (off: the left trigger climbs up)##grappleup", &up_rt)) cmds += up_rt ? "grappleup rt\n" : "grappleup lt\n";
+            if (fc5::vodka::toggle("Right trigger climbs up (off: the left trigger climbs up)##grappleup", &up_rt)) cmds += up_rt ? "grappleup rt\n" : "grappleup lt\n";
             hint("Which trigger the right stick's up sends. The mod also learns it on the rope from which way the view moves.");
             ImGui::Unindent();
         }
         float cone = g_cone.load();
-        if (ImGui::SliderFloat("Weapon raised within (deg): the game aims with the gun, else with the eyes##firereadycone", &cone, 0.0f, 90.0f, "%.0f")) {
+        if (fc5::vodka::slider("Weapon raised within (deg): the game aims with the gun, else with the eyes##firereadycone", &cone, 0.0f, 90.0f, "%.0f")) {
             cmds += "firereadycone " + std::to_string((int)std::lround(cone)) + "\n";
         }
         hint("With a weapon in hand the game aims where the gun points, so it is ready to fire. Held lower or further to the side than this from where you "

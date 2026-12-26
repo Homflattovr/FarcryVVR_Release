@@ -1,3 +1,5 @@
+#include "FarCry5OfxrControl.h"
+#include "FarCry5VodkaStyle.h"
 #include "FarCry5MemScan.h"
 #include "FarCry5SessionLogs.h"
 #include "FarCry5CineTravel.h"
@@ -1382,7 +1384,7 @@ std::optional<std::string> FarCry5Stereo::on_initialize_d3d_thread()
         g_framework->set_custom_menu([](int phase, bool* open, const std::function<void()>& framework_items) { Get()->draw_menu(phase, open, framework_items); });
         // On the menu's layer while F11 is closed: loadpopup, else firstguntip's weapon tips (FarCry5FirstGun.cpp), else bodyik's calibration popup
         // and first-use welcome (FarCry5BodyIkDraw.cpp).
-        g_framework->set_fc5_notice([] { return fc5::loadpopup::draw() || fc5::firstgun::draw() || fc5::bodyik::popup_draw(); });
+        g_framework->set_fc5_notice([] { return fc5::loadpopup::draw() || fc5::firstgun::draw() || fc5::bodyik::popup_draw() || fc5::ofxr::draw_hud(); });
     }
     auto device = g_framework->get_d3d11_hook()->get_device();
     if (device == nullptr) {
@@ -2568,6 +2570,7 @@ void asm_diff_snapshot(ID3D11DeviceContext* ctx)
 uint8_t FarCry5Stereo::hk_frame(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
 {
     static auto& self = Get();
+    fc5::ofxr::game_frame(); // [FCVVR-ENHANCED] Count once before the additional right-eye call.
     // Game Lua (commands lua / luastatus): one queued line, on the game's own script thread, in play only.
     fc5::lua::frame_tick(self->m_player_views_last_frame != 0 && !self->m_menu_screen_on);
     fc5::lua::vehicle_query(self->m_veh_script.load());   // vehscript
@@ -12284,6 +12287,7 @@ void FarCry5Stereo::start_window_thread()
 
 void FarCry5Stereo::on_present()
 {
+    fc5::ofxr::update(g_framework->is_drawing_ui());
     start_window_thread();
     if (m_stereo_trace > 0) {
         // Counted down here too: with same-frame stereo none of the recorder steps that count it down run.
@@ -23321,7 +23325,7 @@ void FarCry5Stereo::store_xr_views(int frame)
                      "display when not 0); the game culls with its own camera, at most 120 deg wide{}",
                      span_h, edge[0], edge[1], span_v, cant[0], cant[1],
                      span_h > 116.0f ? ": this headset sees past it at the sides even with the head still (objects at the far edges can pop in)" : "");
-        if (GetEnvironmentVariableA("XR_RUNTIME_JSON", nullptr, 0) == 0) {   // the real headset, not a test runtime
+        if (!runtimes::OpenXR::fc5_simulator_runtime()) {   // the real headset, not a test runtime
             if (g_headset_id.empty()) std::ofstream{ fc5::mod_file("fc5vr_xr_fov.txt") } << rx << ' ' << ry << '\n';
             else std::ofstream{ fc5::mod_file("fc5vr_xr_fov.txt") } << rx << ' ' << ry << ' ' << g_headset_id << '\n';
             // For the launcher: what the headset reported this run.
@@ -25711,8 +25715,8 @@ void FarCry5Stereo::on_post_present()
         // The headset's recommended eye size, for the next run's swap chain (see fc5vr_resolution.txt).
         static bool saved = false;
         static auto vrx   = VR::get();
-        // Not with a test runtime (XR_RUNTIME_JSON, the simulator): the size kept is the headset's.
-        static const bool test_runtime = GetEnvironmentVariableA("XR_RUNTIME_JSON", nullptr, 0) > 0;
+        // Skip only the simulator (real headsets may also set XR_RUNTIME_JSON): the size kept is the headset's.
+        static const bool test_runtime = runtimes::OpenXR::fc5_simulator_runtime();
         live_tick();
         static bool out_set = false;
         if (!out_set) {
@@ -26426,53 +26430,19 @@ void FarCry5Stereo::set_reflections(bool on, bool save)
 // framework's own options and the full classic list stay in the Debug tab.
 void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>& framework_items)
 {
-    static const ImVec4 kAccent{ 0.93f, 0.46f, 0.13f, 1.00f };
-    static const ImVec4 kAccentDim{ 0.55f, 0.27f, 0.09f, 1.00f };
-    static const ImVec4 kText{ 0.95f, 0.92f, 0.86f, 1.00f };
-    static const ImVec4 kHint{ 0.66f, 0.62f, 0.55f, 1.00f };
-    static constexpr int kColors = 22, kVars = 9;
+    // [FCVVR-ENHANCED] Style spans the framework window. The shell lives entirely in phase 1.
+    namespace ui = fc5::vodka;
+    static const auto kAccent = fc5::vodka::accent, kHint = fc5::vodka::muted;
     if (phase == 0) {
         const ImVec2 disp = ImGui::GetIO().DisplaySize;
-        ImGui::SetNextWindowSize(ImVec2{ std::min(1180.0f, disp.x * 0.66f), disp.y * 0.86f }, ImGuiCond_Appearing);
-        ImGui::SetNextWindowPos(ImVec2{ disp.x * 0.5f, disp.y * 0.5f }, ImGuiCond_Appearing, ImVec2{ 0.5f, 0.5f });
-        ImGui::PushFont(nullptr, 21.0f);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4{ 0.075f, 0.068f, 0.060f, 0.97f });
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4{ 0.105f, 0.095f, 0.083f, 1.00f });
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4{ 0.35f, 0.20f, 0.10f, 0.80f });
-        ImGui::PushStyleColor(ImGuiCol_Text, kText);
-        ImGui::PushStyleColor(ImGuiCol_TextDisabled, kHint);
-        ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4{ 0.12f, 0.07f, 0.04f, 1.00f });
-        ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4{ 0.30f, 0.13f, 0.04f, 1.00f });
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4{ 0.17f, 0.14f, 0.11f, 1.00f });
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4{ 0.30f, 0.19f, 0.10f, 1.00f });
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4{ 0.38f, 0.22f, 0.10f, 1.00f });
-        ImGui::PushStyleColor(ImGuiCol_CheckMark, kAccent);
-        ImGui::PushStyleColor(ImGuiCol_SliderGrab, kAccent);
-        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4{ 1.0f, 0.62f, 0.25f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, kAccentDim);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccent);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 1.0f, 0.62f, 0.25f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4{ 0.30f, 0.16f, 0.07f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4{ 0.45f, 0.23f, 0.09f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Tab, ImVec4{ 0.16f, 0.11f, 0.08f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_TabHovered, kAccent);
-        ImGui::PushStyleColor(ImGuiCol_TabSelected, kAccentDim);
-        ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4{ 0.35f, 0.20f, 0.10f, 0.8f });
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{ 18.0f, 14.0f });
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2{ 10.0f, 6.0f });
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{ 12.0f, 9.0f });
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 18.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 20.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_TabRounding, 3.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+        const float max_height = std::min(780.0f, disp.y * 0.58f);
+        ImGui::SetNextWindowSize({ std::min(1960.0f, disp.x * 0.88f), ui::fit_height(max_height) }, ImGuiCond_Always);
+        ImGui::SetNextWindowPos({ disp.x * 0.5f, disp.y * 0.5f }, ImGuiCond_Always, { 0.5f, 0.5f });
+        fc5::vodka::push();
         return;
     }
     if (phase == 2) {
-        ImGui::PopStyleVar(kVars);
-        ImGui::PopStyleColor(kColors);
-        ImGui::PopFont();
+        fc5::vodka::pop();
         return;
     }
 
@@ -26486,8 +26456,9 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
     }
     auto keep  = [this](const char* key, std::string line) { m_persist[key] = std::move(line); save_settings(); };
     const int level = std::clamp(m_menu_level.load(), 0, 2);
-    auto hint = [](const char* text) {
-        ImGui::PushFont(nullptr, 16.0f);
+    bool quick_view = false;
+    auto hint_text = [](const char* text) {
+        ImGui::PushFont(nullptr, 28.0f);
         ImGui::Indent(34.0f);
         ImGui::PushStyleColor(ImGuiCol_Text, kHint);
         ImGui::TextWrapped("%s", text);
@@ -26495,13 +26466,19 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
         ImGui::Unindent(34.0f);
         ImGui::PopFont();
     };
-    auto section = [](const char* title) {
-        ImGui::Dummy(ImVec2{ 0.0f, 4.0f });
-        ImGui::PushStyleColor(ImGuiCol_Text, kAccent);
-        ImGui::TextUnformatted(title);
-        ImGui::PopStyleColor();
-        ImGui::Separator();
+    auto hint = [&](const char* text) {
+        if (quick_view) {
+            if (ImGui::BeginItemTooltip()) {
+                ImGui::PushTextWrapPos(480);
+                ImGui::TextUnformatted(text);
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            return;
+        }
+        hint_text(text);
     };
+    auto section = [](const char* title) { fc5::vodka::divider(title); };
     // Right stick left / right on the slider under the pointer: one step at a time, repeating.
     auto nudge = [this](float& value, float step, float lo, float hi) {
         static auto last = std::chrono::steady_clock::time_point{};
@@ -26513,29 +26490,19 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
         value = std::clamp(value + (sx > 0 ? step : -step), lo, hi);
         return true;
     };
-    // A row: the label on the left, the control filling a fixed column on the right.
-    auto row = [](const char* label) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(label);
-        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 12.0f, ImGui::GetWindowContentRegionMax().x * 0.44f));
-        ImGui::SetNextItemWidth(-1.0f);
-    };
     auto combo = [&](const char* label, int* value, const char* items) {
-        row(label);
-        return ImGui::Combo((std::string{ "##" } + label).c_str(), value, items);
+        return fc5::vodka::combo((std::string{ "##" } + label).c_str(), value, items, label);
     };
     auto combo_arr = [&](const char* label, int* value, const char* const items[], int n) {
-        row(label);
-        return ImGui::Combo((std::string{ "##" } + label).c_str(), value, items, n);
+        return fc5::vodka::combo((std::string{ "##" } + label).c_str(), value, items, n, label);
     };
     auto slider = [&](const char* label, float& value, float lo, float hi, const char* format, float step) {
-        row(label);
-        const bool changed = ImGui::SliderFloat((std::string{ "##" } + label).c_str(), &value, lo, hi, format);
-        return nudge(value, step, lo, hi) || changed;
+        const bool changed = ui::slider((std::string{ "##" } + label).c_str(), &value, lo, hi, format, label);
+        const bool nudged = nudge(value, step, lo, hi);
+        return nudged || changed;
     };
     auto slider_int = [&](const char* label, int& value, int lo, int hi, const char* format, int step) {
-        row(label);
-        bool  changed = ImGui::SliderInt((std::string{ "##" } + label).c_str(), &value, lo, hi, format);
+        bool  changed = ui::slider((std::string{ "##" } + label).c_str(), &value, lo, hi, format, label);
         float f       = float(value);
         if (nudge(f, float(step), float(lo), float(hi))) {
             value   = int(std::lround(f));
@@ -26545,46 +26512,17 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
     };
     // Controllers: the right trigger clicks like A (OverlayComponent sends one button state for both), the right stick scrolls.
 
-    // Header: what is running, and the level.
-    {
-        ImGui::PushFont(nullptr, 30.0f);
-        ImGui::PushStyleColor(ImGuiCol_Text, kAccent);
-        ImGui::TextUnformatted("FAR CRY 5 VR");
-        ImGui::PopStyleColor();
-        ImGui::PopFont();
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Text, kHint);
-        ImGui::Text("  %s  |  DLSS %s  |  motion controls %s  |  %s", m_stereo2.load() ? (m_frame_double.load() ? "Stereo, same frame" : "Stereo") : "AFW",
-                    fc5::dlss::enabled() ? "on" : "off", m_motion.load() ? "on" : "off",
-                    m_veh_driving.load() ? "driving" : m_in_vehicle.load() ? "in a vehicle" : m_cine_on ? "cinematic" : "on foot");
-        ImGui::PopStyleColor();
-        int  lv      = level;
-        bool changed = false;
-        ImGui::TextUnformatted("Settings shown:");
-        ImGui::SameLine();
-        changed |= ImGui::RadioButton("Basic", &lv, 0);
-        ImGui::SameLine();
-        changed |= ImGui::RadioButton("Advanced", &lv, 1);
-        ImGui::SameLine();
-        changed |= ImGui::RadioButton("Debug", &lv, 2);
-        if (changed) {
-            m_menu_level = lv;
-            keep("menulevel", fmt::format("menulevel {}", lv));
-        }
-        ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - 330.0f));
-        if (ImGui::Button("Recenter (F9)")) m_recenter_requested = true;
-        ImGui::SameLine();
-        if (ImGui::Button("Close (F11)")) *open = false;
+    fc5::ofxr::draw_header(VR::get()->is_hmd_active());
+    const auto origin = ImGui::GetWindowPos();
+    if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(origin, { ImGui::GetCursorScreenPos().x - 6, origin.y + 62 })) {
+        ImGui::BeginTooltip();
+        ImGui::TextColored(kAccent, "%s  |  DLSS %s  |  motion controls %s  |  %s", m_stereo2.load() ? (m_frame_double.load() ? "Stereo, same frame" : "Stereo") : "AFW",
+                        fc5::dlss::enabled() ? "on" : "off", m_motion.load() ? "on" : "off",
+                        m_veh_driving.load() ? "driving" : m_in_vehicle.load() ? "in a vehicle" : m_cine_on ? "cinematic" : "on foot");
+        ImGui::EndTooltip();
     }
-
-    if (!ImGui::BeginTabBar("fc5tabs", ImGuiTabBarFlags_FittingPolicyResizeDown)) return;
-    const int tab_request = m_menu_tab_request.exchange(-1);
-    auto      tab_flag    = [tab_request](int index) { return tab_request == index ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None; };
-    auto tab_body_begin = [this] {
-        ImGui::BeginChild("tabbody", ImVec2{ 0.0f, 0.0f }, ImGuiChildFlags_None, ImGuiWindowFlags_None);
-        const float sy = m_menu_stick_y.load();
-        if (std::abs(sy) > 0.25f) ImGui::SetScrollY(ImGui::GetScrollY() - sy * ImGui::GetIO().DeltaTime * 900.0f);
-    };
+    const int page = ui::section_picker(m_menu_tab_request.exchange(-1), level, m_menu_stick_y.load());
+    quick_view = page == 11;
     bool v = false;
 
     // Main (author 14 Nov 22:02Z). Each of its rows is also drawn in its own section, from the same code (these lambdas,
@@ -26625,7 +26563,7 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
 
     auto turn_choice = [&] {   // Comfort > Turning, and Main (author 15 Nov 20:03Z)
         bool st = m_snap_turn.load();
-        if (ImGui::Checkbox("Snap turn (right stick)", &st)) {
+        if (fc5::vodka::toggle("Snap turn (right stick)", &st)) {
             m_snap_turn = st;
             keep("snapturn", st ? "snapturn on" : "snapturn off");
         }
@@ -26644,24 +26582,6 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                 keep("turnspeed", fmt::format("turnspeed {:.0f}", ts));
             }
         }
-    };
-    // The weapon slot (1-4) a shoulder takes: Gestures > Shoulders: weapon slots, and Main (author 6 Dec). The same commands and saved
-    // lines (shoulderleftslot / shoulderrightslot); the label is the caller's, the radios on its line.
-    auto shoulder_slot_choice = [&](int right, const char* label) {
-        ImGui::PushID(right ? "shoulderslotR" : "shoulderslotL");
-        int slot = fc5::gesture::shoulder_slot(right);
-        ImGui::TextUnformatted(label);
-        bool ch = false;
-        for (int k = 1; k <= 4; ++k) {
-            ImGui::SameLine();
-            ch |= ImGui::RadioButton(fmt::format("{}##slot{}", k, k).c_str(), &slot, k);
-        }
-        if (ch) {
-            const char* cmd = right ? "shoulderrightslot" : "shoulderleftslot";
-            fc5::gesture::set_shoulder_slot(right, slot);
-            keep(cmd, fmt::format("{} {}", cmd, slot));
-        }
-        ImGui::PopID();
     };
 
     // Scope quality preset (author 16 Nov 11:39Z): one choice that sets the scope pass's cost switches (scopepass, scoperes, scopeskip,
@@ -26686,448 +26606,491 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
         hint("Low: cheapest, redrawn every other frame. Medium: smaller picture, every frame. High: the default. Very high: the full picture, most costly.");
     };
 
-    if (ImGui::BeginTabItem("Main", nullptr, tab_flag(11))) {
-        tab_body_begin();
-        ImGui::TextDisabled("The main choices. Each is also in its own section, with its details.");
-        render_choice();                              // Display > Rendering
-        cine_choice();                                // Comfort > Cinematics
-        reddot_choice();                              // Weapon > Sights
-        scope_choice();                               // Weapon > Sights > Scopes (its Step 3 switches)
-        fc5::bodyik::draw_mode(m_ui_cmds, hint, false);   // Motion control > Hands, body and arms (there with "I play seated")
-        draw_walk_basis(keep, hint);                  // Motion control > Walking
-        turn_choice();                                // Comfort > Turning
-        fc5::reload::draw_hint_choice(m_ui_cmds, hint);   // Gestures > Manual reload: Show hints (reloadhighlight)
-        shoulder_slot_choice(0, "Shoulders: left takes slot");   // Gestures > Shoulders: weapon slots
-        shoulder_slot_choice(1, "right takes slot");
-        hint("Which weapon slot you draw from each shoulder.");
-        {
-            // sessionlogs (author 22 Nov 12:36Z; also in the launcher): the default-on probes and the log while playing (FarCry5SessionLogs.h).
-            bool sl = fc5::sessionlogs::on();
-            if (ImGui::Checkbox("Logs during sessions (slower)", &sl)) {
-                fc5::sessionlogs::set(sl);
-                keep("sessionlogs", sl ? "sessionlogs on" : "sessionlogs off");
-            }
-            hint("On: the mod logs and measures everything while you play, for bug reports (a little slower). Off: once you are in the game, only warnings and errors are logged.");
+    auto shoulder_slot_choice = [&](int right, const char* label) {
+        ImGui::PushID(right ? "shoulderslotR" : "shoulderslotL");
+        int slot = fc5::gesture::shoulder_slot(right) - 1;
+        const char* slots[]{ "1##slot1", "2##slot2", "3##slot3", "4##slot4" };
+        if (ui::segmented(label, &slot, slots, 4)) {
+            const char* cmd = right ? "shoulderrightslot" : "shoulderleftslot";
+            fc5::gesture::set_shoulder_slot(right, slot + 1);
+            keep(cmd, fmt::format("{} {}", cmd, slot + 1));
         }
-        ImGui::EndChild();
-        ImGui::EndTabItem();
+        ImGui::PopID();
+    };
+
+    if (page == 11) {
+        fc5::ofxr::draw_controls();
+        if (ui::begin_drawer("##visuals", "Display & Sights", false)) {
+            render_choice();                              // Display > Rendering
+            reddot_choice();                              // Weapon > Sights
+            scope_choice();                               // Weapon > Sights > Scopes (its Step 3 switches)
+            ui::end_drawer();
+        }
+        if (ui::begin_drawer("##play", "Movement & Gameplay", false)) {
+            cine_choice();
+            draw_walk_basis(keep, hint);                  // Motion control > Walking
+            turn_choice();                                // Comfort > Turning
+            if (ui::begin_drawer("##body", "Body & calibration", false)) {
+                fc5::bodyik::draw_mode(m_ui_cmds, hint, false);   // Motion control > Hands, body and arms (there with "I play seated")
+                ui::end_drawer();
+            }
+            shoulder_slot_choice(0, "Shoulders: left takes slot");   // Gestures > Shoulders: weapon slots
+            shoulder_slot_choice(1, "right takes slot");
+            hint("Which weapon slot you draw from each shoulder.");
+            fc5::reload::draw_hint_choice(m_ui_cmds, hint);   // Gestures > Manual reload: Show hints (reloadhighlight)
+            {
+                // sessionlogs (author 22 Nov 12:36Z; also in the launcher): the default-on probes and the log while playing (FarCry5SessionLogs.h).
+                bool sl = fc5::sessionlogs::on();
+                if (fc5::vodka::toggle("Logs during sessions (slower)", &sl)) {
+                    fc5::sessionlogs::set(sl);
+                    keep("sessionlogs", sl ? "sessionlogs on" : "sessionlogs off");
+                }
+                hint("On: the mod logs and measures everything while you play, for bug reports (a little slower). Off: once you are in the game, only warnings and errors are logged.");
+            }
+            ui::end_drawer();
+        }
     }
 
-    if (ImGui::BeginTabItem("Display", nullptr, tab_flag(0))) {
-        tab_body_begin();
-        if (ImGui::CollapsingHeader("Rendering", ImGuiTreeNodeFlags_DefaultOpen)) {
-            render_choice();   // also in Main
+    if (page == 0) {
+        if (ui::begin_drawer("##render", "Rendering & field of view", false)) {
             {
-                // hidmask (on by default since 8 Nov, author); saved. Moved to Debug > Performance on 13 Nov,
-                // back here 14 Nov (author 12:23Z); the hidden area is now also drawn black.
-                // A list Off / 50% / 100% (author 12:43Z; 50% the default, 12:44Z), saved as "hidmask off|50|100".
-                const bool hm  = fc5::hidmask::mode() != fc5::hidmask::kOff;
-                int        sel = !hm ? 0 : fc5::hidmask::cover() < 0.75f ? 1 : 2;
-                if (combo("Skip what the lenses never show (faster)", &sel, "Off\0" "50% (default)\0" "100%\0")) m_ui_cmds += sel == 0 ? "hidmask off\n" : sel == 1 ? "hidmask 50\n" : "hidmask 100\n";
-                hint("Skips drawing the parts of the image the lenses never show, for speed.");
-                // Author 14 Nov 16:14Z.
-                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s", "If you see black at the edge of the headset view when you move your head, set this to Off.");
-                if (hm && level >= 1) {
-                    float td = std::round(fc5::hidmask::turn_limit());
-                    if (slider("No mask in head turns faster than", td, 0.0f, 300.0f, td < 0.5f ? "never" : "%.0f deg/s", 10.0f))
-                        m_ui_cmds += fmt::format("hidmaskturn {:.0f}\n", td);
-                    hint("Lower: the mask turns off sooner when you turn your head fast, so the edge shows picture instead of black.");
-                    ImGui::TextWrapped("%s", fc5::hidmask::status().c_str());
+                render_choice();   // also in Main
+                {
+                    // hidmask (on by default since 8 Nov, author); saved. Moved to Debug > Performance on 13 Nov,
+                    // back here 14 Nov (author 12:23Z); the hidden area is now also drawn black.
+                    // A list Off / 50% / 100% (author 12:43Z; 50% the default, 12:44Z), saved as "hidmask off|50|100".
+                    const bool hm  = fc5::hidmask::mode() != fc5::hidmask::kOff;
+                    int        sel = !hm ? 0 : fc5::hidmask::cover() < 0.75f ? 1 : 2;
+                    if (combo("Skip what the lenses never show (faster)", &sel, "Off\0" "50% (default)\0" "100%\0")) m_ui_cmds += sel == 0 ? "hidmask off\n" : sel == 1 ? "hidmask 50\n" : "hidmask 100\n";
+                    hint("Skips drawing the parts of the image the lenses never show, for speed.");
+                    // Author 14 Nov 16:14Z.
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s", "If you see black at the edge of the headset view when you move your head, set this to Off.");
+                    if (hm && level >= 1) {
+                        float td = std::round(fc5::hidmask::turn_limit());
+                        if (slider("No mask in head turns faster than", td, 0.0f, 300.0f, td < 0.5f ? "never" : "%.0f deg/s", 10.0f))
+                            m_ui_cmds += fmt::format("hidmaskturn {:.0f}\n", td);
+                        hint("Lower: the mask turns off sooner when you turn your head fast, so the edge shows picture instead of black.");
+                        ImGui::TextWrapped("%s", fc5::hidmask::status().c_str());
+                    }
                 }
             }
+            if (ui::begin_drawer("Field of view", "Field of view", false)) {
+                {
+                    float fp = std::round(m_fov_scale.load() * 100.0f);
+                    if (slider("Field of view (smaller = sharper)", fp, 70.0f, 100.0f, fp >= 99.5f ? "100%% (full)" : "%.0f%%", 1.0f)) {
+                        m_fov_scale = std::clamp(fp / 100.0f, 0.7f, 1.0f);
+                        keep("fovnarrow", fmt::format("fovnarrow {:.2f}", m_fov_scale.load()));
+                    }
+                    hint("Draws a narrower view, so the middle is sharper. 100%: the headset's full view.");
+                }
+                if (m_fov_exact.load()) {
+                    int fs = m_fov_faster.load() ? 1 : 0;
+                    if (combo("Use the pixels it saves for", &fs, "A sharper image (same cost)\0Speed (same sharpness as before, next start)\0")) {
+                        m_fov_faster = fs == 1;
+                        keep("fovsize", fs == 1 ? "fovsize faster" : "fovsize sharper");
+                    }
+                    hint("Spend the saved pixels on sharpness or on speed.");
+                }
+                ui::end_drawer();
+            }
+            // "Image quality" renamed "Upscaling" (F11 reorganisation, author 13 Nov); Texture detail moved to the new Image quality below.
+            ui::end_drawer();
         }
-        if (ImGui::CollapsingHeader("Field of view", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ui::begin_drawer("##quality", "Upscaling & image quality", false)) {
             {
-                float fp = std::round(m_fov_scale.load() * 100.0f);
-                if (slider("Field of view (smaller = sharper)", fp, 70.0f, 100.0f, fp >= 99.5f ? "100%% (full)" : "%.0f%%", 1.0f)) {
-                    m_fov_scale = std::clamp(fp / 100.0f, 0.7f, 1.0f);
-                    keep("fovnarrow", fmt::format("fovnarrow {:.2f}", m_fov_scale.load()));
-                }
-                hint("Draws a narrower view, so the middle is sharper. 100%: the headset's full view.");
-            }
-            if (m_fov_exact.load()) {
-                int fs = m_fov_faster.load() ? 1 : 0;
-                if (combo("Use the pixels it saves for", &fs, "A sharper image (same cost)\0Speed (same sharpness as before, next start)\0")) {
-                    m_fov_faster = fs == 1;
-                    keep("fovsize", fs == 1 ? "fovsize faster" : "fovsize sharper");
-                }
-                hint("Spend the saved pixels on sharpness or on speed.");
-            }
-        }
-        // "Image quality" renamed "Upscaling" (F11 reorganisation, author 13 Nov); Texture detail moved to the new Image quality below.
-        if (ImGui::CollapsingHeader("Upscaling", ImGuiTreeNodeFlags_DefaultOpen)) {
-            v = fc5::dlss::enabled();
-            if (ImGui::Checkbox("DLSS", &v)) {
-                fc5::dlss::set_enabled(v);
-                m_persist["dlss"] = v ? "dlss on" : "dlss off";
-                save_settings();
-            }
-            hint("Uses NVIDIA DLSS for each eye. Off: the game's own anti-aliasing.");
-            if (fc5::upscaler::installed()) {
-                int us = fc5::upscaler::current();
-                const int us_start = fc5::upscaler::at_start();
-                if (combo("Upscaler", &us, "DLSS\0FSR 3.1\0FSR through FFX (FSR 4 on Radeon RX 9000, heavier)\0FSR 2.2\0")) fc5::upscaler::set(us);
-                if (!fc5::upscaler::last_error().empty()) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s", fc5::upscaler::last_error().c_str());
-                hint("Which upscaler to use: DLSS or FSR (through OptiScaler). Applies at the next start.");
-                if (fc5::upscaler::current() != us_start) ImGui::TextColored(kAccent, "Restart the game to apply the upscaler");
-            }
-            if (!fc5::dlss::enabled() && g_force_w > 0 && g_out_w > g_force_w + 8) {
-                // dlssoffres: turned off while the game renders below the eye size (DLSS upscaling): the picture is stretched.
-                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "The game renders at %ux%u, stretched to the eye size %ux%u.", g_force_w, g_force_h, g_out_w, g_out_h);
-                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game: without DLSS it then renders at the eye size.");
-            }
-            // "Exact head motion for DLSS" (dlsscammv on/off) is gone from here (F11 review, author 24 Oct): Debug > DLSS, anti-aliasing and
-            // post effects > "DLSS motion vectors" sets the same dlsscammv, "Game motion vectors only" being off.
-            {
-                static const float kRatios[] = { 1.0f, 0.67f, 0.58f, 0.50f };
-                const float        cur       = g_render_ratio_next > 0.0f ? g_render_ratio_next : g_render_ratio_start;
-                int                sel       = 0;
-                for (int i = 0; i < 4; ++i)
-                    if (std::abs(kRatios[i] - cur) < 0.02f) sel = i;
-                if (combo("DLSS render scale", &sel, "Native (DLAA)\0Quality (0.67)\0Balanced (0.58)\0Performance (0.50)\0")) {
-                    g_render_ratio_next = kRatios[sel];
-                    std::ofstream{ kResolutionFile } << fmt::format("auto {:.2f}\n", kRatios[sel]);
-                    spdlog::info("[Res] {} set to auto {:.2f}: applies at the next start", kResolutionFile, kRatios[sel]);
-                }
-                hint("How large the game renders before DLSS scales it up. Lower: faster. Applies at the next start.");
-                if (g_render_ratio_next > 0.0f && std::abs(g_render_ratio_next - g_render_ratio_start) > 0.01f) ImGui::TextColored(kAccent, "Restart the game to apply the render scale");
-            }
-            if (level >= 1) {
-                float sh = fc5::dlss::sharpness();
-                if (slider("DLSS sharpening", sh, 0.0f, 1.0f, "%.2f", 0.05f)) {
-                    fc5::dlss::set_sharpness(sh);
-                    m_persist["dlsssharp"] = fmt::format("dlsssharp {:.2f}", sh);
+                v = fc5::dlss::enabled();
+                if (fc5::vodka::toggle("DLSS", &v)) {
+                    fc5::dlss::set_enabled(v);
+                    m_persist["dlss"] = v ? "dlss on" : "dlss off";
                     save_settings();
                 }
-                // Presets: J (10) / K (11) = DLSS 4 transformer; L (12) / M (13) = DLSS 4.5 second-generation transformer (310.5+ library).
-                const int pr   = fc5::dlss::preset();
-                int       model = pr == 11 ? 1 : pr == 10 ? 2 : pr == 12 ? 3 : pr == 13 ? 4 : 0;
-                if (combo("DLSS model", &model, "Library default\0Transformer (preset K, recommended)\0Transformer (preset J)\0DLSS 4.5 transformer (preset L)\0DLSS 4.5 transformer (preset M)\0")) {
-                    const int p = model == 1 ? 11 : model == 2 ? 10 : model == 3 ? 12 : model == 4 ? 13 : 0;
-                    fc5::dlss::set_preset(p);
-                    m_persist["dlsspreset"] = fmt::format("dlsspreset {}", p);
-                    save_settings();
+                hint("Uses NVIDIA DLSS for each eye. Off: the game's own anti-aliasing.");
+                if (fc5::upscaler::installed()) {
+                    int us = fc5::upscaler::current();
+                    const int us_start = fc5::upscaler::at_start();
+                    if (combo("Upscaler", &us, "DLSS\0FSR 3.1\0FSR through FFX (FSR 4 on Radeon RX 9000, heavier)\0FSR 2.2\0")) fc5::upscaler::set(us);
+                    if (!fc5::upscaler::last_error().empty()) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s", fc5::upscaler::last_error().c_str());
+                    hint("Which upscaler to use: DLSS or FSR (through OptiScaler). Applies at the next start.");
+                    if (fc5::upscaler::current() != us_start) ImGui::TextColored(kAccent, "Restart the game to apply the upscaler");
                 }
-                hint("Preset K (default) keeps the ground sharp.");
-                // Foveated DLSS (dlssfovea): in F11 Experimental since hotfix 1.0.1 (author 16 Nov 22:07Z).
-                int               step  = (int)std::lround(m_res_scale.load() * 10.0f);
-                const std::string label = fmt::format("x{:.1f}", step / 10.0f);
-                if (slider_int("Resolution multiplier", step, 10, 20, label.c_str(), 1)) {
-                    m_res_scale           = step / 10.0f;
-                    m_persist["resscale"] = fmt::format("resscale {:.1f}", step / 10.0f);
-                    save_settings();
+                if (!fc5::dlss::enabled() && g_force_w > 0 && g_out_w > g_force_w + 8) {
+                    // dlssoffres: turned off while the game renders below the eye size (DLSS upscaling): the picture is stretched.
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "The game renders at %ux%u, stretched to the eye size %ux%u.", g_force_w, g_force_h, g_out_w, g_out_h);
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game: without DLSS it then renders at the eye size.");
                 }
-                hint("Scales the headset images and the game's render size. Applies at the next start.");
-                ImGui::TextDisabled("Eye images %ux%u (x%.1f), game renders %ux%u%s; DLSS: %s", g_out_w, g_out_h, g_res_scale_start, g_force_w, g_force_h,
-                                    g_force_w && g_out_w > g_force_w + 8 ? " (DLSS upscales)" : "", fc5::dlss::status().c_str());
-                const float want_ratio = g_render_ratio_next > 0.0f ? g_render_ratio_next : g_render_ratio_start;
-                const bool  differs    = std::abs(m_res_scale.load() - g_res_scale_start) > 0.01f || std::abs(want_ratio - g_render_ratio_start) > 0.01f;
-                if (differs || g_live_stage != 0) {
-                    if (differs) ImGui::TextColored(kAccent, "Restart the game to apply x%.1f, or:", m_res_scale.load());
-                    if (ImGui::Button(g_live_stage == 4 ? "Apply now (armed; with the slider put back, withdraws it)" : "Apply now (experimental)")) {
-                        const std::string err = live_request(m_res_scale.load(), want_ratio);
-                        if (!err.empty()) g_live_status = err;
-                        spdlog::info("[Res] F11 Apply now: {}", err.empty() ? std::string{ "requested" } : err);
-                    }
-                    hint("Then change Resolution in the game's video options to any value so the game rebuilds its images at the mod's size.");
-                }
-                if (!g_live_status.empty()) ImGui::TextDisabled("Live change: %s", g_live_status.c_str());
-            }
-        }
-        // Image quality (F11 reorganisation, author 13 Nov 19:14Z): far detail and texture detail at every level; the sun shadow
-        // detail, cascade distances and edges (were in Field of view and Debug > Sun shadows) at the Debug level.
-        if (ImGui::CollapsingHeader("Image quality", ImGuiTreeNodeFlags_DefaultOpen)) {
-            {
-                // lodfov (author 28 Oct, route A): the game's render config with LodScale / KillLodScale scaled, read at the game's start.
-                const float ls = fc5::lodfov::scale();
-                int         li = ls <= 0.0f ? 0 : ls > 0.78f ? 1 : ls > 0.6f ? 2 : 3;
-                if (combo("Far detail: LOD as at the flat FOV", &li, "Off (the game's own)\0A little more (x0.85)\0As on the flat screen (x0.70)\0More than flat (x0.50)\0")) {
-                    static const char* kv[] = { "off", "0.85", "on", "0.5" };
-                    fc5::lodfov::set(kv[li]);
-                    keep("lodfov", std::string{ "lodfov " } + kv[li]);
-                }
-                hint(fmt::format("Once the mod has asked the game for a 120 deg view (getting in or out of a vehicle, F11 Comfort), the game picks simpler "
-                                 "models and drops small objects sooner (its LOD x1.42). This hands it a render config with LodScale and KillLodScale lowered: "
-                                 "x0.70 = the flat screen's detail then. Before the first vehicle of a session x0.70 is finer than the flat screen and costs "
-                                 "about 3 ms per frame pair. Takes effect at the next game start. Now: {}.",
-                                 fc5::lodfov::describe()).c_str());
-            }
-            {
-                // texdetail (author 6 Nov): one item for the old
-                // "Texture detail (mip bias)" (mipbias, blur research 5 Nov: the material samplers, live; NVIDIA's guide log2(render/display)
-                // - 1, so -1 at DLAA; mipbiasauto adds the upscaling part) and "Distant ground texture detail" (vtbias: the terrain's virtual
-                // texture LOD bias in the changed render config, which the sampler bias does not reach; next start). Same three steps, one
-                // saved line (mipbias). Shown at every menu level, as the ground item was.
-                const float mb = m_mip_bias_extra.load();
-                int         mi = mb > -0.25f ? 0 : mb > -0.75f ? 1 : 2;
-                if (combo("Texture detail", &mi, "The game's (0)\0Sharper (-0.5)\0Sharpest (-1.0, NVIDIA's value for DLAA)\0")) {
-                    static const float kv[] = { 0.0f, -0.5f, -1.0f };
-                    m_mip_bias_extra = kv[mi];
-                    fc5::lodfov::set_vt_bias(fmt::format("{:.2f}", kv[mi]));
-                    m_persist.erase("vtbias");
-                    keep("mipbias", fmt::format("mipbias {:.1f}", kv[mi]));
-                    spdlog::info("[Samplers] F11 texture detail: mipbias {:+.1f} (surfaces now), vtbias {:+.1f} (distant ground, next start)", kv[mi], kv[mi]);
-                }
-                const float vb_now = fc5::lodfov::vt_bias_active(), vb_next = fc5::lodfov::vt_bias();
-                hint(fmt::format("Sharper textures under DLSS, which averages several frames and can show finer detail than one frame. Surfaces change "
-                                 "now (compare with the head still, then with slow turns); the distant ground, drawn from the game's terrain texture "
-                                 "cache, changes at the next game start. Too sharp shimmers on fine patterns (fences, gravel) or costs video memory. "
-                                 "Distant ground now: {:+.1f}.", vb_now).c_str());
-                if (std::abs(vb_next - vb_now) > 0.01f) ImGui::TextColored(kAccent, "Restart the game to apply the distant ground's texture detail");
-                if (level >= 1) {
-                    bool cb = m_clamp_bias.load();
-                    if (ImGui::Checkbox("Sharpen clamped foliage / decal textures", &cb)) {
-                        m_clamp_bias = cb;
-                        keep("clampbias", cb ? "clampbias on" : "clampbias off");
-                        spdlog::info("[Samplers] F11 clampbias {}", cb ? "on" : "off");
-                    }
-                    hint("Also applies anisotropic filtering and texture mip bias to clamped 3D material samplers (foliage cards, decals) that already use anisotropy or negative LOD bias. Live, saved.");
-                }
-            }
-            if (level >= 2) {
-                section("Shadow smoothing");
+                // "Exact head motion for DLSS" (dlsscammv on/off) is gone from here (F11 review, author 24 Oct): Debug > DLSS, anti-aliasing and
+                // post effects > "DLSS motion vectors" sets the same dlsscammv, "Game motion vectors only" being off.
                 {
-                    // shadowres (blur research 5 Nov): the sun's cascaded shadow map size, in the same changed render config. One item now (was in
-                    // Display > Field of view at every level and again in Debug > Sun shadows; author 13 Nov: here, Debug level).
-                    const int sr = fc5::lodfov::shadow_res();
-                    int       si = sr <= 0 ? 0 : sr <= 2048 ? 1 : sr <= 3072 ? 2 : 3;
-                    if (combo("Sun shadow detail (shadow map size)", &si, "The game's (1536)\0Finer (2048)\0As on the flat screen (3072)\0Finest (4096)\0")) {
-                        static const char* kv[] = { "off", "2048", "3072", "4096" };
-                        fc5::lodfov::set_shadow_res(kv[si]);
-                        keep("shadowres", std::string{ "shadowres " } + kv[si]);
+                    static const float kRatios[] = { 1.0f, 0.67f, 0.58f, 0.50f };
+                    const float        cur       = g_render_ratio_next > 0.0f ? g_render_ratio_next : g_render_ratio_start;
+                    int                sel       = 0;
+                    for (int i = 0; i < 4; ++i)
+                        if (std::abs(kRatios[i] - cur) < 0.02f) sel = i;
+                    if (combo("DLSS render scale", &sel, "Native (DLAA)\0Quality (0.67)\0Balanced (0.58)\0Performance (0.50)\0")) {
+                        g_render_ratio_next = kRatios[sel];
+                        std::ofstream{ kResolutionFile } << fmt::format("auto {:.2f}\n", kRatios[sel]);
+                        spdlog::info("[Res] {} set to auto {:.2f}: applies at the next start", kResolutionFile, kRatios[sel]);
                     }
-                    hint(fmt::format("The sun's shadow cascades are fitted to cover both eyes (about 117 deg, against the flat screen's 75), so each "
-                                     "shadow pixel covers about 2 times as much ground and shadow edges look soft. 3072 gives back the flat screen's detail "
-                                     "per metre. The cascades cost about 0.8 ms per eye pair at 2048 (simulator). Takes effect at the next game start. Now: {}.",
-                                     fc5::lodfov::shadow_res_active() > 0 ? std::to_string(fc5::lodfov::shadow_res_active()) : std::string{ "the game's" }).c_str());
+                    hint("How large the game renders before DLSS scales it up. Lower: faster. Applies at the next start.");
+                    if (g_render_ratio_next > 0.0f && std::abs(g_render_ratio_next - g_render_ratio_start) > 0.01f) ImGui::TextColored(kAccent, "Restart the game to apply the render scale");
+                }
+                if (level >= 1 && ui::begin_drawer("##dlss", "DLSS tuning & resolution", false)) {
+                    float sh = fc5::dlss::sharpness();
+                    if (slider("DLSS sharpening", sh, 0.0f, 1.0f, "%.2f", 0.05f)) {
+                        fc5::dlss::set_sharpness(sh);
+                        m_persist["dlsssharp"] = fmt::format("dlsssharp {:.2f}", sh);
+                        save_settings();
+                    }
+                    // Presets: J (10) / K (11) = DLSS 4 transformer; L (12) / M (13) = DLSS 4.5 second-generation transformer (310.5+ library).
+                    const int pr   = fc5::dlss::preset();
+                    int       model = pr == 11 ? 1 : pr == 10 ? 2 : pr == 12 ? 3 : pr == 13 ? 4 : 0;
+                    if (combo("DLSS model", &model, "Library default\0Transformer (preset K, recommended)\0Transformer (preset J)\0DLSS 4.5 transformer (preset L)\0DLSS 4.5 transformer (preset M)\0")) {
+                        const int p = model == 1 ? 11 : model == 2 ? 10 : model == 3 ? 12 : model == 4 ? 13 : 0;
+                        fc5::dlss::set_preset(p);
+                        m_persist["dlsspreset"] = fmt::format("dlsspreset {}", p);
+                        save_settings();
+                    }
+                    hint("Preset K (default) keeps the ground sharp.");
+                    // Foveated DLSS (dlssfovea): in F11 Experimental since hotfix 1.0.1 (author 16 Nov 22:07Z).
+                    int               step  = (int)std::lround(m_res_scale.load() * 10.0f);
+                    const std::string label = fmt::format("x{:.1f}", step / 10.0f);
+                    if (slider_int("Resolution multiplier", step, 10, 20, label.c_str(), 1)) {
+                        m_res_scale           = step / 10.0f;
+                        m_persist["resscale"] = fmt::format("resscale {:.1f}", step / 10.0f);
+                        save_settings();
+                    }
+                    hint("Scales the headset images and the game's render size. Applies at the next start.");
+                    ImGui::TextDisabled("Eye images %ux%u (x%.1f), game renders %ux%u%s; DLSS: %s", g_out_w, g_out_h, g_res_scale_start, g_force_w, g_force_h,
+                                        g_force_w && g_out_w > g_force_w + 8 ? " (DLSS upscales)" : "", fc5::dlss::status().c_str());
+                    const float want_ratio = g_render_ratio_next > 0.0f ? g_render_ratio_next : g_render_ratio_start;
+                    const bool  differs    = std::abs(m_res_scale.load() - g_res_scale_start) > 0.01f || std::abs(want_ratio - g_render_ratio_start) > 0.01f;
+                    if (differs || g_live_stage != 0) {
+                        if (differs) ImGui::TextColored(kAccent, "Restart the game to apply x%.1f, or:", m_res_scale.load());
+                        if (ImGui::Button(g_live_stage == 4 ? "Apply now (armed; with the slider put back, withdraws it)" : "Apply now (experimental)")) {
+                            const std::string err = live_request(m_res_scale.load(), want_ratio);
+                            if (!err.empty()) g_live_status = err;
+                            spdlog::info("[Res] F11 Apply now: {}", err.empty() ? std::string{ "requested" } : err);
+                        }
+                        hint("Then change Resolution in the game's video options to any value so the game rebuilds its images at the mod's size.");
+                    }
+                    if (!g_live_status.empty()) ImGui::TextDisabled("Live change: %s", g_live_status.c_str());
+                    ui::end_drawer();
+                }
+            }
+            // Image quality (F11 reorganisation, author 13 Nov 19:14Z): far detail and texture detail at every level; the sun shadow
+            // detail, cascade distances and edges (were in Field of view and Debug > Sun shadows) at the Debug level.
+            if (ui::begin_drawer("Image quality", "Image quality", false)) {
+                {
+                    // lodfov (author 28 Oct, route A): the game's render config with LodScale / KillLodScale scaled, read at the game's start.
+                    const float ls = fc5::lodfov::scale();
+                    int         li = ls <= 0.0f ? 0 : ls > 0.78f ? 1 : ls > 0.6f ? 2 : 3;
+                    if (combo("Far detail: LOD as at the flat FOV", &li, "Off (the game's own)\0A little more (x0.85)\0As on the flat screen (x0.70)\0More than flat (x0.50)\0")) {
+                        static const char* kv[] = { "off", "0.85", "on", "0.5" };
+                        fc5::lodfov::set(kv[li]);
+                        keep("lodfov", std::string{ "lodfov " } + kv[li]);
+                    }
+                    hint(fmt::format("Once the mod has asked the game for a 120 deg view (getting in or out of a vehicle, F11 Comfort), the game picks simpler "
+                                     "models and drops small objects sooner (its LOD x1.42). This hands it a render config with LodScale and KillLodScale lowered: "
+                                     "x0.70 = the flat screen's detail then. Before the first vehicle of a session x0.70 is finer than the flat screen and costs "
+                                     "about 3 ms per frame pair. Takes effect at the next game start. Now: {}.",
+                                     fc5::lodfov::describe()).c_str());
                 }
                 {
-                    // sunranges (shadow clarity 7 Nov): the three cascades' far distances, in the same changed render config.
-                    static const char* kRv[] = { "off", "3/8/30", "3/9/24", "4/11/45" };
-                    const std::string  cur = fc5::lodfov::sun_ranges();
-                    int                ri  = 0;
-                    for (int i = 1; i < 4; ++i) if (cur == kRv[i]) ri = i;
-                    if (combo("Sun shadow cascade distances", &ri, "The game's (4 / 11 / 30 m)\0Sharper 3-8 m (3 / 8 / 30 m)\0Sharper 3-9 m, shorter (3 / 9 / 24 m)\0Sharp shadows farther (4 / 11 / 45 m)\0")) {
-                        fc5::lodfov::set_sun_ranges(kRv[ri]);
-                        keep("sunranges", std::string{ "sunranges " } + kRv[ri]);
+                    // texdetail (author 6 Nov): one item for the old
+                    // "Texture detail (mip bias)" (mipbias, blur research 5 Nov: the material samplers, live; NVIDIA's guide log2(render/display)
+                    // - 1, so -1 at DLAA; mipbiasauto adds the upscaling part) and "Distant ground texture detail" (vtbias: the terrain's virtual
+                    // texture LOD bias in the changed render config, which the sampler bias does not reach; next start). Same three steps, one
+                    // saved line (mipbias). Shown at every menu level, as the ground item was.
+                    const float mb = m_mip_bias_extra.load();
+                    int         mi = mb > -0.25f ? 0 : mb > -0.75f ? 1 : 2;
+                    if (combo("Texture detail", &mi, "The game's (0)\0Sharper (-0.5)\0Sharpest (-1.0, NVIDIA's value for DLAA)\0")) {
+                        static const float kv[] = { 0.0f, -0.5f, -1.0f };
+                        m_mip_bias_extra = kv[mi];
+                        fc5::lodfov::set_vt_bias(fmt::format("{:.2f}", kv[mi]));
+                        m_persist.erase("vtbias");
+                        keep("mipbias", fmt::format("mipbias {:.1f}", kv[mi]));
+                        spdlog::info("[Samplers] F11 texture detail: mipbias {:+.1f} (surfaces now), vtbias {:+.1f} (distant ground, next start)", kv[mi], kv[mi]);
                     }
-                    hint(fmt::format("Where each of the three sharp sun cascades ends. The middle one is nearly as wide as the far one, so shadows a few metres "
-                                     "away are the softest: ending it sooner makes them sharper, and the far cascade takes the rest. 45 m: sharp shadows "
-                                     "farther out, each a little coarser. Test; takes effect at the next game start. Now: {}.", fc5::lodfov::sun_ranges_active()).c_str());
+                    const float vb_now = fc5::lodfov::vt_bias_active(), vb_next = fc5::lodfov::vt_bias();
+                    hint(fmt::format("Sharper textures under DLSS, which averages several frames and can show finer detail than one frame. Surfaces change "
+                                     "now (compare with the head still, then with slow turns); the distant ground, drawn from the game's terrain texture "
+                                     "cache, changes at the next game start. Too sharp shimmers on fine patterns (fences, gravel) or costs video memory. "
+                                     "Distant ground now: {:+.1f}.", vb_now).c_str());
+                    if (std::abs(vb_next - vb_now) > 0.01f) ImGui::TextColored(kAccent, "Restart the game to apply the distant ground's texture detail");
+                    if (level >= 1) {
+                        bool cb = m_clamp_bias.load();
+                        if (ui::toggle("Sharpen clamped foliage / decal textures", &cb)) {
+                            m_clamp_bias = cb;
+                            keep("clampbias", cb ? "clampbias on" : "clampbias off");
+                            spdlog::info("[Samplers] F11 clampbias {}", cb ? "on" : "off");
+                        }
+                        hint("Also applies anisotropic filtering and texture mip bias to clamped 3D material samplers (foliage cards, decals) that already use anisotropy or negative LOD bias. Live, saved.");
+                    }
                 }
+                if (level >= 2) {
+                    section("Shadow smoothing");
+                    {
+                        // shadowres (blur research 5 Nov): the sun's cascaded shadow map size, in the same changed render config. One item now (was in
+                        // Display > Field of view at every level and again in Debug > Sun shadows; author 13 Nov: here, Debug level).
+                        const int sr = fc5::lodfov::shadow_res();
+                        int       si = sr <= 0 ? 0 : sr <= 2048 ? 1 : sr <= 3072 ? 2 : 3;
+                        if (combo("Sun shadow detail (shadow map size)", &si, "The game's (1536)\0Finer (2048)\0As on the flat screen (3072)\0Finest (4096)\0")) {
+                            static const char* kv[] = { "off", "2048", "3072", "4096" };
+                            fc5::lodfov::set_shadow_res(kv[si]);
+                            keep("shadowres", std::string{ "shadowres " } + kv[si]);
+                        }
+                        hint(fmt::format("The sun's shadow cascades are fitted to cover both eyes (about 117 deg, against the flat screen's 75), so each "
+                                         "shadow pixel covers about 2 times as much ground and shadow edges look soft. 3072 gives back the flat screen's detail "
+                                         "per metre. The cascades cost about 0.8 ms per eye pair at 2048 (simulator). Takes effect at the next game start. Now: {}.",
+                                         fc5::lodfov::shadow_res_active() > 0 ? std::to_string(fc5::lodfov::shadow_res_active()) : std::string{ "the game's" }).c_str());
+                    }
+                    {
+                        // sunranges (shadow clarity 7 Nov): the three cascades' far distances, in the same changed render config.
+                        static const char* kRv[] = { "off", "3/8/30", "3/9/24", "4/11/45" };
+                        const std::string  cur = fc5::lodfov::sun_ranges();
+                        int                ri  = 0;
+                        for (int i = 1; i < 4; ++i) if (cur == kRv[i]) ri = i;
+                        if (combo("Sun shadow cascade distances", &ri, "The game's (4 / 11 / 30 m)\0Sharper 3-8 m (3 / 8 / 30 m)\0Sharper 3-9 m, shorter (3 / 9 / 24 m)\0Sharp shadows farther (4 / 11 / 45 m)\0")) {
+                            fc5::lodfov::set_sun_ranges(kRv[ri]);
+                            keep("sunranges", std::string{ "sunranges " } + kRv[ri]);
+                        }
+                        hint(fmt::format("Where each of the three sharp sun cascades ends. The middle one is nearly as wide as the far one, so shadows a few metres "
+                                         "away are the softest: ending it sooner makes them sharper, and the far cascade takes the rest. 45 m: sharp shadows "
+                                         "farther out, each a little coarser. Test; takes effect at the next game start. Now: {}.", fc5::lodfov::sun_ranges_active()).c_str());
+                    }
+                    {
+                        // sunsize, sunsizemax (shadow clarity 7 Nov): live, saved.
+                        static const float kSv[] = { 1.0f, 0.75f, 0.5f, 0.3f };
+                        const float        ss   = m_sun_size.load();
+                        int                si2  = 0;
+                        for (int i = 1; i < 4; ++i) if (std::abs(ss - kSv[i]) < 0.01f) si2 = i;
+                        if (combo("Sun shadow edges", &si2, "The game's softness\0Crisper (x0.75)\0Sharp (x0.5)\0Hard (x0.3)\0")) {
+                            m_sun_size = kSv[si2];
+                            m_sun_size_logged = 2;
+                            keep("sunsize", fmt::format("sunsize {:.2f}", kSv[si2]));
+                        }
+                        hint("How soft sun shadow edges get farther from what casts them. Smaller: harder edges. Command sunsize.");
+                    }
+                }
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Effects", "Effects", false)) {
                 {
-                    // sunsize, sunsizemax (shadow clarity 7 Nov): live, saved.
-                    static const float kSv[] = { 1.0f, 0.75f, 0.5f, 0.3f };
-                    const float        ss   = m_sun_size.load();
-                    int                si2  = 0;
-                    for (int i = 1; i < 4; ++i) if (std::abs(ss - kSv[i]) < 0.01f) si2 = i;
-                    if (combo("Sun shadow edges", &si2, "The game's softness\0Crisper (x0.75)\0Sharp (x0.5)\0Hard (x0.3)\0")) {
-                        m_sun_size = kSv[si2];
-                        m_sun_size_logged = 2;
-                        keep("sunsize", fmt::format("sunsize {:.2f}", kSv[si2]));
+                    float lo = m_lake_overscan.load();
+                    if (lo < 0.3f) lo = 1.625f;
+                    if (slider("Water detail at shorelines (area the lake data covers)", lo, 0.4f, 1.625f, lo >= 1.62f ? "1.625 (game)" : "%.2f", 0.05f)) {
+                        m_lake_overscan = lo >= 1.62f ? 0.0f : lo;
+                        keep("lakeoverscan", lo >= 1.62f ? std::string{ "lakeoverscan off" } : fmt::format("lakeoverscan {:.2f}", lo));
                     }
-                    hint("How soft sun shadow edges get farther from what casts them. Smaller: harder edges. Command sunsize.");
+                    hint("Smaller: sharper water edges at shorelines. 1.625 is the game's own.");
+                    bool nd = g_no_dof.load();
+                    if (fc5::vodka::toggle("No depth of field (the gun's sights and stock stay sharp)", &nd)) m_ui_cmds += nd ? "nodof on\n" : "nodof off\n";
+                    hint("Turns off the game's depth-of-field blur, so your gun's sights and stock stay sharp.");
+                    // From Debug > Mandatory > Anti-aliasing and post effects (author 24 Oct).
+                    bool vp = m_postfx_vr.load();
+                    if (fc5::vodka::toggle("No vignette or film grain (both eyes alike)", &vp)) {
+                        m_postfx_vr = vp;
+                        keep("vrpost", vp ? "vrpost on" : "vrpost off");
+                    }
+                    hint("Turns off the game's darkened edges and film grain, which looked different in each eye.");
+                    // From Debug > DLSS, anti-aliasing and post effects (author 24 Oct 11:17: the on-screen effects too).
+                    bool pc = m_post_clean.load();
+                    if (fc5::vodka::toggle("No chromatic aberration or post distortion in the headset", &pc)) {
+                        m_post_clean = pc;
+                        keep("postclean", pc ? "postclean on" : "postclean off");
+                        spdlog::info("[F11] postclean {}", pc ? "on" : "off");
+                    }
+                    hint("Turns off the game's colour fringes and flat-screen distortion.");
                 }
+                ui::end_drawer();
             }
-        }
-        if (ImGui::CollapsingHeader("Effects", ImGuiTreeNodeFlags_DefaultOpen)) {
-            {
-                float lo = m_lake_overscan.load();
-                if (lo < 0.3f) lo = 1.625f;
-                if (slider("Water detail at shorelines (area the lake data covers)", lo, 0.4f, 1.625f, lo >= 1.62f ? "1.625 (game)" : "%.2f", 0.05f)) {
-                    m_lake_overscan = lo >= 1.62f ? 0.0f : lo;
-                    keep("lakeoverscan", lo >= 1.62f ? std::string{ "lakeoverscan off" } : fmt::format("lakeoverscan {:.2f}", lo));
+            if (level >= 1 && ui::begin_drawer("Scale", "Scale", false)) {
+                // From Comfort (author 24 Oct).
+                float s = m_world_scale.load();
+                // Saved as "scale" (21 Nov: like the smooth turn speed, the slider set it for the session only).
+                if (slider("World scale", s, 0.5f, 2.0f, "%.2f", 0.05f)) {
+                    m_world_scale = s;
+                    keep("scale", fmt::format("scale {:.2f}", s));
                 }
-                hint("Smaller: sharper water edges at shorelines. 1.625 is the game's own.");
-                bool nd = g_no_dof.load();
-                if (ImGui::Checkbox("No depth of field (the gun's sights and stock stay sharp)", &nd)) m_ui_cmds += nd ? "nodof on\n" : "nodof off\n";
-                hint("Turns off the game's depth-of-field blur, so your gun's sights and stock stay sharp.");
-                // From Debug > Mandatory > Anti-aliasing and post effects (author 24 Oct).
-                bool vp = m_postfx_vr.load();
-                if (ImGui::Checkbox("No vignette or film grain (both eyes alike)", &vp)) {
-                    m_postfx_vr = vp;
-                    keep("vrpost", vp ? "vrpost on" : "vrpost off");
-                }
-                hint("Turns off the game's darkened edges and film grain, which looked different in each eye.");
-                // From Debug > DLSS, anti-aliasing and post effects (author 24 Oct 11:17: the on-screen effects too).
-                bool pc = m_post_clean.load();
-                if (ImGui::Checkbox("No chromatic aberration or post distortion in the headset", &pc)) {
-                    m_post_clean = pc;
-                    keep("postclean", pc ? "postclean on" : "postclean off");
-                    spdlog::info("[F11] postclean {}", pc ? "on" : "off");
-                }
-                hint("Turns off the game's colour fringes and flat-screen distortion.");
+                hint("Above 1 the world looks bigger.");
+                ui::end_drawer();
             }
+            // The "Desktop window" section (normal desktop window with a title bar) left F11 (author 20 Oct 15:04); `window on|off` remains.
+            ui::end_drawer();
         }
-        if (level >= 1 && ImGui::CollapsingHeader("Scale", ImGuiTreeNodeFlags_DefaultOpen)) {
-            // From Comfort (author 24 Oct).
-            float s = m_world_scale.load();
-            // Saved as "scale" (21 Nov: like the smooth turn speed, the slider set it for the session only).
-            if (slider("World scale", s, 0.5f, 2.0f, "%.2f", 0.05f)) {
-                m_world_scale = s;
-                keep("scale", fmt::format("scale {:.2f}", s));
-            }
-            hint("Above 1 the world looks bigger.");
-        }
-        // The "Desktop window" section (normal desktop window with a title bar) left F11 (author 20 Oct 15:04); `window on|off` remains.
-        ImGui::EndChild();
-        ImGui::EndTabItem();
     }
 
     // HUD and menus on their own tab (author 2026-10-14: out of Display). Same switches and commands as before.
-    if (ImGui::BeginTabItem("HUD and menus", nullptr, tab_flag(8))) {
-        tab_body_begin();
-        // Each part opens and closes (author 30 Oct).
-        // "This menu in the headset" comes first (author 6 Nov 13:51).
-        if (level >= 1 && ImGui::CollapsingHeader("This menu in the headset", ImGuiTreeNodeFlags_DefaultOpen)) {
-            static auto vrm = VR::get();
-            vrm->get_overlay_component().draw_panel_options();
-            hint("Where the menu panel hangs and how big it is.");
-        }
+    if (page == 8) {
         int hm = m_hud_mode.load();
-        if (ImGui::CollapsingHeader("Game HUD", ImGuiTreeNodeFlags_DefaultOpen)) {
-            if (combo("Game HUD", &hm, "In the image\0On its own panel (default)\0Hidden\0")) {
-                m_hud_mode = hm;
-                keep("hudmode", fmt::format("hudmode {}", hm));
+        if (ui::begin_drawer("##hud", "Game HUD", false)) {
+            // Each part opens and closes (author 30 Oct).
+            // "This menu in the headset" comes first (author 6 Nov 13:51).
+            if (level >= 1 && ui::begin_drawer("This menu in the headset", "This menu in the headset", false)) {
+                static auto vrm = VR::get();
+                vrm->get_overlay_component().draw_panel_options();
+                hint("Where the menu panel hangs and how big it is.");
+                ui::end_drawer();
             }
-            hint("Where the compass, ammo and prompts go.");
-            if (hm == 0) {
-                bool hs = m_hud_screen.load();
-                if (ImGui::Checkbox("HUD as a screen in front of you (sharp, one image for both eyes)", &hs)) {
-                    m_hud_screen = hs;
-                    keep("hudscreen", hs ? "hudscreen on" : "hudscreen off");
-                }
-                hint("Shows the HUD as one sharp screen in front of you. Off: pasted on each eye's image.");
-                if (hs) {
-                    float sz = m_hud_size_deg.load(), hd = m_hud_distance.load(), hh = m_hud_height.load();
-                    if (slider("HUD screen size (deg across)", sz, 40.0f, 120.0f, "%.0f", 1.0f)) { m_hud_size_deg = sz; keep("hudsize", fmt::format("hudsize {:.0f}", sz)); }
-                    if (slider("HUD screen distance (m)", hd, 0.5f, 5.0f, "%.2f", 0.05f)) { m_hud_distance = hd; keep("huddist", fmt::format("huddist {:.2f}", hd)); }
-                    if (slider("HUD screen height (m)", hh, -1.0f, 1.0f, "%.2f", 0.05f)) { m_hud_height = hh; keep("hudheight", fmt::format("hudheight {:.2f}", hh)); }
-                    hint("How big the HUD screen is. 70 deg keeps the corners readable; 120 deg matches the game camera.");
-                }
-            }
-            if (hm == 1) {
-                bool fr = VR::s_fc5_hud_full_res;
-                if (ImGui::Checkbox("HUD panel at full resolution (after a restart)", &fr)) {
-                    VR::s_fc5_hud_full_res = fr;
-                    keep("hudfullres", fr ? "hudfullres on" : "hudfullres off");
-                }
-                hint("Draws the HUD panel at full resolution, so thin text stays readable. Applies at the next start.");
-                float hd = m_hud_distance.load(), hw = m_hud_width.load(), hh = m_hud_height.load();
-                if (slider("HUD panel distance (m)", hd, 0.5f, 3.0f, "%.2f", 0.05f)) { m_hud_distance = hd; keep("huddist", fmt::format("huddist {:.2f}", hd)); }
-                if (slider("HUD panel width (m)", hw, 0.5f, 3.0f, "%.2f", 0.05f)) { m_hud_width = hw; keep("hudscale", fmt::format("hudscale {:.2f}", hw)); }
-                if (slider("HUD panel height (m)", hh, -1.0f, 1.0f, "%.2f", 0.05f)) { m_hud_height = hh; keep("hudheight", fmt::format("hudheight {:.2f}", hh)); }
-                // "Hit indicators tint the world" (hudmul): in Debug > HUD and this menu (author 24 Oct).
-            }
-        }
-        if (ImGui::CollapsingHeader("Ammo on the wrist", ImGuiTreeNodeFlags_DefaultOpen)) fc5::wristammo::draw_menu(m_ui_cmds, hint);   // wristammo (FarCry5WristAmmo.cpp; author 5 Nov)
-        if (ImGui::CollapsingHeader("Button icons", ImGuiTreeNodeFlags_DefaultOpen)) fc5::padglyph::draw_menu(m_ui_cmds, hint);   // padglyphs (FarCry5PadGlyph.cpp; author 6 Nov)
-        if (hm == 1 && ImGui::CollapsingHeader("World markers")) {   // the HUD on its own panel only
             {
-                // F11 reorganisation (author 13 Nov 19:24Z): "World markers on their targets" (hudmarkers), "Limit the size of big markers"
-                // (hudmarkcap), the detection chevrons as HUD (hudprim), placed with the game's camera (hudprimcam) and the GPS route on the road
-                // (hudprimworld) are always on: their switches are gone, their sizes and distances stay.
-                float ms = m_hud_mark_size.load(), md = m_hud_mark_dist.load();
-                if (slider("World marker size", ms, 0.2f, 1.5f, "%.2f", 0.05f)) {
-                    m_hud_mark_size = ms;
-                    keep("hudmarksize", fmt::format("hudmarksize {:.2f}", ms));
+                if (combo("Game HUD", &hm, "In the image\0On its own panel (default)\0Hidden\0")) {
+                    m_hud_mode = hm;
+                    keep("hudmode", fmt::format("hudmode {}", hm));
                 }
-                hint("Size of the world markers. 1: the game's own size.");
-                float mx = m_hud_mark_max.load();
-                if (slider("Largest world marker (deg)", mx, 1.0f, 15.0f, "%.1f", 0.5f)) {
-                    m_hud_mark_max = mx;
-                    keep("hudmarkmax", fmt::format("hudmarkmax {:.1f}", mx));
+                hint("Where the compass, ammo and prompts go.");
+                if (hm == 0) {
+                    bool hs = m_hud_screen.load();
+                    if (fc5::vodka::toggle("HUD as a screen in front of you (sharp, one image for both eyes)", &hs)) {
+                        m_hud_screen = hs;
+                        keep("hudscreen", hs ? "hudscreen on" : "hudscreen off");
+                    }
+                    hint("Shows the HUD as one sharp screen in front of you. Off: pasted on each eye's image.");
+                    if (hs) {
+                        float sz = m_hud_size_deg.load(), hd = m_hud_distance.load(), hh = m_hud_height.load();
+                        if (slider("HUD screen size (deg across)", sz, 40.0f, 120.0f, "%.0f", 1.0f)) { m_hud_size_deg = sz; keep("hudsize", fmt::format("hudsize {:.0f}", sz)); }
+                        if (slider("HUD screen distance (m)", hd, 0.5f, 5.0f, "%.2f", 0.05f)) { m_hud_distance = hd; keep("huddist", fmt::format("huddist {:.2f}", hd)); }
+                        if (slider("HUD screen height (m)", hh, -1.0f, 1.0f, "%.2f", 0.05f)) { m_hud_height = hh; keep("hudheight", fmt::format("hudheight {:.2f}", hh)); }
+                        hint("How big the HUD screen is. 70 deg keeps the corners readable; 120 deg matches the game camera.");
+                    }
                 }
-                hint("The largest a world marker may look, in degrees.");
-                float mi = m_hud_mark_icon.load();
-                if (slider("Largest marker icon (deg)", mi, 0.5f, 6.0f, "%.1f", 0.1f)) {
-                    m_hud_mark_icon = mi;
-                    keep("hudmarkicon", fmt::format("hudmarkicon {:.1f}", mi));
+                if (hm == 1) {
+                    bool fr = VR::s_fc5_hud_full_res;
+                    if (fc5::vodka::toggle("HUD panel at full resolution (after a restart)", &fr)) {
+                        VR::s_fc5_hud_full_res = fr;
+                        keep("hudfullres", fr ? "hudfullres on" : "hudfullres off");
+                    }
+                    hint("Draws the HUD panel at full resolution, so thin text stays readable. Applies at the next start.");
+                    float hd = m_hud_distance.load(), hw = m_hud_width.load(), hh = m_hud_height.load();
+                    if (slider("HUD panel distance (m)", hd, 0.5f, 3.0f, "%.2f", 0.05f)) { m_hud_distance = hd; keep("huddist", fmt::format("huddist {:.2f}", hd)); }
+                    if (slider("HUD panel width (m)", hw, 0.5f, 3.0f, "%.2f", 0.05f)) { m_hud_width = hw; keep("hudscale", fmt::format("hudscale {:.2f}", hw)); }
+                    if (slider("HUD panel height (m)", hh, -1.0f, 1.0f, "%.2f", 0.05f)) { m_hud_height = hh; keep("hudheight", fmt::format("hudheight {:.2f}", hh)); }
+                    // "Hit indicators tint the world" (hudmul): in Debug > HUD and this menu (author 24 Oct).
                 }
-                hint("The largest a marker's icon may look, in degrees.");
-                float mst = m_hud_mark_smooth.load();
-                if (slider("World marker steadiness (s)", mst, 0.0f, 0.5f, "%.2f", 0.01f)) {
-                    m_hud_mark_smooth = mst;
-                    keep("hudmarksmooth", fmt::format("hudmarksmooth {:.2f}", mst));
-                }
-                hint("Markers follow their target smoothly over this time instead of jumping. 0: off.");
-                bool ma = m_hud_mark_aim.load();
-                if (ImGui::Checkbox("Markers on their targets with the gun turned away", &ma)) m_ui_cmds += ma ? "hudmarkaim on\n" : "hudmarkaim off\n";
-                hint("Markers stay on their targets even when your gun points away from where you look.");
-                if (slider("World marker distance (m)", md, 3.0f, 100.0f, "%.0f", 1.0f)) {
-                    m_hud_mark_dist = md;
-                    keep("hudmarkdist", fmt::format("hudmarkdist {:.0f}", md));
-                }
-                hint("How far away the world markers look.");
             }
+            ui::end_drawer();
         }
-        // "Tutorial pop-ups" (popupesc: B closes them; popuphold: the aim's mouse moves held while paused) are always on (F11 reorganisation,
-        // Author 13 Nov 19:24Z), so that section is gone.
-        if (ImGui::CollapsingHeader("Loading popup")) fc5::loadpopup::draw_menu(m_ui_cmds, hint);   // loadpopup (FarCry5LoadPopup.cpp)
-        if (ImGui::CollapsingHeader("Weapon tips popup")) fc5::firstgun::draw_menu(m_ui_cmds, hint);   // firstguntip (FarCry5FirstGun.cpp)
-        if (ImGui::CollapsingHeader("OFXR menu")) {   // ofxrmenu (FarCry5Stereo.h; author 30 Nov)
-            bool om = m_ofxr_menu_free.load();
-            if (ImGui::Checkbox("Free the mouse while OFXR's menu is open", &om)) m_ui_cmds += om ? "ofxrmenu on\n" : "ofxrmenu off\n";
-            ImGui::SameLine();
-            ImGui::TextDisabled("(menu key F%d, %s)", m_ofxr_menu_vk - VK_F1 + 1, m_ofxr_menu_open.load() ? "open now" : "closed");
-            bool hc = m_ofxr_hold_cursor.load();
-            if (ImGui::Checkbox("Test: also stop the game re-centring the cursor", &hc)) m_ui_cmds += hc ? "ofxrmenu cursor on\n" : "ofxrmenu cursor off\n";
-            hint("For testing (not saved). Off: OFXR handles the cursor itself. On: the 21F939FF behaviour, where the pointer drifted to a corner.");
-            hint("While OFXR's menu is open (its key, F10; Esc closes it), the cursor is free and the controllers drive that menu: right stick moves "
-                 "the pointer, right trigger clicks (hold to drag), left stick sends the arrow keys, A selects, B closes. The game gets no "
-                 "controller or mouse input meanwhile. Command ofxrmenu open|closed if the mod got out of step with OFXR.");
+        if (ui::begin_drawer("##panels", "Interface & popups", false)) {
+            if (ui::begin_drawer("Ammo on the wrist", "Ammo on the wrist", false)) {
+                fc5::wristammo::draw_menu(m_ui_cmds, hint);   // wristammo (FarCry5WristAmmo.cpp; author 5 Nov)
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Button icons", "Button icons", false)) {
+                fc5::padglyph::draw_menu(m_ui_cmds, hint);   // padglyphs (FarCry5PadGlyph.cpp; author 6 Nov)
+                ui::end_drawer();
+            }
+            if (hm == 1 && ui::begin_drawer("World markers", "World markers", false)) {   // the HUD on its own panel only
+                {
+                    // F11 reorganisation (author 13 Nov 19:24Z): "World markers on their targets" (hudmarkers), "Limit the size of big markers"
+                    // (hudmarkcap), the detection chevrons as HUD (hudprim), placed with the game's camera (hudprimcam) and the GPS route on the road
+                    // (hudprimworld) are always on: their switches are gone, their sizes and distances stay.
+                    float ms = m_hud_mark_size.load(), md = m_hud_mark_dist.load();
+                    if (slider("World marker size", ms, 0.2f, 1.5f, "%.2f", 0.05f)) {
+                        m_hud_mark_size = ms;
+                        keep("hudmarksize", fmt::format("hudmarksize {:.2f}", ms));
+                    }
+                    hint("Size of the world markers. 1: the game's own size.");
+                    float mx = m_hud_mark_max.load();
+                    if (slider("Largest world marker (deg)", mx, 1.0f, 15.0f, "%.1f", 0.5f)) {
+                        m_hud_mark_max = mx;
+                        keep("hudmarkmax", fmt::format("hudmarkmax {:.1f}", mx));
+                    }
+                    hint("The largest a world marker may look, in degrees.");
+                    float mi = m_hud_mark_icon.load();
+                    if (slider("Largest marker icon (deg)", mi, 0.5f, 6.0f, "%.1f", 0.1f)) {
+                        m_hud_mark_icon = mi;
+                        keep("hudmarkicon", fmt::format("hudmarkicon {:.1f}", mi));
+                    }
+                    hint("The largest a marker's icon may look, in degrees.");
+                    float mst = m_hud_mark_smooth.load();
+                    if (slider("World marker steadiness (s)", mst, 0.0f, 0.5f, "%.2f", 0.01f)) {
+                        m_hud_mark_smooth = mst;
+                        keep("hudmarksmooth", fmt::format("hudmarksmooth {:.2f}", mst));
+                    }
+                    hint("Markers follow their target smoothly over this time instead of jumping. 0: off.");
+                    bool ma = m_hud_mark_aim.load();
+                    if (fc5::vodka::toggle("Markers on their targets with the gun turned away", &ma)) m_ui_cmds += ma ? "hudmarkaim on\n" : "hudmarkaim off\n";
+                    hint("Markers stay on their targets even when your gun points away from where you look.");
+                    if (slider("World marker distance (m)", md, 3.0f, 100.0f, "%.0f", 1.0f)) {
+                        m_hud_mark_dist = md;
+                        keep("hudmarkdist", fmt::format("hudmarkdist {:.0f}", md));
+                    }
+                    hint("How far away the world markers look.");
+                }
+                ui::end_drawer();
+            }
+            // "Tutorial pop-ups" (popupesc: B closes them; popuphold: the aim's mouse moves held while paused) are always on (F11 reorganisation,
+            // Author 13 Nov 19:24Z), so that section is gone.
+            if (ui::begin_drawer("Loading popup", "Loading popup", false)) {
+                fc5::loadpopup::draw_menu(m_ui_cmds, hint);   // loadpopup (FarCry5LoadPopup.cpp)
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Weapon tips popup", "Weapon tips popup", false)) {
+                fc5::firstgun::draw_menu(m_ui_cmds, hint);   // firstguntip (FarCry5FirstGun.cpp)
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("##ofxrmenu", "OFXR menu", false)) {   // ofxrmenu (FarCry5Stereo.h; author 30 Nov)
+                bool om = m_ofxr_menu_free.load();
+                if (ui::toggle("Free the mouse while OFXR's menu is open", &om)) m_ui_cmds += om ? "ofxrmenu on\n" : "ofxrmenu off\n";
+                ImGui::TextDisabled("(menu key F%d, %s)", m_ofxr_menu_vk - VK_F1 + 1, m_ofxr_menu_open.load() ? "open now" : "closed");
+                bool hc = m_ofxr_hold_cursor.load();
+                if (ui::toggle("Test: also stop the game re-centring the cursor", &hc)) m_ui_cmds += hc ? "ofxrmenu cursor on\n" : "ofxrmenu cursor off\n";
+                hint("For testing (not saved). Off: OFXR handles the cursor itself. On: the 21F939FF behaviour, where the pointer drifted to a corner.");
+                hint("While OFXR's menu is open (its key, F10; Esc closes it), the cursor is free and the controllers drive that menu: right stick moves "
+                     "the pointer, right trigger clicks (hold to drag), left stick sends the arrow keys, A selects, B closes. The game gets no "
+                     "controller or mouse input meanwhile. Command ofxrmenu open|closed if the mod got out of step with OFXR.");
+                ui::end_drawer();
+            }
+            // At every menu level since the F11 reorganisation (author 13 Nov 19:24Z).
+            if (ui::begin_drawer("Menus, map and loading screens", "Menus, map and loading screens", false)) {
+                v = m_menu_screen.load();
+                if (fc5::vodka::toggle("Menus, map and loading screens on a flat screen", &v)) m_ui_cmds += v ? "menuscreen on\n" : "menuscreen off\n";
+                hint("Menus, the map and loading screens show on a flat screen in the dark. Off: menus float in front of your last game view.");
+                float mf = m_menu_fade_time.load();
+                if (slider("Menu fade (s)", mf, 0.0f, 1.0f, "%.2f", 0.05f)) {
+                    m_menu_fade_time = mf;
+                    keep("menufade", fmt::format("menufade {:.2f}", mf));
+                }
+                hint("How long menus fade in and out. 0: instant.");
+                float md = m_menu_distance.load();
+                if (slider("Flat screen distance (m)", md, 0.8f, 5.0f, "%.1f", 0.1f)) {
+                    m_menu_distance = md;
+                    keep("menudistance", fmt::format("menudistance {:.1f}", md));   // saved (21 Nov: it was for the session only)
+                }
+                bool mw = m_menu_whole.load();
+                if (fc5::vodka::toggle("Menu and loading pictures shown whole", &mw)) {
+                    m_menu_whole = mw;
+                    keep("menuwhole", mw ? "menuwhole on" : "menuwhole off");
+                }
+                hint("Shows menu and loading pictures whole, with blurred bands above and below. Off: they fill the screen with the sides cut.");
+                bool ms = m_map_sticky.load();
+                if (fc5::vodka::toggle("The map stays on the flat screen while it stands still", &ms)) {
+                    m_map_sticky = ms;
+                    keep("mapsticky", ms ? "mapsticky on" : "mapsticky off");
+                }
+                hint("The map stays on the flat screen until you close it, so all controls keep working in it.");
+                bool fb = m_menu_fast_back.load();
+                if (fc5::vodka::toggle("Back to VR as soon as play is back", &fb)) m_ui_cmds += fb ? "menufastback on\n" : "menufastback off\n";
+                hint("Returns to VR faster after a menu or the map closes.");
+                bool dmr = fc5::dlss::menu_release();
+                if (fc5::vodka::toggle("DLSS released in menus (frame generation off there)", &dmr)) m_ui_cmds += dmr ? "dlssmenurelease on\n" : "dlssmenurelease off\n";
+                hint("Releases DLSS in menus so frame generation tools stop there instead of blinking black.");
+                bool mp = runtimes::OpenXR::s_fc5_menu_proj.load();
+                if (fc5::vodka::toggle("Menus drawn into the 3D view (for frame generation)", &mp)) m_ui_cmds += mp ? "menuproj on\n" : "menuproj off\n";
+                hint("For testing: draws menus into the 3D view, for frame generation tools.");
+                bool bz = m_binoc_zoom.load();
+                if (fc5::vodka::toggle("Binoculars magnify the view", &bz)) {
+                    m_binoc_zoom = bz;
+                    keep("binoczoom", bz ? "binoczoom on" : "binoczoom off");
+                }
+                hint("With the binoculars up, the whole view is magnified.");
+                ui::end_drawer();
+            }
+            ui::end_drawer();
         }
-        // At every menu level since the F11 reorganisation (author 13 Nov 19:24Z).
-        if (ImGui::CollapsingHeader("Menus, map and loading screens")) {
-            v = m_menu_screen.load();
-            if (ImGui::Checkbox("Menus, map and loading screens on a flat screen", &v)) m_ui_cmds += v ? "menuscreen on\n" : "menuscreen off\n";
-            hint("Menus, the map and loading screens show on a flat screen in the dark. Off: menus float in front of your last game view.");
-            float mf = m_menu_fade_time.load();
-            if (slider("Menu fade (s)", mf, 0.0f, 1.0f, "%.2f", 0.05f)) {
-                m_menu_fade_time = mf;
-                keep("menufade", fmt::format("menufade {:.2f}", mf));
-            }
-            hint("How long menus fade in and out. 0: instant.");
-            float md = m_menu_distance.load();
-            if (slider("Flat screen distance (m)", md, 0.8f, 5.0f, "%.1f", 0.1f)) {
-                m_menu_distance = md;
-                keep("menudistance", fmt::format("menudistance {:.1f}", md));   // saved (21 Nov: it was for the session only)
-            }
-            bool mw = m_menu_whole.load();
-            if (ImGui::Checkbox("Menu and loading pictures shown whole", &mw)) {
-                m_menu_whole = mw;
-                keep("menuwhole", mw ? "menuwhole on" : "menuwhole off");
-            }
-            hint("Shows menu and loading pictures whole, with blurred bands above and below. Off: they fill the screen with the sides cut.");
-            bool ms = m_map_sticky.load();
-            if (ImGui::Checkbox("The map stays on the flat screen while it stands still", &ms)) {
-                m_map_sticky = ms;
-                keep("mapsticky", ms ? "mapsticky on" : "mapsticky off");
-            }
-            hint("The map stays on the flat screen until you close it, so all controls keep working in it.");
-            bool fb = m_menu_fast_back.load();
-            if (ImGui::Checkbox("Back to VR as soon as play is back", &fb)) m_ui_cmds += fb ? "menufastback on\n" : "menufastback off\n";
-            hint("Returns to VR faster after a menu or the map closes.");
-            bool dmr = fc5::dlss::menu_release();
-            if (ImGui::Checkbox("DLSS released in menus (frame generation off there)", &dmr)) m_ui_cmds += dmr ? "dlssmenurelease on\n" : "dlssmenurelease off\n";
-            hint("Releases DLSS in menus so frame generation tools stop there instead of blinking black.");
-            bool mp = runtimes::OpenXR::s_fc5_menu_proj.load();
-            if (ImGui::Checkbox("Menus drawn into the 3D view (for frame generation)", &mp)) m_ui_cmds += mp ? "menuproj on\n" : "menuproj off\n";
-            hint("For testing: draws menus into the 3D view, for frame generation tools.");
-            bool bz = m_binoc_zoom.load();
-            if (ImGui::Checkbox("Binoculars magnify the view", &bz)) {
-                m_binoc_zoom = bz;
-                keep("binoczoom", bz ? "binoczoom on" : "binoczoom off");
-            }
-            hint("With the binoculars up, the whole view is magnified.");
-        }
-        ImGui::EndChild();
-        ImGui::EndTabItem();
     }
 
     // Gesture-based control on its own tab (author 2026-10-14). Same switches and commands as before.
-    if (ImGui::BeginTabItem("Gestures", nullptr, tab_flag(9))) {
-        tab_body_begin();
+    if (page == 9) {
         // Each zone size and place saved as its command line; the Default buttons use the same (author 24 Oct 12:58).
         auto keep_size = [&](int g) {
             const std::string n = fc5::gesture::name(g);
@@ -27161,10 +27124,9 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
         // A slider narrowed to leave room for a "Default" button at the end of its line (*reset set when it is pressed); with reset
         // null only narrowed, so the other sliders of a group line up with the last one.
         auto slider_def = [&](const char* label, float& value, float lo, float hi, const char* format, float step, bool* reset) {
-            row(label);
             const ImGuiStyle& st = ImGui::GetStyle();
-            ImGui::SetNextItemWidth(-(ImGui::CalcTextSize("Default").x + st.FramePadding.x * 2.0f + st.ItemSpacing.x));
-            const bool changed = ImGui::SliderFloat((std::string{ "##" } + label).c_str(), &value, lo, hi, format);
+            const float reserve = ImGui::CalcTextSize("Default").x + st.FramePadding.x * 2.0f + st.ItemSpacing.x;
+            const bool changed = ui::slider((std::string{ "##" } + label).c_str(), &value, lo, hi, format, label, reserve);
             const bool nudged  = nudge(value, step, lo, hi);
             if (reset) {
                 ImGui::SameLine();
@@ -27172,39 +27134,13 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
             }
             return nudged || changed;
         };
-        if (ImGui::CollapsingHeader("Gesture zones and buzz")) {
-            bool zb = fc5::gesture::zone_buzz();
-            if (ImGui::Checkbox("Light buzz when a hand enters a gesture zone", &zb)) {
-                fc5::gesture::set_zone_buzz(zb);
-                keep("gesturebuzz", zb ? "gesturebuzz on" : "gesturebuzz off");
-            }
-            hint("A light buzz when your hand enters a gesture zone, and a firmer one when the gesture fires.");
-            // gesturezones (author 24 Oct).
-            bool zs = fc5::gesture::zone_show();
-            if (ImGui::Checkbox("Debug: show the gesture zones", &zs)) {
-                fc5::gesture::set_zone_show(zs);
-                spdlog::info("[F11] gesturezones {}", zs ? "on" : "off");
-            }
-            hint("Shows the gesture zones as see-through balls.");
-            if (ImGui::Button("All gesture zones and the sling back to default")) {
-                for (int g = 0; g < fc5::gesture::count(); ++g) reset_size(g);
-                fc5::gesture::reset_sling();
-                fc5::gesture::reset_throw();
-                fc5::gesture::reset_shoulder();
-                keep_sling_place();
-                keep_sling_zone();
-                keep_throw();
-                keep_shoulder();
-            }
-            hint("Puts every gesture zone and the sling back to their default places.");
-        }
         // One gesture: its switch, its zone. The sling and the throwable each open in their own section with their placement
         // (author 24 Oct: clickable subsections, closed by default).
         auto gesture_row = [&](int g) {
             ImGui::PushID(g);
             const std::string n  = fc5::gesture::name(g);
             bool              on = fc5::gesture::enabled(g);
-            if (ImGui::Checkbox(fc5::gesture::label(g), &on)) {
+            if (fc5::vodka::toggle(fc5::gesture::label(g), &on)) {
                 fc5::gesture::set_enabled(g, on);
                 keep(n.c_str(), n + (on ? " on" : " off"));
             }
@@ -27221,6 +27157,37 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
             ImGui::PopID();
         };
         int g_sling = -1, g_throw = -1, g_shoulder = -1, g_shoulder_l = -1, g_side = -1;
+        const bool zones_open = ui::begin_drawer("##zones", "Gesture zones", false);
+        if (zones_open)
+        {
+            bool zb = fc5::gesture::zone_buzz();
+            if (fc5::vodka::toggle("Light buzz when a hand enters a gesture zone", &zb)) {
+                fc5::gesture::set_zone_buzz(zb);
+                keep("gesturebuzz", zb ? "gesturebuzz on" : "gesturebuzz off");
+            }
+            hint("A light buzz when your hand enters a gesture zone, and a firmer one when the gesture fires.");
+            if (ui::begin_drawer("##zone-debug", "Show zones & reset placement", false)) {
+                // gesturezones (author 24 Oct).
+                bool zs = fc5::gesture::zone_show();
+                if (fc5::vodka::toggle("Debug: show the gesture zones", &zs)) {
+                    fc5::gesture::set_zone_show(zs);
+                    spdlog::info("[F11] gesturezones {}", zs ? "on" : "off");
+                }
+                hint("Shows the gesture zones as see-through balls.");
+                if (ImGui::Button("All gesture zones and the sling back to default")) {
+                    for (int g = 0; g < fc5::gesture::count(); ++g) reset_size(g);
+                    fc5::gesture::reset_sling();
+                    fc5::gesture::reset_throw();
+                    fc5::gesture::reset_shoulder();
+                    keep_sling_place();
+                    keep_sling_zone();
+                    keep_throw();
+                    keep_shoulder();
+                }
+                hint("Puts every gesture zone and the sling back to their default places.");
+                ui::end_drawer();
+            }
+        }
         for (int g = 0; g < fc5::gesture::count(); ++g) {
             const std::string n = fc5::gesture::name(g);
             if (n == "sling") g_sling = g;
@@ -27228,1055 +27195,1122 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
             else if (n == "shoulderswitch") g_shoulder = g;
             else if (n == "shoulderleft") g_shoulder_l = g;
             else if (n == "sidearm") g_side = g;
-            else gesture_row(g);
+            else if (zones_open) gesture_row(g);
         }
-        // The shoulders in their own section with their placement (author 24 Oct 12:16). The F11 Gestures sections hold every gesture's
-        // rows, the experimental ones labelled so (author 29 Oct 14:01). Each shoulder its own
-        // weapon slot (author 30 Oct). Not experimental since 6 Nov (author 21:03experimental\" from holster and shoulder weapon").
-        if (ImGui::CollapsingHeader("Shoulders: weapon slots")) {
-            auto slot_row = [&](int g, int right) {
-                if (g < 0) return;
-                gesture_row(g);
-                shoulder_slot_choice(right, right ? "Right shoulder takes slot" : "Left shoulder takes slot");   // also in Main
-            };
-            slot_row(g_shoulder_l, 0);
-            slot_row(g_shoulder, 1);
-            hint("Which game weapon slot this zone selects.");
-            float sp[3]{};
-            fc5::gesture::get_shoulder_place(sp);
-            float scm[3]{ sp[0] * 100.0f, sp[1] * 100.0f, sp[2] * 100.0f };
-            bool  sch = false, sdef = false;
-            sch |= slider_def("Shoulder zone: to the side of the head", scm[0], 0.0f, 50.0f, "%.0f cm", 1.0f, nullptr);
-            sch |= slider_def("Shoulder zone: below the eyes", scm[1], -20.0f, 60.0f, "%.0f cm", 1.0f, nullptr);
-            sch |= slider_def("Shoulder zone: behind the eyes", scm[2], -30.0f, 40.0f, "%.0f cm", 1.0f, &sdef);
-            if (sdef) {
-                fc5::gesture::reset_shoulder();
-                keep_shoulder();
-            } else if (sch) {
-                const float p[3]{ scm[0] / 100.0f, scm[1] / 100.0f, scm[2] / 100.0f };
-                fc5::gesture::set_shoulder_place(p);
-                keep_shoulder();
+        if (zones_open) {
+            // The shoulders in their own section with their placement (author 24 Oct 12:16). The F11 Gestures sections hold every gesture's
+            // rows, the experimental ones labelled so (author 29 Oct 14:01). Each shoulder its own
+            // weapon slot (author 30 Oct). Not experimental since 6 Nov (author 21:03experimental\" from holster and shoulder weapon").
+            if (ui::begin_drawer("Shoulders: weapon slots", "Shoulders: weapon slots", false)) {
+                auto slot_row = [&](int g, int right) {
+                    if (g < 0) return;
+                    gesture_row(g);
+                    shoulder_slot_choice(right, right ? "Right shoulder takes slot" : "Left shoulder takes slot");   // also in Main
+                };
+                slot_row(g_shoulder_l, 0);
+                slot_row(g_shoulder, 1);
+                hint("Which game weapon slot this zone selects.");
+                float sp[3]{};
+                fc5::gesture::get_shoulder_place(sp);
+                float scm[3]{ sp[0] * 100.0f, sp[1] * 100.0f, sp[2] * 100.0f };
+                bool  sch = false, sdef = false;
+                sch |= slider_def("Shoulder zone: to the side of the head", scm[0], 0.0f, 50.0f, "%.0f cm", 1.0f, nullptr);
+                sch |= slider_def("Shoulder zone: below the eyes", scm[1], -20.0f, 60.0f, "%.0f cm", 1.0f, nullptr);
+                sch |= slider_def("Shoulder zone: behind the eyes", scm[2], -30.0f, 40.0f, "%.0f cm", 1.0f, &sdef);
+                if (sdef) {
+                    fc5::gesture::reset_shoulder();
+                    keep_shoulder();
+                } else if (sch) {
+                    const float p[3]{ scm[0] / 100.0f, scm[1] / 100.0f, scm[2] / 100.0f };
+                    fc5::gesture::set_shoulder_place(p);
+                    keep_shoulder();
+                }
+                if (ImGui::Button("Shoulder zone: place and zone size back to default")) {
+                    fc5::gesture::reset_shoulder();
+                    keep_shoulder();
+                    if (g_shoulder >= 0) reset_size(g_shoulder);
+                    if (g_shoulder_l >= 0) reset_size(g_shoulder_l);
+                }
+                hint("Where the shoulder zones sit, and how big they are.");
+                // "Weapon taken from the shoulder" (shoulderdraw, shoulderinstant) is always on (F11 reorganisation, author 13 Nov 19:24Z).
+                ui::end_drawer();
             }
-            if (ImGui::Button("Shoulder zone: place and zone size back to default")) {
-                fc5::gesture::reset_shoulder();
-                keep_shoulder();
-                if (g_shoulder >= 0) reset_size(g_shoulder);
-                if (g_shoulder_l >= 0) reset_size(g_shoulder_l);
+            if (ui::begin_drawer("Sling", "Sling", false)) {
+                if (g_sling >= 0) gesture_row(g_sling);
+                // Where the sling holds the weapon (the zone above is around its grip).
+                float pos[3]{}, rot[3]{};
+                fc5::gesture::get_sling_place(pos, rot);
+                float cm[3]{ pos[0] * 100.0f, pos[1] * 100.0f, pos[2] * 100.0f };
+                bool  changed = false, pdef = false;
+                changed |= slider_def("Sling: grip to the right", cm[0], -40.0f, 40.0f, "%.0f cm", 1.0f, nullptr);
+                changed |= slider_def("Sling: grip below the eyes", cm[1], 0.0f, 90.0f, "%.0f cm", 1.0f, nullptr);
+                changed |= slider_def("Sling: grip in front", cm[2], -40.0f, 60.0f, "%.0f cm", 1.0f, nullptr);
+                changed |= slider_def("Sling: barrel to the left", rot[0], -180.0f, 180.0f, "%.0f deg", 5.0f, nullptr);
+                changed |= slider_def("Sling: barrel down", rot[1], -90.0f, 90.0f, "%.0f deg", 5.0f, nullptr);
+                changed |= slider_def("Sling: roll", rot[2], -180.0f, 180.0f, "%.0f deg", 5.0f, &pdef);
+                if (pdef) {
+                    fc5::gesture::reset_sling_place();
+                    keep_sling_place();
+                } else if (changed) {
+                    const float p[3]{ cm[0] / 100.0f, cm[1] / 100.0f, cm[2] / 100.0f };
+                    fc5::gesture::set_sling_place(p, rot);
+                    keep_sling_place();
+                }
+                hint("Where the slung weapon hangs. Moves the weapon and its zone together.");
+                // The zone alone, from the weapon's grip (author 24 Oct 12:16).
+                float zp[3]{};
+                fc5::gesture::get_sling_zone(zp);
+                float zcm[3]{ zp[0] * 100.0f, zp[1] * 100.0f, zp[2] * 100.0f };
+                bool  zch = false, zdef = false;
+                zch |= slider_def("Sling zone: to the right of the grip", zcm[0], -30.0f, 30.0f, "%.0f cm", 1.0f, nullptr);
+                zch |= slider_def("Sling zone: below the grip", zcm[1], -30.0f, 30.0f, "%.0f cm", 1.0f, nullptr);
+                zch |= slider_def("Sling zone: in front of the grip", zcm[2], -30.0f, 30.0f, "%.0f cm", 1.0f, &zdef);
+                if (zdef) {
+                    fc5::gesture::reset_sling_zone();
+                    keep_sling_zone();
+                } else if (zch) {
+                    const float o[3]{ zcm[0] / 100.0f, zcm[1] / 100.0f, zcm[2] / 100.0f };
+                    fc5::gesture::set_sling_zone(o);
+                    keep_sling_zone();
+                }
+                hint("Moves only the zone, not the weapon.");
+                if (ImGui::Button("Sling: weapon, zone and zone size back to default")) {
+                    fc5::gesture::reset_sling();
+                    keep_sling_place();
+                    keep_sling_zone();
+                    if (g_sling >= 0) reset_size(g_sling);
+                }
+                hint("Puts the sling's weapon and zone back to default.");
+                ui::end_drawer();
             }
-            hint("Where the shoulder zones sit, and how big they are.");
-            // "Weapon taken from the shoulder" (shoulderdraw, shoulderinstant) is always on (F11 reorganisation, author 13 Nov 19:24Z).
+            // sidearm (author 26 Oct; FarCry5Holster.cpp); not experimental since 6 Nov (author 21:03).
+            ui::end_drawer();
         }
-        if (ImGui::CollapsingHeader("Sling")) {
-            if (g_sling >= 0) gesture_row(g_sling);
-            // Where the sling holds the weapon (the zone above is around its grip).
-            float pos[3]{}, rot[3]{};
-            fc5::gesture::get_sling_place(pos, rot);
-            float cm[3]{ pos[0] * 100.0f, pos[1] * 100.0f, pos[2] * 100.0f };
-            bool  changed = false, pdef = false;
-            changed |= slider_def("Sling: grip to the right", cm[0], -40.0f, 40.0f, "%.0f cm", 1.0f, nullptr);
-            changed |= slider_def("Sling: grip below the eyes", cm[1], 0.0f, 90.0f, "%.0f cm", 1.0f, nullptr);
-            changed |= slider_def("Sling: grip in front", cm[2], -40.0f, 60.0f, "%.0f cm", 1.0f, nullptr);
-            changed |= slider_def("Sling: barrel to the left", rot[0], -180.0f, 180.0f, "%.0f deg", 5.0f, nullptr);
-            changed |= slider_def("Sling: barrel down", rot[1], -90.0f, 90.0f, "%.0f deg", 5.0f, nullptr);
-            changed |= slider_def("Sling: roll", rot[2], -180.0f, 180.0f, "%.0f deg", 5.0f, &pdef);
-            if (pdef) {
-                fc5::gesture::reset_sling_place();
-                keep_sling_place();
-            } else if (changed) {
-                const float p[3]{ cm[0] / 100.0f, cm[1] / 100.0f, cm[2] / 100.0f };
-                fc5::gesture::set_sling_place(p, rot);
-                keep_sling_place();
-            }
-            hint("Where the slung weapon hangs. Moves the weapon and its zone together.");
-            // The zone alone, from the weapon's grip (author 24 Oct 12:16).
-            float zp[3]{};
-            fc5::gesture::get_sling_zone(zp);
-            float zcm[3]{ zp[0] * 100.0f, zp[1] * 100.0f, zp[2] * 100.0f };
-            bool  zch = false, zdef = false;
-            zch |= slider_def("Sling zone: to the right of the grip", zcm[0], -30.0f, 30.0f, "%.0f cm", 1.0f, nullptr);
-            zch |= slider_def("Sling zone: below the grip", zcm[1], -30.0f, 30.0f, "%.0f cm", 1.0f, nullptr);
-            zch |= slider_def("Sling zone: in front of the grip", zcm[2], -30.0f, 30.0f, "%.0f cm", 1.0f, &zdef);
-            if (zdef) {
-                fc5::gesture::reset_sling_zone();
-                keep_sling_zone();
-            } else if (zch) {
-                const float o[3]{ zcm[0] / 100.0f, zcm[1] / 100.0f, zcm[2] / 100.0f };
-                fc5::gesture::set_sling_zone(o);
-                keep_sling_zone();
-            }
-            hint("Moves only the zone, not the weapon.");
-            if (ImGui::Button("Sling: weapon, zone and zone size back to default")) {
-                fc5::gesture::reset_sling();
-                keep_sling_place();
-                keep_sling_zone();
-                if (g_sling >= 0) reset_size(g_sling);
-            }
-            hint("Puts the sling's weapon and zone back to default.");
-        }
-        // sidearm (author 26 Oct; FarCry5Holster.cpp); not experimental since 6 Nov (author 21:03).
-        if (ImGui::CollapsingHeader("Holster: sidearm on the right hip")) {
-            if (g_side >= 0) gesture_row(g_side);
-            auto keep_hip = [&] {
-                float p[3]{}, r[3]{};
-                fc5::gesture::get_hip_place(p, r);
-                keep("sidearmpos", fmt::format("sidearmpos {:.2f} {:.2f} {:.2f}", p[0], p[1], p[2]));
-                keep("sidearmrot", fmt::format("sidearmrot {:.0f} {:.0f} {:.0f}", r[0], r[1], r[2]));
-            };
-            float pos[3]{}, rot[3]{};
-            fc5::gesture::get_hip_place(pos, rot);
-            float cm[3]{ pos[0] * 100.0f, pos[1] * 100.0f, pos[2] * 100.0f };
-            bool  changed = false, pdef = false;
-            changed |= slider_def("Sidearm: grip to the right", cm[0], -50.0f, 50.0f, "%.0f cm", 1.0f, nullptr);
-            changed |= slider_def("Sidearm: grip below the eyes", cm[1], 0.0f, 120.0f, "%.0f cm", 1.0f, nullptr);
-            changed |= slider_def("Sidearm: grip in front", cm[2], -40.0f, 60.0f, "%.0f cm", 1.0f, nullptr);
-            changed |= slider_def("Sidearm: barrel to the left", rot[0], -180.0f, 180.0f, "%.0f deg", 5.0f, nullptr);
-            changed |= slider_def("Sidearm: barrel down", rot[1], -90.0f, 90.0f, "%.0f deg", 5.0f, nullptr);
-            changed |= slider_def("Sidearm: roll", rot[2], -180.0f, 180.0f, "%.0f deg", 5.0f, &pdef);
-            if (pdef) {
-                fc5::gesture::reset_hip_place();
-                keep_hip();
-            } else if (changed) {
-                const float p[3]{ cm[0] / 100.0f, cm[1] / 100.0f, cm[2] / 100.0f };
-                fc5::gesture::set_hip_place(p, rot);
-                keep_hip();
-            }
-            hint("Where the sidearm hangs.");
-            if (ImGui::Button("Sidearm: place and zone size back to default")) {
-                fc5::gesture::reset_hip_place();
-                keep_hip();
-                if (g_side >= 0) reset_size(g_side);
-            }
-            draw_holster_menu(keep, hint);   // the weapons recorded, which is the sidearm, the switch key
-        }
-        if (ImGui::CollapsingHeader("Throwable and pouch")) {
-            if (g_throw >= 0) gesture_row(g_throw);
-            float tp[3]{};
-            fc5::gesture::get_throw_place(tp);
-            float tcm[3]{ tp[0] * 100.0f, tp[1] * 100.0f, tp[2] * 100.0f };
-            bool  tch = false, tdef = false;
-            tch |= slider_def("Throwable: to the left of the centre line", tcm[0], -40.0f, 40.0f, "%.0f cm", 1.0f, nullptr);
-            tch |= slider_def("Throwable: below the eyes", tcm[1], 0.0f, 90.0f, "%.0f cm", 1.0f, nullptr);
-            tch |= slider_def("Throwable: in front", tcm[2], -30.0f, 50.0f, "%.0f cm", 1.0f, &tdef);
-            if (tdef) {
-                fc5::gesture::reset_throw();
-                keep_throw();
-            } else if (tch) {
-                const float p[3]{ tcm[0] / 100.0f, tcm[1] / 100.0f, tcm[2] / 100.0f };
-                fc5::gesture::set_throw_place(p);
-                keep_throw();
-            }
-            if (ImGui::Button("Throwable: place and zone size back to default")) {
-                fc5::gesture::reset_throw();
-                keep_throw();
-                if (g_throw >= 0) reset_size(g_throw);
-            }
-            hint("Where the throwable and its zone sit.");
-            draw_throw_size_menu(hint);   // throwhandscale (FarCry5Throwable.cpp)
-            // Every other throwable switch in Debug, closed at first (F11 release clean-up, author 6 Nov 14:06). Every command and saved setting unchanged.
-            ImGui::Dummy(ImVec2{ 0.0f, 4.0f });
-            if (ImGui::CollapsingHeader("Debug##throwdebug")) {
-                ImGui::Indent(16.0f);
-                // From Experimental: the throw arc (Research for alternatives), throwv2 and the pouch (Throwables (test)).
-                bool ta = m_throw_arc.load();
-                if (ImGui::Checkbox("Throw arc##throwarc", &ta)) {
-                    m_throw_arc = ta;
-                    keep("throwarc", ta ? "throwarc on" : "throwarc off");
+        if (ui::begin_drawer("##interaction", "Equipment & actions", false)) {
+            if (ui::begin_drawer("Holster: sidearm on the right hip", "Holster: sidearm on the right hip", false)) {
+                if (g_side >= 0) gesture_row(g_side);
+                auto keep_hip = [&] {
+                    float p[3]{}, r[3]{};
+                    fc5::gesture::get_hip_place(p, r);
+                    keep("sidearmpos", fmt::format("sidearmpos {:.2f} {:.2f} {:.2f}", p[0], p[1], p[2]));
+                    keep("sidearmrot", fmt::format("sidearmrot {:.0f} {:.0f} {:.0f}", r[0], r[1], r[2]));
+                };
+                float pos[3]{}, rot[3]{};
+                fc5::gesture::get_hip_place(pos, rot);
+                float cm[3]{ pos[0] * 100.0f, pos[1] * 100.0f, pos[2] * 100.0f };
+                bool  changed = false, pdef = false;
+                changed |= slider_def("Sidearm: grip to the right", cm[0], -50.0f, 50.0f, "%.0f cm", 1.0f, nullptr);
+                changed |= slider_def("Sidearm: grip below the eyes", cm[1], 0.0f, 120.0f, "%.0f cm", 1.0f, nullptr);
+                changed |= slider_def("Sidearm: grip in front", cm[2], -40.0f, 60.0f, "%.0f cm", 1.0f, nullptr);
+                changed |= slider_def("Sidearm: barrel to the left", rot[0], -180.0f, 180.0f, "%.0f deg", 5.0f, nullptr);
+                changed |= slider_def("Sidearm: barrel down", rot[1], -90.0f, 90.0f, "%.0f deg", 5.0f, nullptr);
+                changed |= slider_def("Sidearm: roll", rot[2], -180.0f, 180.0f, "%.0f deg", 5.0f, &pdef);
+                if (pdef) {
+                    fc5::gesture::reset_hip_place();
+                    keep_hip();
+                } else if (changed) {
+                    const float p[3]{ cm[0] / 100.0f, cm[1] / 100.0f, cm[2] / 100.0f };
+                    fc5::gesture::set_hip_place(p, rot);
+                    keep_hip();
                 }
-                hint("While aiming a throwable, a dotted line shows where it will fly and land. Command throwarc.");
-                draw_throw_v2_menu(keep, hint, section);   // throwv2, the pouch and their choices (FarCry5Throwable.cpp)
-                ImGui::Unindent(16.0f);
+                hint("Where the sidearm hangs.");
+                if (ImGui::Button("Sidearm: place and zone size back to default")) {
+                    fc5::gesture::reset_hip_place();
+                    keep_hip();
+                    if (g_side >= 0) reset_size(g_side);
+                }
+                draw_holster_menu(keep, hint);   // the weapons recorded, which is the sidearm, the switch key
+                ui::end_drawer();
             }
-        }
-        // Bow: from Experimental > Manual bow (test) (F11 release clean-up, author 6 Nov 14:06).
-        if (ImGui::CollapsingHeader("Bow")) fc5::bow::draw_menu(m_ui_cmds, hint, m_weapon_sig.load());   // manualbow (FarCry5Bow.cpp; author 1 Nov)
-        // Manual reload: its own section, from Weapon > Manual reload (experimental), no longer experimental (author 6 Nov 14:21), in subsections that open on a click (author 3 Nov 11:43). Every command, saved setting and default unchanged.
-        if (ImGui::CollapsingHeader("Manual reload")) fc5::reload::draw_menu(m_ui_cmds, hint, m_weapon_sig.load(), level >= 2);   // reloadmanual (FarCry5Reload.cpp)
-        // Melee: one section with its subsections (author 3 Nov 11:43). meleestill and meleehit with its hit, damage and feel rows (FarCry5Melee.cpp). "Melee by swinging (log only)"
-        // (meleeswing, the 24 Oct depth-march test that never pressed the game's melee, replaced by meleehit) left the menu: its command
-        // stays for tests, off by default.
-        if (ImGui::CollapsingHeader("Melee")) draw_melee_menu(keep, hint);
-        if (ImGui::CollapsingHeader("Gesture driving")) fc5::drive::draw_menu(m_ui_cmds, hint);   // drive (FarCry5Drive.cpp; author 5 Nov 17:06; from Experimental 13 Nov)
-        ImGui::EndChild();
-        ImGui::EndTabItem();
-    }
-
-    if (ImGui::BeginTabItem("Motion control", nullptr, tab_flag(2))) {
-        tab_body_begin();
-        if (ImGui::CollapsingHeader("Motion controls", ImGuiTreeNodeFlags_DefaultOpen)) {   // open by default (author 13 Nov 20:25Z), as the tab's other sections
-            v = m_motion.load();
-            if (ImGui::Checkbox("Motion controls (F7)", &v)) {
-                m_motion     = v;
-                m_body_valid = false;
-            }
-            hint("The weapon sits in your hand and shoots where the barrel points.");
-            v = m_left_handed.load();
-            if (ImGui::Checkbox("Left-handed (weapon on the left controller; not tested)", &v)) {
-                m_left_handed = v;
-                keep("lefthanded", v ? "lefthanded on" : "lefthanded off");   // saved (21 Nov: it was for the session only)
-            }
-            // "Hand models" (hands) removed 13 Nov (author 20:25Z): the hands are always drawn (m_hands_float true; typed, the command
-            // still acts for a session, never saved).
-            // "Aim dot" (aimdot): one choice with the red dot, Weapon > Sights "Red dot and laser" (author 24 Oct, 5 Nov).
-            {
-                float hs = g_spread_scale.load();
-                if (ImGui::SliderFloat("Hip-fire spread", &hs, 0.0f, 1.5f, "%.2f")) {
-                    g_spread_scale = hs;
-                    keep("hipspread", fmt::format("hipspread {:.2f}", hs));
+            if (ui::begin_drawer("Throwable and pouch", "Throwable and pouch", false)) {
+                if (g_throw >= 0) gesture_row(g_throw);
+                float tp[3]{};
+                fc5::gesture::get_throw_place(tp);
+                float tcm[3]{ tp[0] * 100.0f, tp[1] * 100.0f, tp[2] * 100.0f };
+                bool  tch = false, tdef = false;
+                tch |= slider_def("Throwable: to the left of the centre line", tcm[0], -40.0f, 40.0f, "%.0f cm", 1.0f, nullptr);
+                tch |= slider_def("Throwable: below the eyes", tcm[1], 0.0f, 90.0f, "%.0f cm", 1.0f, nullptr);
+                tch |= slider_def("Throwable: in front", tcm[2], -30.0f, 50.0f, "%.0f cm", 1.0f, &tdef);
+                if (tdef) {
+                    fc5::gesture::reset_throw();
+                    keep_throw();
+                } else if (tch) {
+                    const float p[3]{ tcm[0] / 100.0f, tcm[1] / 100.0f, tcm[2] / 100.0f };
+                    fc5::gesture::set_throw_place(p);
+                    keep_throw();
                 }
-                hint("How wide hip shots spread. 1: the game's own. 0: every shot exactly where the barrel points.");
-                // The shot gate (F11 reorganisation, author 13 Nov 19:31Z): "Shot release precision"
-                // (firegate 0.10 deg), "Longest a shot waits" (firewaitmax 250 ms), "Fast shot release" (firefast on) and "Shots leave at once
-                // while the gun moves" (firemoving on) are fixed at the values every release shipped with; the gate itself stays (the game's
-                // aim is still turned onto the barrel by mouse moves, and the trigger is held until it is there).
-            }
-                {
-                    bool nr = m_no_recoil.load();
-                    if (ImGui::Checkbox("No recoil animation from flat game", &nr)) {
-                        m_no_recoil = nr;
-                        set_game_patch(0, nr);
-                        keep("norecoil", nr ? "norecoil on" : "norecoil off");
-                    }
-                    hint("Shooting no longer kicks your view up.");
-                    bool ns = m_no_sway.load();
-                    if (ImGui::Checkbox("No weapon sway", &ns)) {
-                        m_no_sway = ns;
-                        set_game_patch(1, ns);
-                        keep("nosway", ns ? "nosway on" : "nosway off");
-                    }
-                    hint("Stops the game's weapon and camera sway.");
-                    // "Steady view while shooting" (steadyview) retired 29 Oct (off since 12 Oct; the body-based view keeps the eyes on the body):
-                    // a test command now, no longer saved.
+                if (ImGui::Button("Throwable: place and zone size back to default")) {
+                    fc5::gesture::reset_throw();
+                    keep_throw();
+                    if (g_throw >= 0) reset_size(g_throw);
                 }
-        }
-        // The button layout choice ("controls new") and "Right grip aims down sights" (gripads) were removed (author 24 Oct): one layout
-        // (the Layout tab), the right grip never aims down sights on foot. "Weapon wheel: pick with the right stick" (wheelstick, on by
-        // default): in Debug > Hands and weapon.
-        // Hands, body and arms (author 13 Nov 19:44Z): Experimental's "Body and arms (test)" and "Hands (test)" in one section, its first row the
-        // choice Hands only / Full body and arms (bodyik). Fixed on, no rows (19:44:35Z: only real choices kept): hidearms and hidebody (never
-        // saved from the menu; both views need them), fingergrip, fingernames, fingerholds, fingergame, bodyiklegs, bodyikfeet (40 deg),
-        // bodyikwalkturn, bodyikveh, handroles (19:50Z). fingerswap (a fix for a wrong finger), the arm tuning and the dump: Debug level only.
-        if (ImGui::CollapsingHeader("Hands, body and arms", ImGuiTreeNodeFlags_DefaultOpen)) {   // bodyik (FarCry5BodyIkDraw.cpp), fingers (FarCry5Fingers.cpp)
-            fc5::bodyik::draw_mode(m_ui_cmds, hint);
-            fc5::fingers::draw_menu(m_ui_cmds, hint);   // the fist, the learnt magazine grips
-            fc5::bodyik::draw_menu(m_ui_cmds, hint, level >= 2);
-            if (level >= 2) {
-                bool fsw = m_finger_swap.load();
-                if (ImGui::Checkbox("Hands: index and thumb on the other side##fingerswap", &fsw)) {
-                    m_finger_swap       = fsw;
-                    m_hand_frames_reset = true;
-                    keep("fingerswap", fsw ? "fingerswap on" : "fingerswap off");
-                }
-                hint("Tick it if the wrong finger points: swaps the index and thumb side.");
-            }
-        }
-        draw_walk_menu(keep, hint, section);   // walkbasis (FarCry5Walk.cpp); walkbob is part of Comfort > Smooth motion > Body-based view (bodyview)
-        if (ImGui::CollapsingHeader("Room scale (test)", ImGuiTreeNodeFlags_DefaultOpen)) fc5::roomscale::draw_menu(m_ui_cmds, hint);   // roomscale (FarCry5RoomScale.cpp)
-        ImGui::EndChild();
-        ImGui::EndTabItem();
-    }
-
-    if (ImGui::BeginTabItem("Weapon", nullptr, tab_flag(3))) {
-        tab_body_begin();
-        if (ImGui::CollapsingHeader("Feel")) {
-            {
-                float ws = m_wsmooth.load();
-                if (slider("Weapon smoothing", ws, 0.0f, 1.0f, ws <= 0.001f ? "off" : "%.2f", 0.05f)) {
-                    m_wsmooth = ws;
-                    keep("weaponsmooth", fmt::format("weaponsmooth {:.2f}", ws));
-                }
-                hint("Steadies the weapon when your hand moves slowly, but lets fast swings through. Higher: steadier but more lag. 0: off.");
-                bool wst = m_ws_steady.load();
-                if (ImGui::Checkbox("Steadier sights when the hand is still", &wst)) {
-                    m_ws_steady = wst;
-                    keep("weaponsteady", wst ? "weaponsteady on" : "weaponsteady off");
-                }
-                hint("The smoothing is stronger while your hand is still, for steadier sights.");
-                int wrm = std::clamp(m_ws_rest.load(), 0, 2);
-                if (combo("A still hand holds the gun by (test)", &wrm, "A slow glide to the hand (as before)\0A little play, after light smoothing\0A little play alone, no smoothing\0")) {
-                    m_ws_rest = wrm;
-                    keep("weaponrest", wrm == 1 ? "weaponrest hold" : wrm == 2 ? "weaponrest play" : "weaponrest glide");
-                }
-                hint("For testing: how a still hand holds the gun. Play: the gun doesn't move at all while your hand stays nearly still.");
-                bool wsp = m_ws_pair.load();
-                if (ImGui::Checkbox("Both eyes: the same steadied gun", &wsp)) {
-                    m_ws_pair = wsp;
-                    keep("weaponpair", wsp ? "weaponpair on" : "weaponpair off");
-                }
-                hint("Both eyes show the gun in exactly the same place, so it doesn't swim in depth.");
-                int rm = std::clamp(m_rumble_mode.load(), 0, 2);
-                if (combo("Controller vibration", &rm, "The game's own (shots on the left hand)\0The weapon hand (both while it is held with two hands)\0Both hands\0")) {
-                    m_rumble_mode = rm;
-                    keep("rumble", rm == 0 ? "rumble game" : rm == 2 ? "rumble both" : "rumble gun");
-                }
-                hint("Which controller vibrates for the game's rumble: the hand holding the weapon, or the game's own left/right split.");
-                float rg = m_rumble_gain.load();
-                if (slider("Vibration strength", rg, 0.0f, 2.0f, rg <= 0.001f ? "off" : "x%.2f", 0.1f)) {
-                    m_rumble_gain = rg;
-                    keep("rumblegain", fmt::format("rumblegain {:.2f}", rg));
-                }
-                hint("Strength of the game's vibration. 0: none.");
-                bool sb = m_shot_buzz.load();
-                if (ImGui::Checkbox("A firm pulse on every shot", &sb)) {
-                    m_shot_buzz = sb;
-                    keep("shotbuzz", sb ? "shotbuzz on" : "shotbuzz off");
-                }
-                hint("Every shot gives the hands holding the gun a firm pulse.");
-                if (sb) {
-                    float sa = m_shot_buzz_amp.load();
-                    if (slider("Shot pulse strength", sa, 0.1f, 1.0f, "%.2f", 0.05f)) {
-                        m_shot_buzz_amp = sa;
-                        keep("shotbuzzamp", fmt::format("shotbuzzamp {:.2f}", sa));
-                    }
-                    int sm = m_shot_buzz_ms.load();
-                    if (slider_int("Shot pulse length", sm, 20, 250, "%d ms", 10)) {
-                        m_shot_buzz_ms = sm;
-                        keep("shotbuzzms", fmt::format("shotbuzzms {}", sm));
-                    }
-                    hint("How long the shot pulse lasts. Longer feels heavier.");
-                }
-                // The firing limit (fireturnmax: "never hide what you see" and "how far the view may turn to the gun") was removed (author 24 Oct):
-                // shots always follow the barrel (no limit); firesplit keeps the drawn camera on the head.
-            }
-        }
-        draw_weapon_collide_menu(keep, hint);   // weaponcollide, one row since 13 Nov (FarCry5Melee.cpp; author 12 Nov, 13 Nov 19:37Z)
-        if (ImGui::CollapsingHeader("Recoil")) {   // recoil (FarCry5Recoil.cpp; author 7 Nov 20:13)
-            const auto rs = fc5::recoil::settings();
-            bool       ro = rs.on;
-            if (ImGui::Checkbox("Recoil: each shot kicks the gun in your hand", &ro)) m_ui_cmds += ro ? "recoil on\n" : "recoil off\n";
-            hint("Each shot kicks the gun back and up in your hand, then it settles.");
-            if (ro) {
-                bool ra = rs.aim;
-                if (ImGui::Checkbox("Shots follow the kick", &ra)) m_ui_cmds += ra ? "recoilaim on\n" : "recoilaim off\n";
-                hint("Shots go where the kicked gun points, so fast shots climb with the muzzle. Off: only the picture kicks.");
-                float sc = rs.scale;
-                if (slider("Recoil strength", sc, 0.0f, 2.0f, sc <= 0.001f ? "off" : "x%.2f", 0.1f)) m_ui_cmds += fmt::format("recoilscale {:.2f}\n", sc);
-                hint("How strong the recoil kick is. 1: normal.");
-                float th = rs.two_hand;
-                if (slider("With two hands", th, 0.0f, 1.0f, "%.2f of it", 0.05f)) m_ui_cmds += fmt::format("recoiltwohand {:.2f}\n", th);
-                hint("How much the gun kicks when held with two hands. 0: none.");
-                float sp = rs.scope;
-                if (slider("Looking through a scope", sp, 0.0f, 1.0f, "%.2f of it", 0.05f)) m_ui_cmds += fmt::format("recoilscope {:.2f}\n", sp);
-                hint("How much the gun kicks while looking through a scope.");
-                bool rb = rs.buzz;
-                if (ImGui::Checkbox("The shot pulse follows the weapon", &rb)) m_ui_cmds += rb ? "recoilbuzz on\n" : "recoilbuzz off\n";
-                hint("The shot pulse changes with the weapon: softer for SMGs and machine guns, longer for shotguns and rifles.");
-                float       size = 0.0f;
-                const char* kind = fc5::recoil::weapon_kind(m_weapon_sig.load(), size);
-                if (kind) ImGui::Text("In your hand: %s%s", kind, size > 1.0f ? " (a heavy one: half as much again)" : "");
-                else ImGui::TextUnformatted("In your hand: no recoil (no gun, a bow, melee, a throwable, or a weapon not known yet)");
-                if (m_gst_fire.load() == 2)
-                    hint("The game's own kick shows on top of this one. Choose 'held still' in Comfort > Weapon to see this one alone.");
-            }
-        }
-        if (ImGui::CollapsingHeader("Weight (test)")) {   // weaponweight (FarCry5Weight.cpp; research 2026-11-12_nativeweapon)
-            const auto wsn = fc5::weight::settings();
-            float      ww  = wsn.weight;
-            if (slider("Weapon weight", ww, 0.0f, 100.0f, ww <= 0.5f ? "off" : "%.0f %%", 5.0f)) m_ui_cmds += fmt::format("weaponweight {:.0f}\n", ww);
-            hint("How heavy the gun feels: fast swings trail your hand a little, slow moves are followed exactly. 0: off.");
-            if (ww > 0.5f) {
-                float in = wsn.inertia_ms;
-                if (slider("A rifle's inertia", in, 5.0f, 120.0f, "%.0f ms", 2.0f)) m_ui_cmds += fmt::format("weaponweightinertia {:.0f}\n", in);
-                hint("Longer: the gun trails further on a quick swing and takes longer to settle.");
-                float th = wsn.two_hand;
-                if (slider("With two hands##ww", th, 0.2f, 1.0f, "%.2f of it", 0.05f)) m_ui_cmds += fmt::format("weaponweighttwohand {:.2f}\n", th);
-                float sg = wsn.sighted;
-                if (slider("Looking through a scope##ww", sg, 0.2f, 1.0f, "%.2f of it", 0.05f)) m_ui_cmds += fmt::format("weaponweightsighted {:.2f}\n", sg);
-                float dr = wsn.drag;
-                if (slider("Drag", dr, 0.5f, 2.0f, "%.2f", 0.05f)) m_ui_cmds += fmt::format("weaponweightdrag {:.2f}\n", dr);
-                hint("1: the gun settles without swinging back. Lower: it rocks once.");
-                float ld = wsn.lim_deg, lc = wsn.lim_cm;
-                bool  lch = slider("Never further from the hand than (turn)", ld, 0.5f, 15.0f, "%.1f deg", 0.5f);
-                lch       = slider("and (place)", lc, 0.1f, 5.0f, "%.1f cm", 0.1f) || lch;
-                if (lch) m_ui_cmds += fmt::format("weaponweightlimit {:.1f} {:.1f}\n", ld, lc);
-                hint("How far the gun may trail your hand.");
-                float       heft = 0.0f;
-                const char* kind = fc5::weight::weapon_kind(m_weapon_sig.load(), heft);
-                if (kind) ImGui::Text("In your hand: %s, heft %.2f (a rifle = 1)", kind, heft);
-                else ImGui::TextUnformatted("In your hand: no weight (no gun, a bow, melee, a throwable, or a weapon not known yet)");
-            }
-        }
-        if (ImGui::CollapsingHeader("Bullet tracers")) {
-            {
-                // One selector for hidetracers + tracersfromgun (author 2026-10-14); same commands and saved lines as before.
-                int tr = !m_hide_tracers.load() ? 0 : m_tracers_from_gun.load() ? 2 : 1;
-                if (combo("Bullet tracers", &tr, "Game's own (from your eyes)\0Hidden\0Follow the muzzle\0")) {
-                    m_hide_tracers     = tr != 0;
-                    m_tracers_from_gun = tr == 2;
-                    keep("hidetracers", tr != 0 ? "hidetracers on" : "hidetracers off");
-                    keep("tracersfromgun", tr == 2 ? "tracersfromgun on" : "tracersfromgun off");
-                }
-                hint("Hidden: no tracer streaks. Follow the muzzle: they start at your gun's barrel.");
-                bool vt = m_tracers_vehicle.load();
-                if (ImGui::Checkbox("Bullet tracers in vehicles and on mounted guns", &vt)) m_ui_cmds += vt ? "vehtracers on\n" : "vehtracers off\n";
-                hint("In vehicles and on mounted guns, tracers show as the game draws them.");
-                // "Flames and smoke stay in the world" (flameworld) and "for" (flamehold 1.5 s) are always so (author 13 Nov 19:37Z).
-                if (fc5::bullet::speed_available()) {
-                    float bs = fc5::bullet::speed_scale();
-                    if (slider("Bullet speed", bs, 1.0f, 4.0f, "x%.2f", 0.25f)) m_ui_cmds += fmt::format("bulletspeed {:.2f}\n", bs);
-                    hint("How fast bullets fly. Faster: less drop and less lead needed on moving targets.");
-                }
-            }
-        }
-        if (ImGui::CollapsingHeader("Sights")) {   // from Experimental > Unfinished features (Tests cleanup 19 Oct; HEADSET_QUEUE 53 passed)
-            {
-                bool sa = m_sight_aim.load();
-                if (ImGui::Checkbox("Shots go through the centre of the gun's sights (red dot, scope, iron sights)", &sa)) m_ui_cmds += sa ? "sightaim on\n" : "sightaim off\n";
-                hint("Shots go through the centre of your gun's sights (red dot, scope or iron sights).");
-                bool sd = m_sight_data.load();
-                if (ImGui::Checkbox("Sight lines from the gun models (test)##sightdata", &sd)) m_ui_cmds += sd ? "sightdata on\n" : "sightdata off\n";
-                hint("For testing: aims iron-sight guns through their model's own sights, even before you've aimed with them.");
-                int ap = std::clamp(m_ads_probe.load(), 0, 2);
-                if (combo("Learn gun sight line", &ap, "Never\0Guns with a scope or red dot only\0Every new gun\0"))
-                    m_ui_cmds += ap == 0 ? "adsprobe off\n" : ap == 2 ? "adsprobe all\n" : "adsprobe optic\n";
-                hint("The first time a gun comes to your eye, the mod briefly aims down sights to learn its sight line and zoom.");
-                if (ImGui::Button("Read this weapon's sights again")) m_ui_cmds += "sightforget\n";
-                hint("Forgets this weapon's sight line so it's learnt again. Use it after changing its sight.");
-                // One choice, reddotmode (author 5 Nov).
-                reddot_choice();   // also in Main
-                int rg = std::clamp(m_reddot_glass.load(), 0, 2);
-                if (combo("Glass of closed red dot sights", &rg, "Game's (dark)\0Clear\0Clear, no reflection\0")) m_ui_cmds += fmt::format("reddotglass {}\n", rg);
-                hint("Clears the dark glass of closed red dot sights.");
-            }
-                {
-                    // The red dot's look (moved from Experimental, author 20 Oct).
-                    const bool rd = m_reddot.load();
-                    if (rd) {
-                        ImGui::Indent(24.0f);
-                        float moa = m_reddot_moa.load();
-                        if (slider("Dot size", moa, 2.0f, 20.0f, "%.0f MOA", 1.0f)) {
-                            m_reddot_moa = moa;
-                            keep("reddotsize", fmt::format("reddotsize {:.1f}", moa));
-                        }
-                        float br = m_reddot_bright.load();
-                        if (slider("Dot brightness", br, 0.2f, 1.0f, "%.2f", 0.05f)) {
-                            m_reddot_bright = br;
-                            keep("reddotbright", fmt::format("reddotbright {:.2f}", br));
-                        }
-                        bool gl = m_reddot_glow.load();
-                        if (ImGui::Checkbox("Soft glow around the dot", &gl)) m_ui_cmds += gl ? "reddotglow on\n" : "reddotglow off\n";
-                        // reddotholo (author 30 Oct 17:14, on by default).
-                        bool ho = m_reddot_holo.load();
-                        if (ImGui::Checkbox("Holographic sight (ring, ticks and a small dot)", &ho)) m_ui_cmds += ho ? "reddotholo on\n" : "reddotholo off\n";
-                        hint("Reflex and holographic sights show a ring with ticks and a small dot. Off: a plain dot.");
-                        if (ho) {
-                            float rm = m_reddot_ring_moa.load();
-                            if (slider("Ring size", rm, 30.0f, 100.0f, "%.0f MOA", 1.0f)) {
-                                m_reddot_ring_moa = rm;
-                                keep("reddotring", fmt::format("reddotring {:.0f}", rm));
-                            }
-                        }
-                        ImGui::Unindent(24.0f);
-                    }
-                    // sightdepth (author 3 Nov 12:45); shown with or without the dot (scopes use it too).
-                    float sdp = m_sight_depth.load();
-                    if (slider("Dot and scope picture: steady distance", sdp, 0.0f, 0.5f, sdp <= 0.001f ? "off" : "%.2f s", 0.05f)) m_ui_cmds += fmt::format("sightdepth {:.2f}\n", sdp);
-                    hint("Keeps the red dot and scope picture steady instead of jumping as the aim crosses grass or edges. Off: 0.");
-                }
-                // Scopes: moved from Experimental (author 20 Oct); a section that opens on a click, closed at first (author 24 Oct).
+                hint("Where the throwable and its zone sit.");
+                draw_throw_size_menu(hint);   // throwhandscale (FarCry5Throwable.cpp)
+                // Every other throwable switch in Debug, closed at first (F11 release clean-up, author 6 Nov 14:06). Every command and saved setting unchanged.
                 ImGui::Dummy(ImVec2{ 0.0f, 4.0f });
-                if (ImGui::CollapsingHeader("Scopes")) {
-                    // Every change goes through the command file's path (m_ui_cmds), which saves it.
-                    bool sc = m_scope.load();
-                    if (ImGui::Checkbox("Scopes: magnified picture when your eye is behind the scope", &sc)) m_ui_cmds += sc ? "scope on\n" : "scope off\n";
-                    hint("Bring a scope to your eye to see a magnified picture in it.");
-                    if (sc) {
-                        ImGui::Indent(24.0f);
-                        auto sw = [&](const char* label, std::atomic<bool>& val, const char* cmd) {
-                            bool b = val.load();
-                            if (ImGui::Checkbox(label, &b)) m_ui_cmds += fmt::format("{} {}\n", cmd, b ? "on" : "off");
-                        };
-                        sw("Step 1: lens picture (magnified view in the lens)", m_scope_lens, "scopelens");
-                        sw("Step 2: reticle at the aim point", m_scope_reticle, "scopereticle");
-                        sw("Step 2: dark crescent when the eye is off the scope's axis", m_scope_eyebox, "scopeeyebox");
-                        sw("Scope picture on the gun (in the scope's eyepiece)", m_scope_model, "scopemodel");
-                        hint("The magnified picture sits in the scope's eyepiece and moves with the gun. Off: a lens in front of your eye.");
-                        if (m_scope_model.load()) {
-                            if (ImGui::Button("This gun: the eyepiece is where I look through")) m_ui_cmds += "scopelenshere\n";
-                            hint("Look through the scope at a target and press, to set where this gun's eyepiece is.");
+                if (ui::begin_drawer("Debug##throwdebug", "Debug##throwdebug", false)) {
+                    ImGui::Indent(16.0f);
+                    // From Experimental: the throw arc (Research for alternatives), throwv2 and the pouch (Throwables (test)).
+                    bool ta = m_throw_arc.load();
+                    if (fc5::vodka::toggle("Throw arc##throwarc", &ta)) {
+                        m_throw_arc = ta;
+                        keep("throwarc", ta ? "throwarc on" : "throwarc off");
+                    }
+                    hint("While aiming a throwable, a dotted line shows where it will fly and land. Command throwarc.");
+                    draw_throw_v2_menu(keep, hint, section);   // throwv2, the pouch and their choices (FarCry5Throwable.cpp)
+                    ImGui::Unindent(16.0f);
+                    ui::end_drawer();
+                }
+                ui::end_drawer();
+            }
+            // Bow: from Experimental > Manual bow (test) (F11 release clean-up, author 6 Nov 14:06).
+            if (ui::begin_drawer("Bow", "Bow", false)) {
+                fc5::bow::draw_menu(m_ui_cmds, hint, m_weapon_sig.load());   // manualbow (FarCry5Bow.cpp; author 1 Nov)
+                ui::end_drawer();
+            }
+            // Manual reload: its own section, from Weapon > Manual reload (experimental), no longer experimental (author 6 Nov 14:21), in subsections that open on a click (author 3 Nov 11:43). Every command, saved setting and default unchanged.
+            if (ui::begin_drawer("Manual reload", "Manual reload", false)) {
+                // Override the external header's DefaultOpen only on first use.
+                ImGui::GetStateStorage()->GetIntRef(ImGui::GetID("The gun in hand: what is known##rlstatus"), 0);
+                fc5::reload::draw_menu(m_ui_cmds, hint, m_weapon_sig.load(), level >= 2);   // reloadmanual (FarCry5Reload.cpp)
+                ui::end_drawer();
+            }
+            // Melee: one section with its subsections (author 3 Nov 11:43). meleestill and meleehit with its hit, damage and feel rows (FarCry5Melee.cpp). "Melee by swinging (log only)"
+            // (meleeswing, the 24 Oct depth-march test that never pressed the game's melee, replaced by meleehit) left the menu: its command
+            // stays for tests, off by default.
+            if (ui::begin_drawer("Melee", "Melee", false)) {
+                draw_melee_menu(keep, hint);
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Gesture driving", "Gesture driving", false)) {
+                fc5::drive::draw_menu(m_ui_cmds, hint);   // drive (FarCry5Drive.cpp; author 5 Nov 17:06; from Experimental 13 Nov)
+                ui::end_drawer();
+            }
+            ui::end_drawer();
+        }
+    }
+
+    if (page == 2) {
+        if (ui::begin_drawer("##motion", "Motion controls", false)) {
+            {
+                v = m_motion.load();
+                if (fc5::vodka::toggle("Motion controls (F7)", &v)) {
+                    m_motion     = v;
+                    m_body_valid = false;
+                }
+                hint("The weapon sits in your hand and shoots where the barrel points.");
+                v = m_left_handed.load();
+                if (fc5::vodka::toggle("Left-handed (weapon on the left controller; not tested)", &v)) {
+                    m_left_handed = v;
+                    keep("lefthanded", v ? "lefthanded on" : "lefthanded off");   // saved (21 Nov: it was for the session only)
+                }
+                // "Hand models" (hands) removed 13 Nov (author 20:25Z): the hands are always drawn (m_hands_float true; typed, the command
+                // still acts for a session, never saved).
+                // "Aim dot" (aimdot): one choice with the red dot, Weapon > Sights "Red dot and laser" (author 24 Oct, 5 Nov).
+                {
+                    float hs = g_spread_scale.load();
+                    if (ui::slider("Hip-fire spread", &hs, 0.0f, 1.5f, "%.2f")) {
+                        g_spread_scale = hs;
+                        keep("hipspread", fmt::format("hipspread {:.2f}", hs));
+                    }
+                    hint("How wide hip shots spread. 1: the game's own. 0: every shot exactly where the barrel points.");
+                    // The shot gate (F11 reorganisation, author 13 Nov 19:31Z): "Shot release precision"
+                    // (firegate 0.10 deg), "Longest a shot waits" (firewaitmax 250 ms), "Fast shot release" (firefast on) and "Shots leave at once
+                    // while the gun moves" (firemoving on) are fixed at the values every release shipped with; the gate itself stays (the game's
+                    // aim is still turned onto the barrel by mouse moves, and the trigger is held until it is there).
+                }
+                    {
+                        bool nr = m_no_recoil.load();
+                        if (fc5::vodka::toggle("No recoil animation from flat game", &nr)) {
+                            m_no_recoil = nr;
+                            set_game_patch(0, nr);
+                            keep("norecoil", nr ? "norecoil on" : "norecoil off");
                         }
-                        {
-                            // One box for scoperecoiloff (author 24 Oct); same command and saved line.
-                            bool keepfire = !m_scope_recoil_off.load();
-                            if (ImGui::Checkbox("Keep the magnified picture while firing", &keepfire)) m_ui_cmds += keepfire ? "scoperecoiloff off\n" : "scoperecoiloff on\n";
-                            hint("Keeps the magnified picture while you fire.");
+                        hint("Shooting no longer kicks your view up.");
+                        bool ns = m_no_sway.load();
+                        if (fc5::vodka::toggle("No weapon sway", &ns)) {
+                            m_no_sway = ns;
+                            set_game_patch(1, ns);
+                            keep("nosway", ns ? "nosway on" : "nosway off");
                         }
-                        sw("Right stick up / down zooms the scope in / out (gun held with two hands)", m_scope_zoom_stick, "scopezoomstick");
-                        // scopelaunchers (author 3 Nov 16:25).
-                        sw("Launchers can show a scope picture", m_scope_launchers, "scopelaunchers");
-                        hint("Launchers can show a magnified scope picture.");
-                        // scopereflex (author 16 Nov 09:45: the M60 with a reflex sight).
-                        sw("Reflex and red dot sights can show a scope picture", m_scope_reflex, "scopereflex");
-                        hint("Guns with a reflex or red dot sight can show a magnified scope picture.");
+                        hint("Stops the game's weapon and camera sway.");
+                        // "Steady view while shooting" (steadyview) retired 29 Oct (off since 12 Oct; the body-based view keeps the eyes on the body):
+                        // a test command now, no longer saved.
+                    }
+            }
+            // The button layout choice ("controls new") and "Right grip aims down sights" (gripads) were removed (author 24 Oct): one layout
+            // (the Layout tab), the right grip never aims down sights on foot. "Weapon wheel: pick with the right stick" (wheelstick, on by
+            // default): in Debug > Hands and weapon.
+            // Hands, body and arms (author 13 Nov 19:44Z): Experimental's "Body and arms (test)" and "Hands (test)" in one section, its first row the
+            // choice Hands only / Full body and arms (bodyik). Fixed on, no rows (19:44:35Z: only real choices kept): hidearms and hidebody (never
+            // saved from the menu; both views need them), fingergrip, fingernames, fingerholds, fingergame, bodyiklegs, bodyikfeet (40 deg),
+            // bodyikwalkturn, bodyikveh, handroles (19:50Z). fingerswap (a fix for a wrong finger), the arm tuning and the dump: Debug level only.
+            if (ui::begin_drawer("Walking", "Walking", false)) {
+                draw_walk_basis(keep, hint);
+                ui::end_drawer();
+            }
+            ui::end_drawer();
+        }
+        if (ui::begin_drawer("##body", "Hands, body & room scale", false)) {
+            {
+                fc5::bodyik::draw_mode(m_ui_cmds, hint);
+                if (ui::begin_drawer("##body-tuning", "Hands & body tuning", false)) {
+                    fc5::fingers::draw_menu(m_ui_cmds, hint);   // the fist, the learnt magazine grips
+                    fc5::bodyik::draw_menu(m_ui_cmds, hint, level >= 2);
+                    if (level >= 2) {
+                        bool fsw = m_finger_swap.load();
+                        if (fc5::vodka::toggle("Hands: index and thumb on the other side##fingerswap", &fsw)) {
+                            m_finger_swap       = fsw;
+                            m_hand_frames_reset = true;
+                            keep("fingerswap", fsw ? "fingerswap on" : "fingerswap off");
+                        }
+                        hint("Tick it if the wrong finger points: swaps the index and thumb side.");
+                    }
+                    ui::end_drawer();
+                }
+            }
+            if (ui::begin_drawer("Room scale (test)", "Room scale (test)", false)) {
+                fc5::roomscale::draw_menu(m_ui_cmds, hint);   // roomscale (FarCry5RoomScale.cpp)
+                ui::end_drawer();
+            }
+            ui::end_drawer();
+        }
+    }
+
+    if (page == 3) {
+        if (ui::begin_drawer("##handling", "Handling & feedback", false)) {
+            {
+                {
+                    float ws = m_wsmooth.load();
+                    if (slider("Weapon smoothing", ws, 0.0f, 1.0f, ws <= 0.001f ? "off" : "%.2f", 0.05f)) {
+                        m_wsmooth = ws;
+                        keep("weaponsmooth", fmt::format("weaponsmooth {:.2f}", ws));
+                    }
+                    hint("Steadies the weapon when your hand moves slowly, but lets fast swings through. Higher: steadier but more lag. 0: off.");
+                    bool wst = m_ws_steady.load();
+                    if (fc5::vodka::toggle("Steadier sights when the hand is still", &wst)) {
+                        m_ws_steady = wst;
+                        keep("weaponsteady", wst ? "weaponsteady on" : "weaponsteady off");
+                    }
+                    hint("The smoothing is stronger while your hand is still, for steadier sights.");
+                    if (ui::begin_drawer("##steady", "Steadiness tuning", false)) {
+                        int wrm = std::clamp(m_ws_rest.load(), 0, 2);
+                        if (combo("A still hand holds the gun by (test)", &wrm, "A slow glide to the hand (as before)\0A little play, after light smoothing\0A little play alone, no smoothing\0")) {
+                            m_ws_rest = wrm;
+                            keep("weaponrest", wrm == 1 ? "weaponrest hold" : wrm == 2 ? "weaponrest play" : "weaponrest glide");
+                        }
+                        hint("For testing: how a still hand holds the gun. Play: the gun doesn't move at all while your hand stays nearly still.");
+                        bool wsp = m_ws_pair.load();
+                        if (fc5::vodka::toggle("Both eyes: the same steadied gun", &wsp)) {
+                            m_ws_pair = wsp;
+                            keep("weaponpair", wsp ? "weaponpair on" : "weaponpair off");
+                        }
+                        hint("Both eyes show the gun in exactly the same place, so it doesn't swim in depth.");
+                        ui::end_drawer();
+                    }
+                    int rm = std::clamp(m_rumble_mode.load(), 0, 2);
+                    if (combo("Controller vibration", &rm, "The game's own (shots on the left hand)\0The weapon hand (both while it is held with two hands)\0Both hands\0")) {
+                        m_rumble_mode = rm;
+                        keep("rumble", rm == 0 ? "rumble game" : rm == 2 ? "rumble both" : "rumble gun");
+                    }
+                    hint("Which controller vibrates for the game's rumble: the hand holding the weapon, or the game's own left/right split.");
+                    float rg = m_rumble_gain.load();
+                    if (slider("Vibration strength", rg, 0.0f, 2.0f, rg <= 0.001f ? "off" : "x%.2f", 0.1f)) {
+                        m_rumble_gain = rg;
+                        keep("rumblegain", fmt::format("rumblegain {:.2f}", rg));
+                    }
+                    hint("Strength of the game's vibration. 0: none.");
+                    if (ui::begin_drawer("##pulse", "Shot vibration", false)) {
+                        bool sb = m_shot_buzz.load();
+                        if (fc5::vodka::toggle("A firm pulse on every shot", &sb)) {
+                            m_shot_buzz = sb;
+                            keep("shotbuzz", sb ? "shotbuzz on" : "shotbuzz off");
+                        }
+                        hint("Every shot gives the hands holding the gun a firm pulse.");
+                        if (sb) {
+                            float sa = m_shot_buzz_amp.load();
+                            if (slider("Shot pulse strength", sa, 0.1f, 1.0f, "%.2f", 0.05f)) {
+                                m_shot_buzz_amp = sa;
+                                keep("shotbuzzamp", fmt::format("shotbuzzamp {:.2f}", sa));
+                            }
+                            int sm = m_shot_buzz_ms.load();
+                            if (slider_int("Shot pulse length", sm, 20, 250, "%d ms", 10)) {
+                                m_shot_buzz_ms = sm;
+                                keep("shotbuzzms", fmt::format("shotbuzzms {}", sm));
+                            }
+                            hint("How long the shot pulse lasts. Longer feels heavier.");
+                        }
+                        ui::end_drawer();
+                    }
+                    // The firing limit (fireturnmax: "never hide what you see" and "how far the view may turn to the gun") was removed (author 24 Oct):
+                    // shots always follow the barrel (no limit); firesplit keeps the drawn camera on the head.
+                }
+            }
+            draw_weapon_collide_menu(keep, hint);   // weaponcollide, one row since 13 Nov (FarCry5Melee.cpp; author 12 Nov, 13 Nov 19:37Z)
+            if (ui::begin_drawer("Recoil", "Recoil", false)) {   // recoil (FarCry5Recoil.cpp; author 7 Nov 20:13)
+                const auto rs = fc5::recoil::settings();
+                bool       ro = rs.on;
+                if (fc5::vodka::toggle("Recoil: each shot kicks the gun in your hand", &ro)) m_ui_cmds += ro ? "recoil on\n" : "recoil off\n";
+                hint("Each shot kicks the gun back and up in your hand, then it settles.");
+                if (ro) {
+                    bool ra = rs.aim;
+                    if (fc5::vodka::toggle("Shots follow the kick", &ra)) m_ui_cmds += ra ? "recoilaim on\n" : "recoilaim off\n";
+                    hint("Shots go where the kicked gun points, so fast shots climb with the muzzle. Off: only the picture kicks.");
+                    float sc = rs.scale;
+                    if (slider("Recoil strength", sc, 0.0f, 2.0f, sc <= 0.001f ? "off" : "x%.2f", 0.1f)) m_ui_cmds += fmt::format("recoilscale {:.2f}\n", sc);
+                    hint("How strong the recoil kick is. 1: normal.");
+                    float th = rs.two_hand;
+                    if (slider("With two hands", th, 0.0f, 1.0f, "%.2f of it", 0.05f)) m_ui_cmds += fmt::format("recoiltwohand {:.2f}\n", th);
+                    hint("How much the gun kicks when held with two hands. 0: none.");
+                    float sp = rs.scope;
+                    if (slider("Looking through a scope", sp, 0.0f, 1.0f, "%.2f of it", 0.05f)) m_ui_cmds += fmt::format("recoilscope {:.2f}\n", sp);
+                    hint("How much the gun kicks while looking through a scope.");
+                    bool rb = rs.buzz;
+                    if (fc5::vodka::toggle("The shot pulse follows the weapon", &rb)) m_ui_cmds += rb ? "recoilbuzz on\n" : "recoilbuzz off\n";
+                    hint("The shot pulse changes with the weapon: softer for SMGs and machine guns, longer for shotguns and rifles.");
+                    float       size = 0.0f;
+                    const char* kind = fc5::recoil::weapon_kind(m_weapon_sig.load(), size);
+                    if (kind) ImGui::Text("In your hand: %s%s", kind, size > 1.0f ? " (a heavy one: half as much again)" : "");
+                    else ImGui::TextUnformatted("In your hand: no recoil (no gun, a bow, melee, a throwable, or a weapon not known yet)");
+                    if (m_gst_fire.load() == 2)
+                        hint("The game's own kick shows on top of this one. Choose 'held still' in Comfort > Weapon to see this one alone.");
+                }
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Weight (test)", "Weight (test)", false)) {   // weaponweight (FarCry5Weight.cpp; research 2026-11-12_nativeweapon)
+                const auto wsn = fc5::weight::settings();
+                float      ww  = wsn.weight;
+                if (slider("Weapon weight", ww, 0.0f, 100.0f, ww <= 0.5f ? "off" : "%.0f %%", 5.0f)) m_ui_cmds += fmt::format("weaponweight {:.0f}\n", ww);
+                hint("How heavy the gun feels: fast swings trail your hand a little, slow moves are followed exactly. 0: off.");
+                if (ww > 0.5f) {
+                    float in = wsn.inertia_ms;
+                    if (slider("A rifle's inertia", in, 5.0f, 120.0f, "%.0f ms", 2.0f)) m_ui_cmds += fmt::format("weaponweightinertia {:.0f}\n", in);
+                    hint("Longer: the gun trails further on a quick swing and takes longer to settle.");
+                    float th = wsn.two_hand;
+                    if (slider("With two hands##ww", th, 0.2f, 1.0f, "%.2f of it", 0.05f)) m_ui_cmds += fmt::format("weaponweighttwohand {:.2f}\n", th);
+                    float sg = wsn.sighted;
+                    if (slider("Looking through a scope##ww", sg, 0.2f, 1.0f, "%.2f of it", 0.05f)) m_ui_cmds += fmt::format("weaponweightsighted {:.2f}\n", sg);
+                    float dr = wsn.drag;
+                    if (slider("Drag", dr, 0.5f, 2.0f, "%.2f", 0.05f)) m_ui_cmds += fmt::format("weaponweightdrag {:.2f}\n", dr);
+                    hint("1: the gun settles without swinging back. Lower: it rocks once.");
+                    float ld = wsn.lim_deg, lc = wsn.lim_cm;
+                    bool  lch = slider("Never further from the hand than (turn)", ld, 0.5f, 15.0f, "%.1f deg", 0.5f);
+                    lch       = slider("and (place)", lc, 0.1f, 5.0f, "%.1f cm", 0.1f) || lch;
+                    if (lch) m_ui_cmds += fmt::format("weaponweightlimit {:.1f} {:.1f}\n", ld, lc);
+                    hint("How far the gun may trail your hand.");
+                    float       heft = 0.0f;
+                    const char* kind = fc5::weight::weapon_kind(m_weapon_sig.load(), heft);
+                    if (kind) ImGui::Text("In your hand: %s, heft %.2f (a rifle = 1)", kind, heft);
+                    else ImGui::TextUnformatted("In your hand: no weight (no gun, a bow, melee, a throwable, or a weapon not known yet)");
+                }
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Bullet tracers", "Bullet tracers", false)) {
+                {
+                    // One selector for hidetracers + tracersfromgun (author 2026-10-14); same commands and saved lines as before.
+                    int tr = !m_hide_tracers.load() ? 0 : m_tracers_from_gun.load() ? 2 : 1;
+                    if (combo("Bullet tracers", &tr, "Game's own (from your eyes)\0Hidden\0Follow the muzzle\0")) {
+                        m_hide_tracers     = tr != 0;
+                        m_tracers_from_gun = tr == 2;
+                        keep("hidetracers", tr != 0 ? "hidetracers on" : "hidetracers off");
+                        keep("tracersfromgun", tr == 2 ? "tracersfromgun on" : "tracersfromgun off");
+                    }
+                    hint("Hidden: no tracer streaks. Follow the muzzle: they start at your gun's barrel.");
+                    bool vt = m_tracers_vehicle.load();
+                    if (fc5::vodka::toggle("Bullet tracers in vehicles and on mounted guns", &vt)) m_ui_cmds += vt ? "vehtracers on\n" : "vehtracers off\n";
+                    hint("In vehicles and on mounted guns, tracers show as the game draws them.");
+                    // "Flames and smoke stay in the world" (flameworld) and "for" (flamehold 1.5 s) are always so (author 13 Nov 19:37Z).
+                    if (fc5::bullet::speed_available()) {
+                        float bs = fc5::bullet::speed_scale();
+                        if (slider("Bullet speed", bs, 1.0f, 4.0f, "x%.2f", 0.25f)) m_ui_cmds += fmt::format("bulletspeed {:.2f}\n", bs);
+                        hint("How fast bullets fly. Faster: less drop and less lead needed on moving targets.");
+                    }
+                }
+                ui::end_drawer();
+            }
+            ui::end_drawer();
+        }
+        if (ui::begin_drawer("##sights", "Sights & Gunstock", false)) {
+            {
+                {
+                    bool sa = m_sight_aim.load();
+                    if (fc5::vodka::toggle("Shots go through the centre of the gun's sights (red dot, scope, iron sights)", &sa)) m_ui_cmds += sa ? "sightaim on\n" : "sightaim off\n";
+                    hint("Shots go through the centre of your gun's sights (red dot, scope or iron sights).");
+                    if (ui::begin_drawer("##sight-lines", "Sight tracking & calibration", false)) {
+                        bool sd = m_sight_data.load();
+                        if (fc5::vodka::toggle("Sight lines from the gun models (test)##sightdata", &sd)) m_ui_cmds += sd ? "sightdata on\n" : "sightdata off\n";
+                        hint("For testing: aims iron-sight guns through their model's own sights, even before you've aimed with them.");
+                        int ap = std::clamp(m_ads_probe.load(), 0, 2);
+                        if (combo("Learn gun sight line", &ap, "Never\0Guns with a scope or red dot only\0Every new gun\0"))
+                            m_ui_cmds += ap == 0 ? "adsprobe off\n" : ap == 2 ? "adsprobe all\n" : "adsprobe optic\n";
+                        hint("The first time a gun comes to your eye, the mod briefly aims down sights to learn its sight line and zoom.");
+                        if (ImGui::Button("Read this weapon's sights again")) m_ui_cmds += "sightforget\n";
+                        hint("Forgets this weapon's sight line so it's learnt again. Use it after changing its sight.");
+                        ui::end_drawer();
+                    }
+                    // One choice, reddotmode (author 5 Nov).
+                    reddot_choice();   // also in Main
+                    int rg = std::clamp(m_reddot_glass.load(), 0, 2);
+                    if (combo("Glass of closed red dot sights", &rg, "Game's (dark)\0Clear\0Clear, no reflection\0")) m_ui_cmds += fmt::format("reddotglass {}\n", rg);
+                    hint("Clears the dark glass of closed red dot sights.");
+                }
+                if (ui::begin_drawer("##reticle", "Reticle & depth tuning", false)) {
                         {
-                            float k = 1.0f, optic = 0.0f;
+                            // The red dot's look (moved from Experimental, author 20 Oct).
+                            const bool rd = m_reddot.load();
+                            if (rd) {
+                                ImGui::Indent(24.0f);
+                                float moa = m_reddot_moa.load();
+                                if (slider("Dot size", moa, 2.0f, 20.0f, "%.0f MOA", 1.0f)) {
+                                    m_reddot_moa = moa;
+                                    keep("reddotsize", fmt::format("reddotsize {:.1f}", moa));
+                                }
+                                float br = m_reddot_bright.load();
+                                if (slider("Dot brightness", br, 0.2f, 1.0f, "%.2f", 0.05f)) {
+                                    m_reddot_bright = br;
+                                    keep("reddotbright", fmt::format("reddotbright {:.2f}", br));
+                                }
+                                bool gl = m_reddot_glow.load();
+                                if (fc5::vodka::toggle("Soft glow around the dot", &gl)) m_ui_cmds += gl ? "reddotglow on\n" : "reddotglow off\n";
+                                // reddotholo (author 30 Oct 17:14, on by default).
+                                bool ho = m_reddot_holo.load();
+                                if (fc5::vodka::toggle("Holographic sight (ring, ticks and a small dot)", &ho)) m_ui_cmds += ho ? "reddotholo on\n" : "reddotholo off\n";
+                                hint("Reflex and holographic sights show a ring with ticks and a small dot. Off: a plain dot.");
+                                if (ho) {
+                                    float rm = m_reddot_ring_moa.load();
+                                    if (slider("Ring size", rm, 30.0f, 100.0f, "%.0f MOA", 1.0f)) {
+                                        m_reddot_ring_moa = rm;
+                                        keep("reddotring", fmt::format("reddotring {:.0f}", rm));
+                                    }
+                                }
+                                ImGui::Unindent(24.0f);
+                            }
+                            // sightdepth (author 3 Nov 12:45); shown with or without the dot (scopes use it too).
+                            float sdp = m_sight_depth.load();
+                            if (slider("Dot and scope picture: steady distance", sdp, 0.0f, 0.5f, sdp <= 0.001f ? "off" : "%.2f s", 0.05f)) m_ui_cmds += fmt::format("sightdepth {:.2f}\n", sdp);
+                            hint("Keeps the red dot and scope picture steady instead of jumping as the aim crosses grass or edges. Off: 0.");
+                        }
+                    ui::end_drawer();
+                }
+                    // Scopes: moved from Experimental (author 20 Oct); a section that opens on a click, closed at first (author 24 Oct).
+                    ImGui::Dummy(ImVec2{ 0.0f, 4.0f });
+                    if (ui::begin_drawer("Scopes", "Scopes", false)) {
+                        // Every change goes through the command file's path (m_ui_cmds), which saves it.
+                        bool sc = m_scope.load();
+                        if (fc5::vodka::toggle("Scopes: magnified picture when your eye is behind the scope", &sc)) m_ui_cmds += sc ? "scope on\n" : "scope off\n";
+                        hint("Bring a scope to your eye to see a magnified picture in it.");
+                        if (sc) {
+                            ImGui::Indent(24.0f);
+                            auto sw = [&](const char* label, std::atomic<bool>& val, const char* cmd) {
+                                bool b = val.load();
+                                if (fc5::vodka::toggle(label, &b)) m_ui_cmds += fmt::format("{} {}\n", cmd, b ? "on" : "off");
+                            };
+                            sw("Step 1: lens picture (magnified view in the lens)", m_scope_lens, "scopelens");
+                            sw("Step 2: reticle at the aim point", m_scope_reticle, "scopereticle");
+                            sw("Step 2: dark crescent when the eye is off the scope's axis", m_scope_eyebox, "scopeeyebox");
+                            sw("Scope picture on the gun (in the scope's eyepiece)", m_scope_model, "scopemodel");
+                            hint("The magnified picture sits in the scope's eyepiece and moves with the gun. Off: a lens in front of your eye.");
+                            if (m_scope_model.load()) {
+                                if (ImGui::Button("This gun: the eyepiece is where I look through")) m_ui_cmds += "scopelenshere\n";
+                                hint("Look through the scope at a target and press, to set where this gun's eyepiece is.");
+                            }
+                            {
+                                // One box for scoperecoiloff (author 24 Oct); same command and saved line.
+                                bool keepfire = !m_scope_recoil_off.load();
+                                if (fc5::vodka::toggle("Keep the magnified picture while firing", &keepfire)) m_ui_cmds += keepfire ? "scoperecoiloff off\n" : "scoperecoiloff on\n";
+                                hint("Keeps the magnified picture while you fire.");
+                            }
+                            sw("Right stick up / down zooms the scope in / out (gun held with two hands)", m_scope_zoom_stick, "scopezoomstick");
+                            // scopelaunchers (author 3 Nov 16:25).
+                            sw("Launchers can show a scope picture", m_scope_launchers, "scopelaunchers");
+                            hint("Launchers can show a magnified scope picture.");
+                            // scopereflex (author 16 Nov 09:45: the M60 with a reflex sight).
+                            sw("Reflex and red dot sights can show a scope picture", m_scope_reflex, "scopereflex");
+                            hint("Guns with a reflex or red dot sight can show a magnified scope picture.");
+                            {
+                                float k = 1.0f, optic = 0.0f;
+                                {
+                                    std::lock_guard _{ m_scope_mtx };
+                                    if (auto it = m_scope_zoom.find(m_weapon_sig.load()); it != m_scope_zoom.end()) k = it->second;
+                                    if (auto it = m_scope_cal.find(m_weapon_sig.load()); it != m_scope_cal.end() && it->second.mag > 1.01f && optic_now(m_weapon_sig.load()) &&
+                                        !scope_no_optic(m_weapon_sig.load()) && !scope_reflex_optic(m_weapon_sig.load())) optic = it->second.mag;
+                                }
+                                if (optic > 0.0f) {
+                                    ImGui::TextDisabled("(this gun: x%.0f, its scope x%.1f)", std::max(1.0f, std::round(optic * k)), optic);
+                                }
+                                if (k != 1.0f && ImGui::Button("This gun: back to its own zoom")) m_ui_cmds += "scopezoom reset\n";
+                            }
+                            hint("With a scope and both hands on the gun, right stick up zooms in, down zooms out.");
+                            sw("The gun is not drawn in the scoped eye (lens in front of the eye only)", m_scope_hide_gun, "scopehidegun");
+                            scope_choice();   // also in Main: sets the Step 3 switches below
+                            sw("Step 3: scope render pass (sharp far detail in the lens)", m_scope_pass, "scopepass");
+                            hint("Draws the real view through the scope, so far things are sharp in the lens. Costs about one more eye of rendering while you look through it.");
+                            if (m_scope_pass.load() && m_scope_pass_broken) ImGui::TextDisabled("The scope pass turned itself off (see the log); switch it off and on to retry.");
+                            if (m_scope_pass.load()) {
+                                // Cost cuts for the scope pass (each its own switch, to compare in the headset).
+                                ImGui::Indent(24.0f);
+                                int res = m_scope_res.load();
+                                int ri  = res == 0 ? 0 : res >= 1024 ? 1 : res >= 768 ? 2 : 3;
+                                if (combo("Cost: scope picture size", &ri, "Whole render size\0" "1024 x 1024\0" "768 x 768\0" "512 x 512\0"))
+                                    m_ui_cmds += fmt::format("scoperes {}\n", ri == 0 ? 0 : ri == 1 ? 1024 : ri == 2 ? 768 : 512);
+                                hint("Smaller: the scope picture costs less to draw.");
+                                const int skip = m_scope_skip.load();
+                                auto skipbox = [&](const char* label, int bit) {
+                                    bool b = (skip & bit) != 0;
+                                    if (fc5::vodka::toggle(label, &b)) m_ui_cmds += fmt::format("scopeskip {}\n", b ? (skip | bit) : (skip & ~bit));
+                                };
+                                skipbox("Cost: scope view keeps the eyes' sun shadow maps", 1);
+                                skipbox("Cost: no reflections in the scope view", 2);
+                                skipbox("Cost: no ambient occlusion in the scope view", 4);
+                                skipbox("Cost: no volumetric fog in the scope view", 8);
+                                bool half = m_scope_every.load() > 1;
+                                if (fc5::vodka::toggle("Cost: lens picture every other frame", &half)) m_ui_cmds += half ? "scopeevery 2\n" : "scopeevery 1\n";
+                                hint("Each makes the scope view cheaper.");
+                                bool hs = m_scope_hist_swap.load();
+                                if (fc5::vodka::toggle("Fix: shadows outside the scope stay sharp while it draws", &hs)) m_ui_cmds += hs ? "scopehistswap on\n" : "scopehistswap off\n";
+                                hint("Keeps shadows outside the scope sharp while it draws.");
+                                ImGui::Unindent(24.0f);
+                            }
+                            if (!m_scope_model.load()) {
+                                // Shown only where it works (scope_src_eye: not with the picture on the gun; audit 16 Oct).
+                                bool own = m_scope_src.load() == 1;
+                                if (fc5::vodka::toggle("Option: the scoped eye draws the scope view itself (no extra cost, black around the lens)", &own)) m_ui_cmds += own ? "scopesrc 1\n" : "scopesrc 0\n";
+                                hint("The scoped eye draws only the scope view: no extra cost, but black around the lens.");
+                            }
+                            int eye = m_scope_eye.load();
+                            if (combo("Dominant eye", &eye, "Left\0Right\0Automatic (the eye nearer the scope's axis)\0")) m_ui_cmds += eye == 0 ? "scopeeye left\n" : eye == 2 ? "scopeeye auto\n" : "scopeeye right\n";
+                            const auto& st  = m_scope_st;
+                            const UINT  sig = m_weapon_sig.load();
+                            ScopeCal    cal{};
+                            bool        have = false;
                             {
                                 std::lock_guard _{ m_scope_mtx };
-                                if (auto it = m_scope_zoom.find(m_weapon_sig.load()); it != m_scope_zoom.end()) k = it->second;
-                                if (auto it = m_scope_cal.find(m_weapon_sig.load()); it != m_scope_cal.end() && it->second.mag > 1.01f && optic_now(m_weapon_sig.load()) &&
-                                    !scope_no_optic(m_weapon_sig.load()) && !scope_reflex_optic(m_weapon_sig.load())) optic = it->second.mag;
+                                if (auto it = m_scope_cal.find(sig); it != m_scope_cal.end()) { cal = it->second; have = true; }
+                                else cal = m_scope_default;
                             }
-                            if (optic > 0.0f) {
-                                ImGui::SameLine();
-                                ImGui::TextDisabled("(this gun: x%.0f, its scope x%.1f)", std::max(1.0f, std::round(optic * k)), optic);
+                            if (m_scope_auto.load())
+                                ImGui::TextDisabled("Weapon %u: %s. Eye %.0f cm from the barrel's line, head %.0f deg off the barrel: %s (x%.1f)", sig,
+                                                    have ? (cal.mag > 1.01f && !scope_reflex_optic(sig) ? "magnifying scope" : "no magnifying scope") : "not learned yet", st.dist * 100.0f, st.angle,
+                                                    st.active ? "looking through" : "not looking through", st.mag);
+                            else
+                                ImGui::TextDisabled("Weapon %u: %s. Eye %.0f cm from the lens, %.0f deg off its axis: %s (x%.1f)", sig, have ? "scope entry set" : "no scope entry", st.dist * 100.0f,
+                                                    st.angle, st.active ? "looking through" : "not looking through", st.mag);
+                            if (sig != 0) {
+                                // The gun in hand's magnification by hand (the mod also learns it from the game's aim-down-sights zoom).
+                                ImGui::TextUnformatted("This gun:");
+                                for (const float m : { 1.0f, 2.0f, 4.0f, 6.0f, 8.0f }) {
+                                    ImGui::SameLine();
+                                    if (ImGui::Button(m <= 1.0f ? "No scope##scm" : fmt::format("x{:.0f}##scm{}", m, m).c_str()))
+                                        m_ui_cmds += fmt::format("scopecal {:.4f} {:.4f} {:.4f} {:.4f} {:.2f} {}\n", cal.off[0], cal.off[1], cal.off[2], cal.radius, m, sig);
+                                }
                             }
-                            if (k != 1.0f && ImGui::Button("This gun: back to its own zoom")) m_ui_cmds += "scopezoom reset\n";
-                        }
-                        hint("With a scope and both hands on the gun, right stick up zooms in, down zooms out.");
-                        sw("The gun is not drawn in the scoped eye (lens in front of the eye only)", m_scope_hide_gun, "scopehidegun");
-                        scope_choice();   // also in Main: sets the Step 3 switches below
-                        sw("Step 3: scope render pass (sharp far detail in the lens)", m_scope_pass, "scopepass");
-                        hint("Draws the real view through the scope, so far things are sharp in the lens. Costs about one more eye of rendering while you look through it.");
-                        if (m_scope_pass.load() && m_scope_pass_broken) ImGui::TextDisabled("The scope pass turned itself off (see the log); switch it off and on to retry.");
-                        if (m_scope_pass.load()) {
-                            // Cost cuts for the scope pass (each its own switch, to compare in the headset).
-                            ImGui::Indent(24.0f);
-                            int res = m_scope_res.load();
-                            int ri  = res == 0 ? 0 : res >= 1024 ? 1 : res >= 768 ? 2 : 3;
-                            if (combo("Cost: scope picture size", &ri, "Whole render size\0" "1024 x 1024\0" "768 x 768\0" "512 x 512\0"))
-                                m_ui_cmds += fmt::format("scoperes {}\n", ri == 0 ? 0 : ri == 1 ? 1024 : ri == 2 ? 768 : 512);
-                            hint("Smaller: the scope picture costs less to draw.");
-                            const int skip = m_scope_skip.load();
-                            auto skipbox = [&](const char* label, int bit) {
-                                bool b = (skip & bit) != 0;
-                                if (ImGui::Checkbox(label, &b)) m_ui_cmds += fmt::format("scopeskip {}\n", b ? (skip | bit) : (skip & ~bit));
-                            };
-                            skipbox("Cost: scope view keeps the eyes' sun shadow maps", 1);
-                            skipbox("Cost: no reflections in the scope view", 2);
-                            skipbox("Cost: no ambient occlusion in the scope view", 4);
-                            skipbox("Cost: no volumetric fog in the scope view", 8);
-                            bool half = m_scope_every.load() > 1;
-                            if (ImGui::Checkbox("Cost: lens picture every other frame", &half)) m_ui_cmds += half ? "scopeevery 2\n" : "scopeevery 1\n";
-                            hint("Each makes the scope view cheaper.");
-                            bool hs = m_scope_hist_swap.load();
-                            if (ImGui::Checkbox("Fix: shadows outside the scope stay sharp while it draws", &hs)) m_ui_cmds += hs ? "scopehistswap on\n" : "scopehistswap off\n";
-                            hint("Keeps shadows outside the scope sharp while it draws.");
+                            {
+                                bool b = m_scope_auto.load();
+                                if (fc5::vodka::toggle("Lens follows the eye on the gun's sight line (no lens position to set)", &b)) m_ui_cmds += b ? "scopeauto on\n" : "scopeauto off\n";
+                                b = m_scope_learn.load();
+                                if (fc5::vodka::toggle("Learn each gun's magnification from the game's aim down sights", &b)) m_ui_cmds += b ? "scopelearn on\n" : "scopelearn off\n";
+                                hint("The first time you bring a new scope to your eye, the mod learns its zoom.");
+                                b = m_scope_sticky_eye.load();
+                                if (fc5::vodka::toggle("Scope picture kept through a bolt cycle only while the eye stays behind it", &b)) m_ui_cmds += b ? "scopesticky on\n" : "scopesticky off\n";
+                                hint("Keeps the scope picture through a bolt cycle only while your eye stays behind it.");
+                            }
+                            if (level >= 1) {
+                                float off[3]{ cal.off[0], cal.off[1], cal.off[2] };
+                                float rmm = cal.radius * 1000.0f, mag = cal.mag;
+                                bool  ch  = false;
+                                ch |= ui::slider3("##scopeoff", "Ocular lens from the controller (m: right, up, back)", off, -0.4f, 0.4f, "%.3f");
+                                ch |= slider("Lens radius", rmm, 5.0f, 40.0f, "%.1f mm", 0.5f);
+                                // From x1.1 (author 19 Oct): an entry at x1 marks a red dot or iron sights, which never get the picture.
+                                if (slider("Magnification", mag, 1.1f, 12.0f, "x%.1f", 0.1f)) { mag = std::max(mag, 1.1f); ch = true; }
+                                if (ch && sig != 0) m_ui_cmds += fmt::format("scopecal {:.4f} {:.4f} {:.4f} {:.4f} {:.2f} {}\n", off[0], off[1], off[2], rmm / 1000.0f, mag, sig);
+                                if (have && ImGui::Button("Remove this weapon's scope entry")) m_ui_cmds += fmt::format("scopecal clear {}\n", sig);
+                                hint("The sliders set this weapon's scope (saved).");
+                            }
                             ImGui::Unindent(24.0f);
                         }
-                        if (!m_scope_model.load()) {
-                            // Shown only where it works (scope_src_eye: not with the picture on the gun; audit 16 Oct).
-                            bool own = m_scope_src.load() == 1;
-                            if (ImGui::Checkbox("Option: the scoped eye draws the scope view itself (no extra cost, black around the lens)", &own)) m_ui_cmds += own ? "scopesrc 1\n" : "scopesrc 0\n";
-                            hint("The scoped eye draws only the scope view: no extra cost, but black around the lens.");
-                        }
-                        int eye = m_scope_eye.load();
-                        if (combo("Dominant eye", &eye, "Left\0Right\0Automatic (the eye nearer the scope's axis)\0")) m_ui_cmds += eye == 0 ? "scopeeye left\n" : eye == 2 ? "scopeeye auto\n" : "scopeeye right\n";
-                        const auto& st  = m_scope_st;
-                        const UINT  sig = m_weapon_sig.load();
-                        ScopeCal    cal{};
-                        bool        have = false;
-                        {
-                            std::lock_guard _{ m_scope_mtx };
-                            if (auto it = m_scope_cal.find(sig); it != m_scope_cal.end()) { cal = it->second; have = true; }
-                            else cal = m_scope_default;
-                        }
-                        if (m_scope_auto.load())
-                            ImGui::TextDisabled("Weapon %u: %s. Eye %.0f cm from the barrel's line, head %.0f deg off the barrel: %s (x%.1f)", sig,
-                                                have ? (cal.mag > 1.01f && !scope_reflex_optic(sig) ? "magnifying scope" : "no magnifying scope") : "not learned yet", st.dist * 100.0f, st.angle,
-                                                st.active ? "looking through" : "not looking through", st.mag);
-                        else
-                            ImGui::TextDisabled("Weapon %u: %s. Eye %.0f cm from the lens, %.0f deg off its axis: %s (x%.1f)", sig, have ? "scope entry set" : "no scope entry", st.dist * 100.0f,
-                                                st.angle, st.active ? "looking through" : "not looking through", st.mag);
-                        if (sig != 0) {
-                            // The gun in hand's magnification by hand (the mod also learns it from the game's aim-down-sights zoom).
-                            ImGui::TextUnformatted("This gun:");
-                            for (const float m : { 1.0f, 2.0f, 4.0f, 6.0f, 8.0f }) {
-                                ImGui::SameLine();
-                                if (ImGui::Button(m <= 1.0f ? "No scope##scm" : fmt::format("x{:.0f}##scm{}", m, m).c_str()))
-                                    m_ui_cmds += fmt::format("scopecal {:.4f} {:.4f} {:.4f} {:.4f} {:.2f} {}\n", cal.off[0], cal.off[1], cal.off[2], cal.radius, m, sig);
-                            }
-                        }
-                        {
-                            bool b = m_scope_auto.load();
-                            if (ImGui::Checkbox("Lens follows the eye on the gun's sight line (no lens position to set)", &b)) m_ui_cmds += b ? "scopeauto on\n" : "scopeauto off\n";
-                            b = m_scope_learn.load();
-                            if (ImGui::Checkbox("Learn each gun's magnification from the game's aim down sights", &b)) m_ui_cmds += b ? "scopelearn on\n" : "scopelearn off\n";
-                            hint("The first time you bring a new scope to your eye, the mod learns its zoom.");
-                            b = m_scope_sticky_eye.load();
-                            if (ImGui::Checkbox("Scope picture kept through a bolt cycle only while the eye stays behind it", &b)) m_ui_cmds += b ? "scopesticky on\n" : "scopesticky off\n";
-                            hint("Keeps the scope picture through a bolt cycle only while your eye stays behind it.");
-                        }
-                        if (level >= 1) {
-                            float off[3]{ cal.off[0], cal.off[1], cal.off[2] };
-                            float rmm = cal.radius * 1000.0f, mag = cal.mag;
-                            bool  ch  = false;
-                            row("Ocular lens from the controller (m: right, up, back)");
-                            ch |= ImGui::SliderFloat3("##scopeoff", off, -0.4f, 0.4f, "%.3f");
-                            ch |= slider("Lens radius", rmm, 5.0f, 40.0f, "%.1f mm", 0.5f);
-                            // From x1.1 (author 19 Oct): an entry at x1 marks a red dot or iron sights, which never get the picture.
-                            if (slider("Magnification", mag, 1.1f, 12.0f, "x%.1f", 0.1f)) { mag = std::max(mag, 1.1f); ch = true; }
-                            if (ch && sig != 0) m_ui_cmds += fmt::format("scopecal {:.4f} {:.4f} {:.4f} {:.4f} {:.2f} {}\n", off[0], off[1], off[2], rmm / 1000.0f, mag, sig);
-                            if (have && ImGui::Button("Remove this weapon's scope entry")) m_ui_cmds += fmt::format("scopecal clear {}\n", sig);
-                            hint("The sliders set this weapon's scope (saved).");
-                        }
-                        ImGui::Unindent(24.0f);
+                        ui::end_drawer();
+                    }
+            }
+            // Manual reload (reloadmanual): in Gestures > Manual reload since 6 Nov (F11 release clean-up).
+            if (ui::begin_drawer("Mounted weapons", "Mounted weapons", false)) {
+                draw_mounted_menu(keep, hint);   // mountedweapon, mountedaim (FarCry5Mounted.cpp)
+                ui::end_drawer();
+            }
+            // Calibrate gunstock (author 9 Nov 08:32: the two gunstock calibrations in one subsection; angle and X Y Z for all two-handed guns or per
+            // gun, with a reset; a 5 s calibration that sets position and angle): Controllers only = onehandmatch + gunstocklearn, Physical gunstock =
+            // stockeye + gunstockpose + gunstockguns (FarCry5GunStill.cpp, FarCry5StockEye.h). Every value moves the drawn gun (k), so the manual
+            // reload's zones, the fore-end grab and gripnearweapon follow it (draw_turn, one_hand_drawn).
+            if (ui::begin_drawer("Calibrate gunstock", "Calibrate gunstock", false)) {
+                auto ohm_line = [this](bool on) { return fmt::format("onehandmatch {} {:.1f} {:.1f}", on ? "on" : "off", m_ohm_p.load(), m_ohm_y.load()); };
+                int  mode     = m_se_on.load() ? 2 : m_ohm_on.load() ? 1 : 0;
+                if (combo("Gunstock", &mode, "Off: the gun follows your controllers\0Controllers only: one angle in one and two hands\0Physical gunstock: each gun's sights before your eye\0")) {
+                    m_se_on     = mode == 2;
+                    m_se_rel_ok = false;
+                    m_se_said = m_se_why_said = 0;
+                    keep("stockeye", mode == 2 ? "stockeye on" : "stockeye off");
+                    if (mode != 2) {
+                        m_ohm_on = mode == 1;
+                        if (mode == 0) m_ohm_cur_ok = false;
+                        keep("onehandmatch", ohm_line(mode == 1));
                     }
                 }
-        }
-        // Manual reload (reloadmanual): in Gestures > Manual reload since 6 Nov (F11 release clean-up).
-        if (ImGui::CollapsingHeader("Mounted weapons")) draw_mounted_menu(keep, hint);   // mountedweapon, mountedaim (FarCry5Mounted.cpp)
-        // Calibrate gunstock (author 9 Nov 08:32: the two gunstock calibrations in one subsection; angle and X Y Z for all two-handed guns or per
-        // gun, with a reset; a 5 s calibration that sets position and angle): Controllers only = onehandmatch + gunstocklearn, Physical gunstock =
-        // stockeye + gunstockpose + gunstockguns (FarCry5GunStill.cpp, FarCry5StockEye.h). Every value moves the drawn gun (k), so the manual
-        // reload's zones, the fore-end grab and gripnearweapon follow it (draw_turn, one_hand_drawn).
-        if (ImGui::CollapsingHeader("Calibrate gunstock")) {
-            auto ohm_line = [this](bool on) { return fmt::format("onehandmatch {} {:.1f} {:.1f}", on ? "on" : "off", m_ohm_p.load(), m_ohm_y.load()); };
-            int  mode     = m_se_on.load() ? 2 : m_ohm_on.load() ? 1 : 0;
-            if (combo("Gunstock", &mode, "Off: the gun follows your controllers\0Controllers only: one angle in one and two hands\0Physical gunstock: each gun's sights before your eye\0")) {
-                m_se_on     = mode == 2;
-                m_se_rel_ok = false;
-                m_se_said = m_se_why_said = 0;
-                keep("stockeye", mode == 2 ? "stockeye on" : "stockeye off");
-                if (mode != 2) {
-                    m_ohm_on = mode == 1;
-                    if (mode == 0) m_ohm_cur_ok = false;
-                    keep("onehandmatch", ohm_line(mode == 1));
-                }
-            }
-            hint("How long guns sit in your hands: along your controller, or set up for a physical gunstock.");
-            if (mode == 1) {
-                if (ImGui::Button("Calibrate: hold a two-handed gun and aim (5 s)##gunstocklearn")) m_ui_cmds += "gunstocklearn\n";
-                hint("Hold a two-handed gun with both hands and aim for 5 s. Its angle is then kept when your left hand lets go.");
-                if (const std::string t = gunstock_learn_text(); !t.empty()) ImGui::TextDisabled("%s", t.c_str());
-                ImGui::TextDisabled("%s", one_hand_match_text().c_str());
-                float p = m_ohm_p.load(), y = m_ohm_y.load();
-                if (ImGui::SliderFloat("Gunstock angle: degrees up of your controller##onehandmatchp", &p, -45.0f, 30.0f, "%+.1f")) {
-                    m_ohm_p = p;
-                    keep("onehandmatch", ohm_line(true));
-                }
-                hint("If the gun goes up when you let go with the left hand, lower this. If it drops, raise it.");
-                if (ImGui::SliderFloat("Gunstock angle: degrees right of your controller##onehandmatchy", &y, -20.0f, 20.0f, "%+.1f")) {
-                    m_ohm_y = y;
-                    keep("onehandmatch", ohm_line(true));
-                }
-                if (ImGui::Button("Reset to default##onehandmatchdefault")) {
-                    m_ohm_p = kOhmDefaultP;
-                    m_ohm_y = kOhmDefaultY;
-                    keep("onehandmatch", ohm_line(true));
-                }
-            } else if (mode == 2) {
-                const uint32_t sig    = m_weapon_sig.load();
-                const bool     gun_ok = gunstock_gun_ok(sig);
-                int            target = m_gsp_edit_gun ? 1 : 0;
-                ImGui::RadioButton("All two-handed guns##gunstockall", &target, 0);
-                ImGui::SameLine();
-                ImGui::RadioButton((gun_ok ? "This gun only: " + gunstock_gun_name(sig) : std::string{ "This gun only (hold it)" }).append("##gunstockgun").c_str(), &target, 1);
-                m_gsp_edit_gun = target == 1;
-                hint("Apply these values to every two-handed gun, or only to the gun in your hand.");
-                const bool on_gun = m_gsp_edit_gun && gun_ok;
-                if (ImGui::Button("Calibrate: gunstock against your cheek and aim (5 s)##stockeyelearn")) m_ui_cmds += m_gsp_edit_gun ? "stockeyelearn gun\n" : "stockeyelearn\n";
-                hint("Put the gunstock against your cheek, aim and hold still for 5 s to place the sights in front of your eye.");
-                if (const std::string t = stock_eye_text(); !t.empty()) ImGui::TextDisabled("%s", t.c_str());
-                bool                own = false;
-                fc5::stockeye::Pose ps  = on_gun ? gunstock_pose(sig, &own) : gunstock_pose(0);
-                size_t              n_own = 0;
-                {
-                    std::lock_guard _{ m_se_mtx };
-                    n_own = m_gsp_gun.size();
-                    if (!on_gun) ps = m_gsp;
-                }
-                bool ch = ImGui::SliderFloat("Gunstock angle: up (deg)##gunstockup", &ps.up, -80.0f, 30.0f, "%+.1f");
-                hint("If the sights point below what you aim at, raise this; above, lower it.");
-                ch |= ImGui::SliderFloat("Gunstock angle: right (deg)##gunstockright", &ps.right, -30.0f, 30.0f, "%+.1f");
-                ch |= ImGui::SliderFloat("Gunstock position: X, right (cm)##gunstockx", &ps.x, -25.0f, 25.0f, "%+.1f");
-                ch |= ImGui::SliderFloat("Gunstock position: Y, up (cm)##gunstocky", &ps.y, -25.0f, 25.0f, "%+.1f");
-                hint("If you look over the sights, raise it. If the gun is in your face, lower it.");
-                ch |= ImGui::SliderFloat("Gunstock position: Z, forward (cm)##gunstockz", &ps.z, -25.0f, 25.0f, "%+.1f");
-                hint("Moves the gun forward or back along the sights.");
-                if (ch) {
+                hint("How long guns sit in your hands: along your controller, or set up for a physical gunstock.");
+                if (mode == 1) {
+                    if (ImGui::Button("Calibrate: hold a two-handed gun and aim (5 s)##gunstocklearn")) m_ui_cmds += "gunstocklearn\n";
+                    hint("Hold a two-handed gun with both hands and aim for 5 s. Its angle is then kept when your left hand lets go.");
+                    if (const std::string t = gunstock_learn_text(); !t.empty()) ImGui::TextDisabled("%s", t.c_str());
+                    ImGui::TextDisabled("%s", one_hand_match_text().c_str());
+                    float p = m_ohm_p.load(), y = m_ohm_y.load();
+                    if (ui::slider("Gunstock angle: degrees up of your controller##onehandmatchp", &p, -45.0f, 30.0f, "%+.1f")) {
+                        m_ohm_p = p;
+                        keep("onehandmatch", ohm_line(true));
+                    }
+                    hint("If the gun goes up when you let go with the left hand, lower this. If it drops, raise it.");
+                    if (ui::slider("Gunstock angle: degrees right of your controller##onehandmatchy", &y, -20.0f, 20.0f, "%+.1f")) {
+                        m_ohm_y = y;
+                        keep("onehandmatch", ohm_line(true));
+                    }
+                    if (ImGui::Button("Reset to default##onehandmatchdefault")) {
+                        m_ohm_p = kOhmDefaultP;
+                        m_ohm_y = kOhmDefaultY;
+                        keep("onehandmatch", ohm_line(true));
+                    }
+                } else if (mode == 2) {
+                    const uint32_t sig    = m_weapon_sig.load();
+                    const bool     gun_ok = gunstock_gun_ok(sig);
+                    int            target = m_gsp_edit_gun ? 1 : 0;
+                    const auto gun = (gun_ok ? "This gun only: " + gunstock_gun_name(sig) : std::string{ "This gun only (hold it)" }).append("##gunstockgun");
+                    const char* targets[]{ "All two-handed guns##gunstockall", gun.c_str() };
+                    fc5::vodka::segmented("", &target, targets, 2);
+                    m_gsp_edit_gun = target == 1;
+                    hint("Apply these values to every two-handed gun, or only to the gun in your hand.");
+                    const bool on_gun = m_gsp_edit_gun && gun_ok;
+                    if (ImGui::Button("Calibrate: gunstock against your cheek and aim (5 s)##stockeyelearn")) m_ui_cmds += m_gsp_edit_gun ? "stockeyelearn gun\n" : "stockeyelearn\n";
+                    hint("Put the gunstock against your cheek, aim and hold still for 5 s to place the sights in front of your eye.");
+                    if (const std::string t = stock_eye_text(); !t.empty()) ImGui::TextDisabled("%s", t.c_str());
+                    bool                own = false;
+                    fc5::stockeye::Pose ps  = on_gun ? gunstock_pose(sig, &own) : gunstock_pose(0);
+                    size_t              n_own = 0;
                     {
                         std::lock_guard _{ m_se_mtx };
-                        if (on_gun) m_gsp_gun[sig] = ps;
-                        else m_gsp = ps;
+                        n_own = m_gsp_gun.size();
+                        if (!on_gun) ps = m_gsp;
                     }
-                    if (on_gun) keep("gunstockguns", gunstock_guns_line());
-                    else keep("gunstockpose", gunstock_pose_line());
-                }
-                if (on_gun) ImGui::TextDisabled("%s", own ? "This gun has its own values." : "This gun uses the all-guns values until you change one here.");
-                else ImGui::TextDisabled("%s", n_own == 0 ? "No gun has its own values." : fmt::format("{} gun(s) have their own values and are not changed by these.", n_own).c_str());
-                if (ImGui::Button("Reset to default##gunstockreset")) {
-                    if (on_gun) {
+                    bool ch = ui::slider("Gunstock angle: up (deg)##gunstockup", &ps.up, -80.0f, 30.0f, "%+.1f");
+                    hint("If the sights point below what you aim at, raise this; above, lower it.");
+                    ch |= ui::slider("Gunstock angle: right (deg)##gunstockright", &ps.right, -30.0f, 30.0f, "%+.1f");
+                    ch |= ui::slider("Gunstock position: X, right (cm)##gunstockx", &ps.x, -25.0f, 25.0f, "%+.1f");
+                    ch |= ui::slider("Gunstock position: Y, up (cm)##gunstocky", &ps.y, -25.0f, 25.0f, "%+.1f");
+                    hint("If you look over the sights, raise it. If the gun is in your face, lower it.");
+                    ch |= ui::slider("Gunstock position: Z, forward (cm)##gunstockz", &ps.z, -25.0f, 25.0f, "%+.1f");
+                    hint("Moves the gun forward or back along the sights.");
+                    if (ch) {
                         {
                             std::lock_guard _{ m_se_mtx };
-                            m_gsp_gun.erase(sig);
+                            if (on_gun) m_gsp_gun[sig] = ps;
+                            else m_gsp = ps;
                         }
-                        keep("gunstockguns", gunstock_guns_line());
-                    } else {
-                        {
-                            std::lock_guard _{ m_se_mtx };
-                            m_gsp = fc5::stockeye::Pose{};
+                        if (on_gun) keep("gunstockguns", gunstock_guns_line());
+                        else keep("gunstockpose", gunstock_pose_line());
+                    }
+                    if (on_gun) ImGui::TextDisabled("%s", own ? "This gun has its own values." : "This gun uses the all-guns values until you change one here.");
+                    else ImGui::TextDisabled("%s", n_own == 0 ? "No gun has its own values." : fmt::format("{} gun(s) have their own values and are not changed by these.", n_own).c_str());
+                    if (ImGui::Button("Reset to default##gunstockreset")) {
+                        if (on_gun) {
+                            {
+                                std::lock_guard _{ m_se_mtx };
+                                m_gsp_gun.erase(sig);
+                            }
+                            keep("gunstockguns", gunstock_guns_line());
+                        } else {
+                            {
+                                std::lock_guard _{ m_se_mtx };
+                                m_gsp = fc5::stockeye::Pose{};
+                            }
+                            keep("gunstockpose", gunstock_pose_line());
                         }
-                        keep("gunstockpose", gunstock_pose_line());
+                    }
+                    hint("Puts this gun, or all guns, back to the default values.");
+                    if (!on_gun && n_own > 0) {
+                        if (ImGui::Button("Clear every gun's own values##gunstockclear")) {
+                            {
+                                std::lock_guard _{ m_se_mtx };
+                                m_gsp_gun.clear();
+                            }
+                            keep("gunstockguns", gunstock_guns_line());
+                        }
                     }
                 }
-                hint("Puts this gun, or all guns, back to the default values.");
-                if (!on_gun && n_own > 0) {
-                    ImGui::SameLine();
-                    if (ImGui::Button("Clear every gun's own values##gunstockclear")) {
-                        {
-                            std::lock_guard _{ m_se_mtx };
-                            m_gsp_gun.clear();
-                        }
-                        keep("gunstockguns", gunstock_guns_line());
+                // Author 9 Nov 09:29 (from the grip-reset change, kept for the merged section): everything here back
+                // as shipped: Controllers only at -25 / 0 deg, physical gunstock off, its all-guns values at the default and no gun with its own.
+                ImGui::Separator();
+                if (ImGui::Button("Reset whole section to default##gunstocksectionreset")) {
+                    m_ohm_on = true;
+                    m_ohm_p  = kOhmDefaultP;
+                    m_ohm_y  = kOhmDefaultY;
+                    keep("onehandmatch", ohm_line(true));
+                    m_se_on     = false;
+                    m_se_rel_ok = false;
+                    m_se_said = m_se_why_said = 0;
+                    keep("stockeye", "stockeye off");
+                    {
+                        std::lock_guard _{ m_se_mtx };
+                        m_gsp = fc5::stockeye::Pose{};
+                        m_gsp_gun.clear();
                     }
+                    keep("gunstockpose", gunstock_pose_line());
+                    keep("gunstockguns", gunstock_guns_line());
+                    spdlog::info("[Motion] gunstock section reset to default: onehandmatch on {:.1f} {:.1f}, stockeye off, {}, gunstockguns none", kOhmDefaultP,
+                                 kOhmDefaultY, gunstock_pose_line());
                 }
+                hint("Puts everything in this section back to default.");
+                ui::end_drawer();
             }
-            // Author 9 Nov 09:29 (from the grip-reset change, kept for the merged section): everything here back
-            // as shipped: Controllers only at -25 / 0 deg, physical gunstock off, its all-guns values at the default and no gun with its own.
-            ImGui::Separator();
-            if (ImGui::Button("Reset whole section to default##gunstocksectionreset")) {
-                m_ohm_on = true;
-                m_ohm_p  = kOhmDefaultP;
-                m_ohm_y  = kOhmDefaultY;
-                keep("onehandmatch", ohm_line(true));
-                m_se_on     = false;
-                m_se_rel_ok = false;
-                m_se_said = m_se_why_said = 0;
-                keep("stockeye", "stockeye off");
-                {
-                    std::lock_guard _{ m_se_mtx };
-                    m_gsp = fc5::stockeye::Pose{};
-                    m_gsp_gun.clear();
-                }
-                keep("gunstockpose", gunstock_pose_line());
-                keep("gunstockguns", gunstock_guns_line());
-                spdlog::info("[Motion] gunstock section reset to default: onehandmatch on {:.1f} {:.1f}, stockeye off, {}, gunstockguns none", kOhmDefaultP,
-                             kOhmDefaultY, gunstock_pose_line());
+            if (level >= 1 && ui::begin_drawer("Weapon on the controller", "Weapon on the controller", false)) {
+            float g[3]{ m_grip_off[0].load(), m_grip_off[1].load(), m_grip_off[2].load() };
+            if (ui::slider3("##grip", "Grip in the game's view (m)", g, -0.6f, 0.6f)) {
+                m_grip_off[0] = g[0];
+                m_grip_off[1] = g[1];
+                m_grip_off[2] = g[2];
+                keep("grip", fmt::format("grip {:.3f} {:.3f} {:.3f}", g[0], g[1], g[2]));   // saved (21 Nov: "grip" was a saved command, the slider set it for the session only)
             }
-            hint("Puts everything in this section back to default.");
+            hint("Where the gun's grip sits relative to the game's camera.");
+            float gp = m_grip_pitch.load();
+            // Saved (30 Oct: these three only changed the running game, so a value the author set was lost at exit).
+            if (slider("Weapon pitch on the controller", gp, -60.0f, 60.0f, "%.1f deg", 1.0f)) {
+                m_grip_pitch = gp;
+                keep("grippitch", fmt::format("grippitch {:.1f}", gp));
+            }
+            float my = m_model_yaw.load(), mp = m_model_pitch.load();
+            if (slider("Gun model yaw correction", my, -15.0f, 15.0f, "%.1f deg", 0.5f)) {
+                m_model_yaw = my;
+                keep("modelyaw", fmt::format("modelyaw {:.1f}", my));
+            }
+            if (slider("Gun model pitch correction", mp, -15.0f, 15.0f, "%.1f deg", 0.5f)) {
+                m_model_pitch = mp;
+                keep("modelpitch", fmt::format("modelpitch {:.1f}", mp));
+            }
+            hint("Lines up the drawn barrel with where the shots go.");
+            // Author 9 Nov 09:29 (the shipped values; the grip position is not saved, so it is set for this play).
+            if (ImGui::Button("Reset to default##gripreset")) {
+                for (int i = 0; i < 3; ++i) m_grip_off[i] = kGripOffDefault[i];
+                m_grip_pitch = kGripPitchDefault;
+                m_model_yaw   = 0.0f;
+                m_model_pitch = 0.0f;
+                keep("grippitch", fmt::format("grippitch {:.1f}", kGripPitchDefault));
+                keep("modelyaw", "modelyaw 0.0");
+                keep("modelpitch", "modelpitch 0.0");
+                spdlog::info("[Motion] weapon on the controller reset to default: grip {:.2f} {:.2f} {:.2f}, grippitch {:.1f}, modelyaw 0, modelpitch 0",
+                             kGripOffDefault[0], kGripOffDefault[1], kGripOffDefault[2], kGripPitchDefault);
+            }
+            hint("Puts this section back to default.");
+                ui::end_drawer();
+            }
+            // "Shots meet the barrel where it points (depth)" (convergeauto, on) and "Otherwise they converge at" (converge, 25 m: only when the
+            // barrel's line meets nothing the depth can see, the sky) have no rows since 13 Nov (author 19:38Z). Neither was ever saved from the
+            // menu, so nothing changes; the commands still act for a session. Only the aim error is left, in Debug.
+            if (level >= 2 && ui::begin_drawer("Shots", "Shots", false)) {
+            ImGui::TextDisabled("aim error %.2f deg, game mouse scale %.4f deg/count", m_aim_err_deg, m_deg_per_count);
+                ui::end_drawer();
+            }
+            ui::end_drawer();
         }
-        if (level >= 1 && ImGui::CollapsingHeader("Weapon on the controller")) {
-        float g[3]{ m_grip_off[0].load(), m_grip_off[1].load(), m_grip_off[2].load() };
-        if ((row("Grip in the game's view (m)"), ImGui::SliderFloat3("##grip", g, -0.6f, 0.6f))) {
-            m_grip_off[0] = g[0];
-            m_grip_off[1] = g[1];
-            m_grip_off[2] = g[2];
-            keep("grip", fmt::format("grip {:.3f} {:.3f} {:.3f}", g[0], g[1], g[2]));   // saved (21 Nov: "grip" was a saved command, the slider set it for the session only)
-        }
-        hint("Where the gun's grip sits relative to the game's camera.");
-        float gp = m_grip_pitch.load();
-        // Saved (30 Oct: these three only changed the running game, so a value the author set was lost at exit).
-        if (slider("Weapon pitch on the controller", gp, -60.0f, 60.0f, "%.1f deg", 1.0f)) {
-            m_grip_pitch = gp;
-            keep("grippitch", fmt::format("grippitch {:.1f}", gp));
-        }
-        float my = m_model_yaw.load(), mp = m_model_pitch.load();
-        if (slider("Gun model yaw correction", my, -15.0f, 15.0f, "%.1f deg", 0.5f)) {
-            m_model_yaw = my;
-            keep("modelyaw", fmt::format("modelyaw {:.1f}", my));
-        }
-        if (slider("Gun model pitch correction", mp, -15.0f, 15.0f, "%.1f deg", 0.5f)) {
-            m_model_pitch = mp;
-            keep("modelpitch", fmt::format("modelpitch {:.1f}", mp));
-        }
-        hint("Lines up the drawn barrel with where the shots go.");
-        // Author 9 Nov 09:29 (the shipped values; the grip position is not saved, so it is set for this play).
-        if (ImGui::Button("Reset to default##gripreset")) {
-            for (int i = 0; i < 3; ++i) m_grip_off[i] = kGripOffDefault[i];
-            m_grip_pitch = kGripPitchDefault;
-            m_model_yaw   = 0.0f;
-            m_model_pitch = 0.0f;
-            keep("grippitch", fmt::format("grippitch {:.1f}", kGripPitchDefault));
-            keep("modelyaw", "modelyaw 0.0");
-            keep("modelpitch", "modelpitch 0.0");
-            spdlog::info("[Motion] weapon on the controller reset to default: grip {:.2f} {:.2f} {:.2f}, grippitch {:.1f}, modelyaw 0, modelpitch 0",
-                         kGripOffDefault[0], kGripOffDefault[1], kGripOffDefault[2], kGripPitchDefault);
-        }
-        hint("Puts this section back to default.");
-        }
-        // "Shots meet the barrel where it points (depth)" (convergeauto, on) and "Otherwise they converge at" (converge, 25 m: only when the
-        // barrel's line meets nothing the depth can see, the sky) have no rows since 13 Nov (author 19:38Z). Neither was ever saved from the
-        // menu, so nothing changes; the commands still act for a session. Only the aim error is left, in Debug.
-        if (level >= 2 && ImGui::CollapsingHeader("Shots")) {
-        ImGui::TextDisabled("aim error %.2f deg, game mouse scale %.4f deg/count", m_aim_err_deg, m_deg_per_count);
-        }
-        ImGui::EndChild();
-        ImGui::EndTabItem();
     }
 
-    if (ImGui::BeginTabItem("Comfort", nullptr, tab_flag(1))) {
-        tab_body_begin();
-        if (ImGui::CollapsingHeader("Smooth motion")) {
-            {
-                bool fl = m_frame_lock.load() != 0;
-                if (ImGui::Checkbox("Even frame pacing##framelock", &fl)) {
-                    m_frame_lock                       = fl ? -1 : 0;
-                    runtimes::OpenXR::s_fc5_frame_lock = m_frame_lock.load();
-                    keep("framelock", fl ? "framelock auto" : "framelock off");
-                }
-                const int ln = runtimes::OpenXR::s_fc5_lock_n.load();
-                hint(fmt::format("When the game can't keep up with the headset, it drops to an even half rate instead of stuttering, and goes back up once it can. "
-                                 "Now: {} refresh{} per picture, {}% of pictures took longer than a refresh.",
-                                 ln, ln == 1 ? "" : "es", runtimes::OpenXR::s_fc5_lock_over_pct.load()).c_str());
-                v = m_smooth_motion.load();
-                if (ImGui::Checkbox("Smooth walking and running##smoothmotion", &v)) {
-                    m_smooth_motion = v;
-                    keep("smoothmotion", v ? "smoothmotion on" : "smoothmotion off");
-                }
-                hint("Walking and running glide smoothly instead of juddering. Your head's own movement isn't smoothed.");
-                v = m_stop_rock.load();
-                if (ImGui::Checkbox("Stopping: no rocking##stoprock", &v)) {
-                    bool saved = false;
-                    pivot_command("stoprock", v ? "on" : "off", saved);
-                    keep("stoprock", v ? "stoprock on" : "stoprock off");
-                }
-                hint("When you stop walking or running, the view stops where your body stops instead of running a few centimetres past it and rocking back.");
-                v = m_body_view.load();
-                if (ImGui::Checkbox("Body-based view##bodyview", &v)) {
-                    bool saved = false;
-                    pivot_command("bodyview", v ? "on" : "off", saved);
-                    keep("bodyview", v ? "bodyview on" : "bodyview off");
-                }
-                hint("Your eyes follow the character's body, not the game's camera, so turning or raising the gun doesn't swing your view and step bob is removed.");
-                v = m_bob_step_guard.load();
-                if (ImGui::Checkbox("Stepping over bodies: no dip##bobstepguard", &v)) {
-                    bool saved = false;
-                    bob_command("bobstepguard", v ? "on" : "off", saved);
-                    keep("bobstepguard", v ? "bobstepguard on" : "bobstepguard off");
-                }
-                hint("Stepping over a body or obstacle no longer makes your view dip and jolt.");
-                v = m_hop_smooth.load();
-                if (ImGui::Checkbox("Small hops and bumps: smooth the height##hopsmooth", &v)) {
-                    bool saved = false;
-                    bob_command("hopsmooth", v ? "on" : "off", saved);
-                    keep("hopsmooth", v ? "hopsmooth on" : "hopsmooth off");
-                }
-                hint("Running on rough ground, the view no longer bounces up and down.");
-            }
-        }
-        if (ImGui::CollapsingHeader("Turning", ImGuiTreeNodeFlags_DefaultOpen)) {
-            turn_choice();   // also in Main
-        }
-        if (ImGui::CollapsingHeader("Weapon")) {
-            v = m_gun_still.load();
-            if (ImGui::Checkbox("Gun moves only for reloads (no running, firing or vehicle animation)", &v)) {
-                m_gun_still = v;
-                keep("gunstill", v ? "gunstill on" : "gunstill off");
-            }
-            hint("The gun stays still in your hand: no running bob, sprint pose or vehicle bumps. Reloads still play.");
-            if (m_gun_still.load() && ImGui::Button("A gun sits at a wrong angle: learn every gun's pose again")) {
-                if (m_gst) gun_still_forget();
-            }
-            hint("Hold the weapon and stand still for 3 s afterwards: its pose is learnt again.");
-            if (m_gun_still.load()) {
-                // "Stereo: both eyes show the same gun" (gunstillpair) and "Both eyes: the gun placed exactly" (gunstilllate): in Debug > Hands and
-                // weapon (author 24 Oct).
-                static const char* kFire[]{ "held still (no firing animation)", "held, only a recoil kick", "the game's firing animation" };
-                const int          fm = m_gst_fire.load();
-                int                fi = fm == 2 ? 1 : fm == 0 ? 2 : 0;
-                if (combo_arr("While firing, the gun is", &fi, kFire, 3)) {
-                    m_gst_fire = fi == 1 ? 2 : fi == 2 ? 0 : 1;
-                    keep("gunstillfire", fi == 1 ? "gunstillfire kick" : fi == 2 ? "gunstillfire game" : "gunstillfire hold");
-                }
-                hint("Held still: the gun stays in your hand while firing. Only a recoil kick: plus a short kick. The game's: the game's own firing animation.");
-            }
-        }
-        // Author 13 Nov 19:39Z split into Cinematics and Vehicles; the recentering rows that sat between them
-        // have their own header, and the knocked-down view (the game's animation camera, as in a cutscene) is under Cinematics.
-        if (ImGui::CollapsingHeader("Cinematics")) {
-            {
-                cine_choice();   // also in Main
-                bool cs = m_cine_steer.load();
-                if (ImGui::Checkbox("3D cutscenes: turn with the scene's camera on cuts and big turns", &cs)) {
-                    m_cine_steer = cs;
-                    keep("cinesteer", cs ? "cinesteer on" : "cinesteer off");
-                }
-                hint("In 3D cutscenes the horizon stays level and you look around freely; on a camera cut you face the new shot.");
-                if (cs) {
-                    ImGui::Indent(24.0f);
-                    float ss = m_cine_steer_start.load();
-                    if (slider("Turn when the camera is this far round", ss, 10.0f, 90.0f, "%.0f deg", 5.0f)) {
-                        m_cine_steer_start = ss;
-                        keep("cinesteerstart", fmt::format("cinesteerstart {:.0f}", ss));
-                    }
-                    float st = m_cine_steer_time.load();
-                    if (slider("Turn time", st, 0.3f, 3.0f, "%.1f s", 0.1f)) {
-                        m_cine_steer_time = st;
-                        keep("cinesteertime", fmt::format("cinesteertime {:.1f}", st));
-                    }
-                    ImGui::Unindent(24.0f);
-                }
+    if (page == 1) {
+        if (ui::begin_drawer("##turn", "Turning & motion", false)) {
+            if (ui::begin_drawer("Smooth motion", "Smooth motion", false)) {
                 {
-                    bool ct = m_cine_travel.load();
-                    if (ImGui::Checkbox("3D cutscenes: ride along with a moving camera (vehicles)", &ct)) {
-                        m_cine_travel = ct;
-                        keep("cinetravel", ct ? "cinetravel on" : "cinetravel off");
+                    bool fl = m_frame_lock.load() != 0;
+                    if (fc5::vodka::toggle("Even frame pacing##framelock", &fl)) {
+                        m_frame_lock                       = fl ? -1 : 0;
+                        runtimes::OpenXR::s_fc5_frame_lock = m_frame_lock.load();
+                        keep("framelock", fl ? "framelock auto" : "framelock off");
                     }
-                    hint("When the cutscene camera rides a vehicle, you ride with it, so the cabin stays still around you.");
+                    const int ln = runtimes::OpenXR::s_fc5_lock_n.load();
+                    hint(fmt::format("When the game can't keep up with the headset, it drops to an even half rate instead of stuttering, and goes back up once it can. "
+                                     "Now: {} refresh{} per picture, {}% of pictures took longer than a refresh.",
+                                     ln, ln == 1 ? "" : "es", runtimes::OpenXR::s_fc5_lock_over_pct.load()).c_str());
+                    v = m_smooth_motion.load();
+                    if (fc5::vodka::toggle("Smooth walking and running##smoothmotion", &v)) {
+                        m_smooth_motion = v;
+                        keep("smoothmotion", v ? "smoothmotion on" : "smoothmotion off");
+                    }
+                    hint("Walking and running glide smoothly instead of juddering. Your head's own movement isn't smoothed.");
+                    v = m_stop_rock.load();
+                    if (ui::toggle("Stopping: no rocking##stoprock", &v)) {
+                        bool saved = false;
+                        pivot_command("stoprock", v ? "on" : "off", saved);
+                        keep("stoprock", v ? "stoprock on" : "stoprock off");
+                    }
+                    hint("When you stop walking or running, the view stops where your body stops instead of running a few centimetres past it and rocking back.");
+                    v = m_body_view.load();
+                    if (fc5::vodka::toggle("Body-based view##bodyview", &v)) {
+                        bool saved = false;
+                        pivot_command("bodyview", v ? "on" : "off", saved);
+                        keep("bodyview", v ? "bodyview on" : "bodyview off");
+                    }
+                    hint("Your eyes follow the character's body, not the game's camera, so turning or raising the gun doesn't swing your view and step bob is removed.");
+                    v = m_bob_step_guard.load();
+                    if (fc5::vodka::toggle("Stepping over bodies: no dip##bobstepguard", &v)) {
+                        bool saved = false;
+                        bob_command("bobstepguard", v ? "on" : "off", saved);
+                        keep("bobstepguard", v ? "bobstepguard on" : "bobstepguard off");
+                    }
+                    hint("Stepping over a body or obstacle no longer makes your view dip and jolt.");
+                    v = m_hop_smooth.load();
+                    if (fc5::vodka::toggle("Small hops and bumps: smooth the height##hopsmooth", &v)) {
+                        bool saved = false;
+                        bob_command("hopsmooth", v ? "on" : "off", saved);
+                        keep("hopsmooth", v ? "hopsmooth on" : "hopsmooth off");
+                    }
+                    hint("Running on rough ground, the view no longer bounces up and down.");
                 }
-                bool cf = m_cine_follow.load();
-                if (ImGui::Checkbox("3D cutscenes: look where the scene's camera looks", &cf)) {
-                    m_cine_follow = cf;
-                    keep("cinefollow", cf ? "cinefollow on" : "cinefollow off");
-                }
-                hint("Your view turns to look where the cutscene camera looks. Has no effect while the option above is on.");
-                draw_downview_menu(keep, hint);   // downview (FarCry5DownView.cpp)
+                ui::end_drawer();
             }
+            if (ui::begin_drawer("Turning", "Turning", false)) {
+                turn_choice();   // also in Main
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Weapon", "Weapon", false)) {
+                v = m_gun_still.load();
+                if (fc5::vodka::toggle("Gun moves only for reloads (no running, firing or vehicle animation)", &v)) {
+                    m_gun_still = v;
+                    keep("gunstill", v ? "gunstill on" : "gunstill off");
+                }
+                hint("The gun stays still in your hand: no running bob, sprint pose or vehicle bumps. Reloads still play.");
+                if (m_gun_still.load() && ImGui::Button("A gun sits at a wrong angle: learn every gun's pose again")) {
+                    if (m_gst) gun_still_forget();
+                }
+                hint("Hold the weapon and stand still for 3 s afterwards: its pose is learnt again.");
+                if (m_gun_still.load()) {
+                    // "Stereo: both eyes show the same gun" (gunstillpair) and "Both eyes: the gun placed exactly" (gunstilllate): in Debug > Hands and
+                    // weapon (author 24 Oct).
+                    static const char* kFire[]{ "held still (no firing animation)", "held, only a recoil kick", "the game's firing animation" };
+                    const int          fm = m_gst_fire.load();
+                    int                fi = fm == 2 ? 1 : fm == 0 ? 2 : 0;
+                    if (combo_arr("While firing, the gun is", &fi, kFire, 3)) {
+                        m_gst_fire = fi == 1 ? 2 : fi == 2 ? 0 : 1;
+                        keep("gunstillfire", fi == 1 ? "gunstillfire kick" : fi == 2 ? "gunstillfire game" : "gunstillfire hold");
+                    }
+                    hint("Held still: the gun stays in your hand while firing. Only a recoil kick: plus a short kick. The game's: the game's own firing animation.");
+                }
+                ui::end_drawer();
+            }
+            // Author 13 Nov 19:39Z split into Cinematics and Vehicles; the recentering rows that sat between them
+            // have their own header, and the knocked-down view (the game's animation camera, as in a cutscene) is under Cinematics.
+            ui::end_drawer();
         }
-        if (ImGui::CollapsingHeader("Vehicles")) {
+        if (ui::begin_drawer("##comfort", "Cinematics & travel", false)) {
             {
                 {
-                    // One choice for vehicles + airfollow + groundfollow (author 24 Oct and Debug's
-                    // "Vehicles: the view follows the vehicle's movement" brought together). airfollow without vehicles was a conflict: on the
-                    // ground the view kept its own heading (stick turning on) and on lift-off it swung onto the vehicle's attitude, heading
-                    // included, then back on landing; air_follow_now needs vehicles too now. Same commands and saved lines as before.
-                    const bool vf = m_vehicle_follow.load(), af = m_air_follow.load(), gf = m_ground_follow.load();
-                    int        vm = !vf ? 0 : !af ? 1 : gf ? 3 : 2;
-                    static const char* kVeh[]{ "Stays put (the stick turns you)", "Turns with the vehicle, horizon always level",
-                                               "Turns with the vehicle; climbs, dives and banks with it when flying (default)",
-                                               "Turns, climbs and banks with every vehicle (cars, quads and boats too)" };
-                    if (combo_arr("In vehicles, the view", &vm, kVeh, 4)) {
-                        m_vehicle_follow = vm != 0;
-                        m_air_follow     = vm >= 2;
-                        m_ground_follow  = vm == 3;
-                        keep("vehicles", vm != 0 ? "vehicles on" : "vehicles off");
-                        keep("airfollow", vm >= 2 ? "airfollow on" : "airfollow off");
-                        keep("groundfollow", vm == 3 ? "groundfollow on" : "groundfollow off");
+                    cine_choice();   // also in Main
+                    if (ui::begin_drawer("##camera", "3D camera tuning", false)) {
+                        bool cs = m_cine_steer.load();
+                        if (fc5::vodka::toggle("3D cutscenes: turn with the scene's camera on cuts and big turns", &cs)) {
+                            m_cine_steer = cs;
+                            keep("cinesteer", cs ? "cinesteer on" : "cinesteer off");
+                        }
+                        hint("In 3D cutscenes the horizon stays level and you look around freely; on a camera cut you face the new shot.");
+                        if (cs) {
+                            ImGui::Indent(24.0f);
+                            float ss = m_cine_steer_start.load();
+                            if (slider("Turn when the camera is this far round", ss, 10.0f, 90.0f, "%.0f deg", 5.0f)) {
+                                m_cine_steer_start = ss;
+                                keep("cinesteerstart", fmt::format("cinesteerstart {:.0f}", ss));
+                            }
+                            float st = m_cine_steer_time.load();
+                            if (slider("Turn time", st, 0.3f, 3.0f, "%.1f s", 0.1f)) {
+                                m_cine_steer_time = st;
+                                keep("cinesteertime", fmt::format("cinesteertime {:.1f}", st));
+                            }
+                            ImGui::Unindent(24.0f);
+                        }
+                        {
+                            bool ct = m_cine_travel.load();
+                            if (fc5::vodka::toggle("3D cutscenes: ride along with a moving camera (vehicles)", &ct)) {
+                                m_cine_travel = ct;
+                                keep("cinetravel", ct ? "cinetravel on" : "cinetravel off");
+                            }
+                            hint("When the cutscene camera rides a vehicle, you ride with it, so the cabin stays still around you.");
+                        }
+                        bool cf = m_cine_follow.load();
+                        if (fc5::vodka::toggle("3D cutscenes: look where the scene's camera looks", &cf)) {
+                            m_cine_follow = cf;
+                            keep("cinefollow", cf ? "cinefollow on" : "cinefollow off");
+                        }
+                        hint("Your view turns to look where the cutscene camera looks. Has no effect while the option above is on.");
+                        draw_downview_menu(keep, hint);   // downview (FarCry5DownView.cpp)
+                        ui::end_drawer();
                     }
-                    if (m_in_vehicle.load()) ImGui::TextDisabled("Now: %s", veh_flying() ? "flying" : m_chute_vehicle ? "under a parachute" : "on the ground");
-                    hint("Your view turns with the vehicle, so the cabin stays still around you. When flying, the view also climbs, dives and banks with it.");
-                    draw_vehcomfort_menu(keep, hint, slider);   // vehvignette (FarCry5VehComfort.cpp)
-                    draw_planelook_menu(keep, hint);            // planelook (FarCry5PlaneLook.cpp)
-                }
-                bool vr2 = m_veh_auto_recenter.load();
-                if (ImGui::Checkbox("Recenter after getting in or out of a vehicle", &vr2)) {
-                    m_veh_auto_recenter = vr2;
-                    keep("vehrecenter", vr2 ? "vehrecenter on" : "vehrecenter off");
-                }
-                hint("Recentres the view after getting in or out of a vehicle.");
-                bool vs = m_veh_stick.load();
-                if (ImGui::Checkbox("Vehicles: right stick turns a helicopter (left / right)", &vs)) {
-                    m_veh_stick = vs;
-                    keep("vehstick", vs ? "vehstick on" : "vehstick off");
-                }
-                hint("In a helicopter, the right stick's left/right turns it.");
-                bool hp = m_heli_pitch.load();
-                if (ImGui::Checkbox("Helicopter: right stick up / down pitches the nose", &hp)) {
-                    m_heli_pitch = hp;
-                    keep("helipitch", hp ? "helipitch on" : "helipitch off");
-                }
-                hint("In a helicopter, the right stick's up/down pitches the nose.");
-                bool ss = m_stick_speed.load();
-                if (ImGui::Checkbox("Cars, quads, bikes and boats: right stick up accelerates, down brakes / reverses", &ss)) {
-                    m_stick_speed = ss;
-                    keep("stickspeed", ss ? "stickspeed on" : "stickspeed off");
-                }
-                hint("Driving, right stick up accelerates and down brakes or reverses. Does nothing while 'A accelerates, X brakes' is on.");
-                bool sv = m_stick_view.load();
-                if (ImGui::Checkbox("Vehicles: the right stick never moves the view", &sv)) {
-                    m_stick_view = sv;
-                    keep("stickview", sv ? "stickview on" : "stickview off");
-                }
-                hint("In cars, quads and boats the right stick does nothing; in aircraft it steers. Applies at the next get-in.");
-                bool vdg = m_veh_drive_gun.load();
-                if (ImGui::Checkbox("Vehicles: drawing the sidearm while driving, still driving##vehdrivegun", &vdg)) {
-                    m_veh_drive_gun = vdg;
-                    keep("vehdrivegun", vdg ? "vehdrivegun on" : "vehdrivegun off");
-                }
-                hint("Drawing your sidearm while driving no longer stops you accelerating.");
-                bool rdg = m_ride_gun.load();
-                if (ImGui::Checkbox("Vehicles: in a passenger seat the weapon stays in the hand, reload with the button##ridegun", &rdg)) {
-                    m_ride_gun = rdg;
-                    keep("ridegun", rdg ? "ridegun on" : "ridegun off");
-                }
-                hint("In a passenger seat your weapon stays in your hand and the reload button reloads.");
-                bool rds = m_ride_stick.load();
-                if (ImGui::Checkbox("Vehicles: in a passenger seat the right stick turns you##ridestick", &rds)) {
-                    m_ride_stick = rds;
-                    keep("ridestick", rds ? "ridestick on" : "ridestick off");
-                }
-                hint("In a passenger seat, the right stick turns you left and right.");
-                bool vcm = m_chute_min.load();
-                if (ImGui::Checkbox("Parachute and falls: a jump off a balcony is not a parachute##chutemin", &vcm)) {
-                    m_chute_min = vcm;
-                    keep("chutemin", vcm ? "chutemin on" : "chutemin off");
-                }
-                hint("A jump off a balcony isn't taken for a parachute jump.");
-                bool vcl = m_chute_land.load();
-                if (ImGui::Checkbox("Parachute and falls: hand the view back within a second of landing##chuteland", &vcl)) {
-                    m_chute_land = vcl;
-                    keep("chuteland", vcl ? "chuteland on" : "chuteland off");
-                }
-                hint("After a parachute or a fall, your normal view comes back within a second of landing.");
-                bool vco = m_chute_open.load();
-                if (ImGui::Checkbox("Parachute and wingsuit: the view stays put when the chute opens##chuteopen", &vco)) {
-                    m_chute_open = vco;
-                    keep("chuteopen", vco ? "chuteopen on" : "chuteopen off");
-                }
-                hint("The view doesn't jump when the wingsuit or parachute opens.");
-                bool vcg = m_chute_ground.load();
-                if (ImGui::Checkbox("Parachute and falls: a jump ends when the game says you are on the ground##chuteground", &vcg)) {
-                    m_chute_ground = vcg;
-                    keep("chuteground", vcg ? "chuteground on" : "chuteground off");
-                }
-                hint("A jump ends as soon as you're on the ground, even when running downhill.");
-                bool vcp = m_chute_probe.load();
-                if (ImGui::Checkbox("Parachute: log what is drawn above you while falling (test)##chuteprobe", &vcp)) {
-                    m_chute_probe = vcp;
-                    keep("chuteprobe", vcp ? "chuteprobe on" : "chuteprobe off");
-                }
-                hint("For testing: logs what is drawn above you while falling.");
-            }
-        }
-        if (ImGui::CollapsingHeader("Recentering")) {
-            {
-                bool lr = m_load_recenter.load();
-                if (ImGui::Checkbox("Recenter when play starts after loading", &lr)) {
-                    m_load_recenter = lr;
-                    keep("loadrecenter", lr ? "loadrecenter on" : "loadrecenter off");
-                }
-                hint("After a load, respawn or fast travel, the view is recentred where you look.");
-                bool cr = m_cine_recenter.load();
-                if (ImGui::Checkbox("Recenter when a cutscene ends", &cr)) {
-                    m_cine_recenter = cr;
-                    keep("cinerecenter", cr ? "cinerecenter on" : "cinerecenter off");
-                }
-                hint("When a cutscene is over, the view is recentred where you look, so you face forward again.");
-                float sr = m_start_recenter_s.load();
-                if (slider("Recenter again after the game starts", sr, 0.0f, 10.0f, sr < 0.05f ? "off" : "%.1f s", 0.5f)) {
-                    m_start_recenter_s = sr;
-                    keep("startrecenter", fmt::format("startrecenter {:.1f}", sr));
-                }
-                hint("Recentres once more this long after the game starts, in case you settled the headset at launch. 0: off.");
-                bool rs = m_recenter_screens.load();
-                if (ImGui::Checkbox("Recentering also brings the menus and F11 in front of you", &rs)) {
-                    m_recenter_screens = rs;
-                    keep("recenterscreens", rs ? "recenterscreens on" : "recenterscreens off");
-                }
-                hint("Recentering also brings the menus and this F11 menu in front of you.");
-                bool hr = m_headset_recenter.load();
-                if (ImGui::Checkbox("Follow the headset's own recenter", &hr)) {
-                    m_headset_recenter = hr;
-                    keep("headsetrecenter", hr ? "headsetrecenter on" : "headsetrecenter off");
-                }
-                hint("The headset's own recenter (the Meta button) also recentres the game.");
-                bool ar = m_auto_recenter.load();
-                if (ImGui::Checkbox("Recenter when the headset strays from the centre", &ar)) {
-                    m_auto_recenter = ar;
-                    keep("autorecenter", ar ? "autorecenter on" : "autorecenter off");
-                }
-                hint("When your head stays too far from the centre, the centre moves back under you.");
-                if (ar) {
-                    float ad = m_auto_recenter_dist.load();
-                    if (slider("Recenter beyond", ad, 0.1f, 1.5f, "%.2f m", 0.05f)) {
-                        m_auto_recenter_dist = ad;
-                        keep("autorecenterdist", fmt::format("autorecenterdist {:.2f}", ad));
-                    }
-                    float aw = m_auto_recenter_wait.load();
-                    if (slider("Recenter after", aw, 0.0f, 3.0f, aw < 0.05f ? "at once" : "%.1f s", 0.1f)) {
-                        m_auto_recenter_wait = aw;
-                        keep("autorecenterwait", fmt::format("autorecenterwait {:.1f}", aw));
-                    }
-                    hint("How long your head must stay out before recentering, so a short lean doesn't trigger it.");
                 }
             }
+            if (ui::begin_drawer("Vehicles", "Vehicles", false)) {
+                {
+                    {
+                        // One choice for vehicles + airfollow + groundfollow (author 24 Oct and Debug's
+                        // "Vehicles: the view follows the vehicle's movement" brought together). airfollow without vehicles was a conflict: on the
+                        // ground the view kept its own heading (stick turning on) and on lift-off it swung onto the vehicle's attitude, heading
+                        // included, then back on landing; air_follow_now needs vehicles too now. Same commands and saved lines as before.
+                        const bool vf = m_vehicle_follow.load(), af = m_air_follow.load(), gf = m_ground_follow.load();
+                        int        vm = !vf ? 0 : !af ? 1 : gf ? 3 : 2;
+                        static const char* kVeh[]{ "Stays put (the stick turns you)", "Turns with the vehicle, horizon always level",
+                                                   "Turns with the vehicle; climbs, dives and banks with it when flying (default)",
+                                                   "Turns, climbs and banks with every vehicle (cars, quads and boats too)" };
+                        if (combo_arr("In vehicles, the view", &vm, kVeh, 4)) {
+                            m_vehicle_follow = vm != 0;
+                            m_air_follow     = vm >= 2;
+                            m_ground_follow  = vm == 3;
+                            keep("vehicles", vm != 0 ? "vehicles on" : "vehicles off");
+                            keep("airfollow", vm >= 2 ? "airfollow on" : "airfollow off");
+                            keep("groundfollow", vm == 3 ? "groundfollow on" : "groundfollow off");
+                        }
+                        if (m_in_vehicle.load()) ImGui::TextDisabled("Now: %s", veh_flying() ? "flying" : m_chute_vehicle ? "under a parachute" : "on the ground");
+                        hint("Your view turns with the vehicle, so the cabin stays still around you. When flying, the view also climbs, dives and banks with it.");
+                        draw_vehcomfort_menu(keep, hint, slider);   // vehvignette (FarCry5VehComfort.cpp)
+                        draw_planelook_menu(keep, hint);            // planelook (FarCry5PlaneLook.cpp)
+                    }
+                    bool vr2 = m_veh_auto_recenter.load();
+                    if (fc5::vodka::toggle("Recenter after getting in or out of a vehicle", &vr2)) {
+                        m_veh_auto_recenter = vr2;
+                        keep("vehrecenter", vr2 ? "vehrecenter on" : "vehrecenter off");
+                    }
+                    hint("Recentres the view after getting in or out of a vehicle.");
+                    bool vs = m_veh_stick.load();
+                    if (fc5::vodka::toggle("Vehicles: right stick turns a helicopter (left / right)", &vs)) {
+                        m_veh_stick = vs;
+                        keep("vehstick", vs ? "vehstick on" : "vehstick off");
+                    }
+                    hint("In a helicopter, the right stick's left/right turns it.");
+                    bool hp = m_heli_pitch.load();
+                    if (fc5::vodka::toggle("Helicopter: right stick up / down pitches the nose", &hp)) {
+                        m_heli_pitch = hp;
+                        keep("helipitch", hp ? "helipitch on" : "helipitch off");
+                    }
+                    hint("In a helicopter, the right stick's up/down pitches the nose.");
+                    bool ss = m_stick_speed.load();
+                    if (fc5::vodka::toggle("Cars, quads, bikes and boats: right stick up accelerates, down brakes / reverses", &ss)) {
+                        m_stick_speed = ss;
+                        keep("stickspeed", ss ? "stickspeed on" : "stickspeed off");
+                    }
+                    hint("Driving, right stick up accelerates and down brakes or reverses. Does nothing while 'A accelerates, X brakes' is on.");
+                    bool sv = m_stick_view.load();
+                    if (fc5::vodka::toggle("Vehicles: the right stick never moves the view", &sv)) {
+                        m_stick_view = sv;
+                        keep("stickview", sv ? "stickview on" : "stickview off");
+                    }
+                    hint("In cars, quads and boats the right stick does nothing; in aircraft it steers. Applies at the next get-in.");
+                    bool vdg = m_veh_drive_gun.load();
+                    if (fc5::vodka::toggle("Vehicles: drawing the sidearm while driving, still driving##vehdrivegun", &vdg)) {
+                        m_veh_drive_gun = vdg;
+                        keep("vehdrivegun", vdg ? "vehdrivegun on" : "vehdrivegun off");
+                    }
+                    hint("Drawing your sidearm while driving no longer stops you accelerating.");
+                    bool rdg = m_ride_gun.load();
+                    if (fc5::vodka::toggle("Vehicles: in a passenger seat the weapon stays in the hand, reload with the button##ridegun", &rdg)) {
+                        m_ride_gun = rdg;
+                        keep("ridegun", rdg ? "ridegun on" : "ridegun off");
+                    }
+                    hint("In a passenger seat your weapon stays in your hand and the reload button reloads.");
+                    bool rds = m_ride_stick.load();
+                    if (fc5::vodka::toggle("Vehicles: in a passenger seat the right stick turns you##ridestick", &rds)) {
+                        m_ride_stick = rds;
+                        keep("ridestick", rds ? "ridestick on" : "ridestick off");
+                    }
+                    hint("In a passenger seat, the right stick turns you left and right.");
+                    bool vcm = m_chute_min.load();
+                    if (fc5::vodka::toggle("Parachute and falls: a jump off a balcony is not a parachute##chutemin", &vcm)) {
+                        m_chute_min = vcm;
+                        keep("chutemin", vcm ? "chutemin on" : "chutemin off");
+                    }
+                    hint("A jump off a balcony isn't taken for a parachute jump.");
+                    bool vcl = m_chute_land.load();
+                    if (fc5::vodka::toggle("Parachute and falls: hand the view back within a second of landing##chuteland", &vcl)) {
+                        m_chute_land = vcl;
+                        keep("chuteland", vcl ? "chuteland on" : "chuteland off");
+                    }
+                    hint("After a parachute or a fall, your normal view comes back within a second of landing.");
+                    bool vco = m_chute_open.load();
+                    if (fc5::vodka::toggle("Parachute and wingsuit: the view stays put when the chute opens##chuteopen", &vco)) {
+                        m_chute_open = vco;
+                        keep("chuteopen", vco ? "chuteopen on" : "chuteopen off");
+                    }
+                    hint("The view doesn't jump when the wingsuit or parachute opens.");
+                    bool vcg = m_chute_ground.load();
+                    if (fc5::vodka::toggle("Parachute and falls: a jump ends when the game says you are on the ground##chuteground", &vcg)) {
+                        m_chute_ground = vcg;
+                        keep("chuteground", vcg ? "chuteground on" : "chuteground off");
+                    }
+                    hint("A jump ends as soon as you're on the ground, even when running downhill.");
+                    bool vcp = m_chute_probe.load();
+                    if (fc5::vodka::toggle("Parachute: log what is drawn above you while falling (test)##chuteprobe", &vcp)) {
+                        m_chute_probe = vcp;
+                        keep("chuteprobe", vcp ? "chuteprobe on" : "chuteprobe off");
+                    }
+                    hint("For testing: logs what is drawn above you while falling.");
+                }
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Recentering", "Recentering", false)) {
+                {
+                    bool lr = m_load_recenter.load();
+                    if (fc5::vodka::toggle("Recenter when play starts after loading", &lr)) {
+                        m_load_recenter = lr;
+                        keep("loadrecenter", lr ? "loadrecenter on" : "loadrecenter off");
+                    }
+                    hint("After a load, respawn or fast travel, the view is recentred where you look.");
+                    bool cr = m_cine_recenter.load();
+                    if (fc5::vodka::toggle("Recenter when a cutscene ends", &cr)) {
+                        m_cine_recenter = cr;
+                        keep("cinerecenter", cr ? "cinerecenter on" : "cinerecenter off");
+                    }
+                    hint("When a cutscene is over, the view is recentred where you look, so you face forward again.");
+                    float sr = m_start_recenter_s.load();
+                    if (slider("Recenter again after the game starts", sr, 0.0f, 10.0f, sr < 0.05f ? "off" : "%.1f s", 0.5f)) {
+                        m_start_recenter_s = sr;
+                        keep("startrecenter", fmt::format("startrecenter {:.1f}", sr));
+                    }
+                    hint("Recentres once more this long after the game starts, in case you settled the headset at launch. 0: off.");
+                    bool rs = m_recenter_screens.load();
+                    if (fc5::vodka::toggle("Recentering also brings the menus and F11 in front of you", &rs)) {
+                        m_recenter_screens = rs;
+                        keep("recenterscreens", rs ? "recenterscreens on" : "recenterscreens off");
+                    }
+                    hint("Recentering also brings the menus and this F11 menu in front of you.");
+                    bool hr = m_headset_recenter.load();
+                    if (fc5::vodka::toggle("Follow the headset's own recenter", &hr)) {
+                        m_headset_recenter = hr;
+                        keep("headsetrecenter", hr ? "headsetrecenter on" : "headsetrecenter off");
+                    }
+                    hint("The headset's own recenter (the Meta button) also recentres the game.");
+                    bool ar = m_auto_recenter.load();
+                    if (fc5::vodka::toggle("Recenter when the headset strays from the centre", &ar)) {
+                        m_auto_recenter = ar;
+                        keep("autorecenter", ar ? "autorecenter on" : "autorecenter off");
+                    }
+                    hint("When your head stays too far from the centre, the centre moves back under you.");
+                    if (ar) {
+                        float ad = m_auto_recenter_dist.load();
+                        if (slider("Recenter beyond", ad, 0.1f, 1.5f, "%.2f m", 0.05f)) {
+                            m_auto_recenter_dist = ad;
+                            keep("autorecenterdist", fmt::format("autorecenterdist {:.2f}", ad));
+                        }
+                        float aw = m_auto_recenter_wait.load();
+                        if (slider("Recenter after", aw, 0.0f, 3.0f, aw < 0.05f ? "at once" : "%.1f s", 0.1f)) {
+                            m_auto_recenter_wait = aw;
+                            keep("autorecenterwait", fmt::format("autorecenterwait {:.1f}", aw));
+                        }
+                        hint("How long your head must stay out before recentering, so a short lean doesn't trigger it.");
+                    }
+                }
+                ui::end_drawer();
+            }
+            // World scale: in Display (author 24 Oct).
+            ui::end_drawer();
         }
-        // World scale: in Display (author 24 Oct).
-        ImGui::EndChild();
-        ImGui::EndTabItem();
     }
 
-    if (ImGui::BeginTabItem("Layout", nullptr, tab_flag(4))) {
-        tab_body_begin();
+    if (page == 4) {
         auto table = [](const char* id, const char* const (*rows)[3], int n) {
             if (ImGui::BeginTable(id, 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
                 ImGui::TableSetupColumn("Controller", ImGuiTableColumnFlags_WidthStretch, 1.1f);
@@ -28295,105 +28329,117 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
                 ImGui::EndTable();
             }
         };
-        // One page, no fold-out headers (author 13 Nov 15:16): what each
-        // button does first (the tables), then the switches that change them (on foot, the game's menus, vehicles), under plain titles.
         const bool vt_on = m_veh_triggers.load();
         const bool bt_on = fc5::drive::buttons();   // drivebuttons: cars, quads, bikes and boats on A and X
         const int  dm_on = fc5::drive::menu_mode();  // drivemenu: 1 in vehicles, 2 everywhere (short press map, long press pause menu)
         const bool sj_on = fc5::footpad::stick_jump();
         const bool fb_on = fc5::footpad::foot_buttons();
-        section("Right controller");
-        {
-            const char* const kRight[][3]{ { "Trigger", "Fire", vt_on || bt_on ? "Shoot (driving)" : "Throttle" },
-                                           { "Grip", "Hold the weapon (sling on)", vt_on || bt_on ? "Hold the weapon" : "Brake / reverse" },
-                                           { "A", sj_on ? "Jump (as the right stick up)" : "Jump", bt_on ? "Throttle (cars, quads, bikes, boats); aircraft: change seat" : "Change seat" },
-                                           { "B", fb_on ? "Hold: heal (a quick press: previous weapon only with bheal off); with the left trigger held: throw; in the game's menus: Y at once (store: buy); on a tutorial pop-up: close it (Esc)"
-                                                        : "Hold: heal (a quick press: previous weapon only with bheal off); in the game's menus: Y at once (store: buy); on a tutorial pop-up: close it (Esc)",
-                                             fc5::reload::b_heal_only() && fc5::reload::veh_b_reload() ? "Quick press: reload (a weapon in the hands); hold: heal"
-                                                                                                       : "Hold: heal (change weapon only with bheal off)" },
-                                           { "Stick", sj_on ? (fb_on ? "Turn (left / right); up: jump, down: crouch / slide; in the weapon wheel: pick a slot; with the left trigger or grip held: D-pad"
-                                                                     : "Turn (left / right); up: jump, down: crouch / slide; in the weapon wheel: pick a slot")
-                                                            : "Turn (left / right); in the weapon wheel: pick a slot",
-                                             m_stick_speed.load() && !bt_on
-                                                 ? (m_ride_stick.load() ? "Up: accelerate, down: brake / reverse (cars, quads, boats); helicopter with head look: turn, up / down: pitch; a passenger seat: turn (left / right)"
-                                                                        : "Up: accelerate, down: brake / reverse (cars, quads, boats); helicopter with head look: turn, up / down: pitch")
-                                                 : (m_ride_stick.load() ? "Nothing (the head looks, planes too); helicopter with head look: turn, up / down: pitch; a passenger seat: turn (left / right)"
-                                                                        : "Nothing (the head looks, planes too); helicopter with head look: turn, up / down: pitch") },
-                                           { "Stick click", "Melee / takedown", "Horn" } };
-            table("right", kRight, 6);
-        }
-        section("Left controller");
-        {
-            const char* const kLeft[][3]{ { "Trigger", fb_on ? "Hold: the modifier. + either stick: D-pad (up binoculars, left / right companion orders, down throw rock); + right B: throw (RB); + menu button: map"
-                                                             : "Weapon wheel (hold, pick with the right stick)",
-                                            bt_on ? (vt_on ? "Aircraft: throttle; cars, quads, bikes, boats: nothing" : "Aircraft: shoot; cars, quads, bikes, boats: nothing")
-                                                  : vt_on ? "Throttle (driving)" : "Shoot" },
-                                          { "X", fb_on ? "Weapon wheel (hold, pick with the right stick)" : sj_on ? "Crouch / slide (as the right stick down)" : "Crouch / slide",
-                                            bt_on ? "Brake / reverse (held); a quick double press: handbrake (held)" : "Handbrake" },
-                                          { "Y", "Reload / hold: use", "Hold: get in / out" },
-                                          { "Stick", "Move", "Steer" },
-                                          { "Stick click", "Sprint", "Auto-drive" },
-                                          { "Menu button", dm_on == 2 ? "Short press: map; hold: pause menu" : "Pause",
-                                            dm_on >= 1 ? "Short press: map; hold: pause menu (any seat)" : "Pause" } };
-            table("left", kLeft, 6);
-        }
-        section(m_dpad_ear.load() ? "Left grip pressed at the left ear / eye (dpadear)" : "Left grip held (not on the weapon)");
-        {
-            const char* const kGrip[][3]{ { m_dpad_ear.load() ? "Alone, or pressed away from the ear" : "Alone", "-", vt_on ? (bt_on ? "Aircraft: throttle down / descend" : "Brake / reverse (driving)") : "-" },
-                                          { "+ either stick", "D-pad: up binoculars, left / right companion orders, down throw rock",
-                                            vt_on ? "Right stick only (the left one steers): D-pad, up radio" : "D-pad: up radio" },
-                                          { "+ right B", "Throw (RB)", "Throw; aircraft: rockets" },
-                                          { "+ menu button", "Map", "Map" },
-                                          { "+ left stick click", "Flat screen on / off", "Flat screen on / off" } };
-            table("grip", kGrip, 5);
-            if (fb_on) hint("On foot, holding the left trigger does the same, except for the flat screen.");
-        }
-        section("Gestures");
-        {
-            static const char* const kGesture[][3]{ { "Right hand at the right shoulder + grip", "Switch weapon", "-" },
-                                                    { "Right hand on the slung weapon + grip held", "Weapon in hand (let go: back on the sling)", "-" } };
-            table("gesture", kGesture, 2);
-            hint("Holding the weapon with two hands (left grip at the fore-end) does not count as the modifier. Thumbrest and trigger touches do nothing. "
-                 "Gestures work on foot only. Both stick clicks open and close this menu. In this menu: point and press A or the trigger, right stick up / down scrolls, left / right "
-                 "nudges the slider under the pointer. Keys: F6 capture, F7 motion controls, F9 recenter, F11 this menu, F12 flat screen.");
-        }
-        // stickjump, footbuttons (FarCry5FootPad.cpp; author 11 Nov): the on-foot buttons.
-        section("On foot: switches");
-        fc5::footpad::draw_menu(m_ui_cmds, hint);
-        fc5::fishing::draw_menu(m_ui_cmds, hint);   // fishing (FarCry5Fishing.cpp; author 27 Nov)
-        fc5::grapple::draw_menu(m_ui_cmds, hint);   // grapplepad, firereadycone (FarCry5Grapple.cpp; author 6 Dec)
-        // menutabs (FarCry5Stereo.h; author 7 Nov 13:56): the triggers switch the game menus' tabs.
-        section("Game menus and the map: switches");
-        {
-            bool mt = m_menu_tabs.load();
-            if (ImGui::Checkbox("Triggers switch tabs (left trigger: tab to the left, right trigger: tab to the right)", &mt)) {
-                m_menu_tabs = mt;
-                keep("menutabs", mt ? "menutabs on" : "menutabs off");
-            }
-            hint("In menus and on the map, the triggers switch tabs left and right, and the grips zoom the map or change page.");
-        }
-        section("Vehicles: switches");
-        {
+        if (ui::begin_drawer("##right", "Right controller", false)) {
             {
-                // vehtriggers (FarCry5VehTransition.cpp; author 29 Oct: the right trigger fired on foot but accelerated in vehicles).
-                bool vt = m_veh_triggers.load();
-                if (ImGui::Checkbox("Driving: the left hand drives, the right hand shoots", &vt)) {
-                    m_veh_triggers = vt;
-                    keep("vehtriggers", vt ? "vehtriggers left" : "vehtriggers right");
-                }
-                hint("Driving, the right trigger shoots, the left trigger accelerates and the left grip brakes.");
+                const char* const kRight[][3]{ { "Trigger", "Fire", vt_on || bt_on ? "Shoot (driving)" : "Throttle" },
+                                               { "Grip", "Hold the weapon (sling on)", vt_on || bt_on ? "Hold the weapon" : "Brake / reverse" },
+                                               { "A", sj_on ? "Jump (as the right stick up)" : "Jump", bt_on ? "Throttle (cars, quads, bikes, boats); aircraft: change seat" : "Change seat" },
+                                               { "B", fb_on ? "Hold: heal (a quick press: previous weapon only with bheal off); with the left trigger held: throw; in the game's menus: Y at once (store: buy); on a tutorial pop-up: close it (Esc)"
+                                                            : "Hold: heal (a quick press: previous weapon only with bheal off); in the game's menus: Y at once (store: buy); on a tutorial pop-up: close it (Esc)",
+                                                 fc5::reload::b_heal_only() && fc5::reload::veh_b_reload() ? "Quick press: reload (a weapon in the hands); hold: heal"
+                                                                                                           : "Hold: heal (change weapon only with bheal off)" },
+                                               { "Stick", sj_on ? (fb_on ? "Turn (left / right); up: jump, down: crouch / slide; in the weapon wheel: pick a slot; with the left trigger or grip held: D-pad"
+                                                                         : "Turn (left / right); up: jump, down: crouch / slide; in the weapon wheel: pick a slot")
+                                                                : "Turn (left / right); in the weapon wheel: pick a slot",
+                                                 m_stick_speed.load() && !bt_on
+                                                     ? (m_ride_stick.load() ? "Up: accelerate, down: brake / reverse (cars, quads, boats); helicopter with head look: turn, up / down: pitch; a passenger seat: turn (left / right)"
+                                                                            : "Up: accelerate, down: brake / reverse (cars, quads, boats); helicopter with head look: turn, up / down: pitch")
+                                                     : (m_ride_stick.load() ? "Nothing (the head looks, planes too); helicopter with head look: turn, up / down: pitch; a passenger seat: turn (left / right)"
+                                                                            : "Nothing (the head looks, planes too); helicopter with head look: turn, up / down: pitch") },
+                                               { "Stick click", "Melee / takedown", "Horn" } };
+                table("right", kRight, 6);
             }
-            // drivebuttons, driveplanestick, drivehands (FarCry5Drive.cpp; author 5 Nov 22:47).
-            fc5::drive::draw_vehicle_menu(m_ui_cmds, hint);
-            bool vc = m_vehcontrol.load();
-            if (ImGui::Checkbox("Wheel, handlebars and stick found in the vehicle's own model##vehcontrol", &vc)) {
-                m_vehcontrol = vc;
-                keep("vehcontrol", vc ? "vehcontrol on" : "vehcontrol off");
+            if (ui::begin_drawer("##gesture-map", "Gestures", false))
+            {
+                static const char* const kGesture[][3]{ { "Right hand at the right shoulder + grip", "Switch weapon", "-" },
+                                                        { "Right hand on the slung weapon + grip held", "Weapon in hand (let go: back on the sling)", "-" } };
+                table("gesture", kGesture, 2);
+                hint("Holding the weapon with two hands (left grip at the fore-end) does not count as the modifier. Thumbrest and trigger touches do nothing. "
+                     "Gestures work on foot only. Both stick clicks open and close this menu. In this menu: point and press A or the trigger, right stick up / down scrolls, left / right "
+                     "nudges the slider under the pointer. Keys: F6 capture, F7 motion controls, F9 recenter, F11 this menu, F12 flat screen.");
+                ui::end_drawer();
             }
-            hint("Finds the vehicle's own wheel, handlebars or stick, so you can grab it straight away.");
+            // stickjump, footbuttons (FarCry5FootPad.cpp; author 11 Nov): the on-foot buttons.
+            if (ui::begin_drawer("##foot", "On foot", false)) {
+                fc5::footpad::draw_menu(m_ui_cmds, hint);
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("##fishing", "Fishing", false)) {
+                fc5::fishing::draw_menu(m_ui_cmds, hint);
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("##grapple", "Grappling hook & weapon aim", false)) {
+                fc5::grapple::draw_menu(m_ui_cmds, hint);
+                ui::end_drawer();
+            }
+            ui::end_drawer();
         }
-        ImGui::EndChild();
-        ImGui::EndTabItem();
+        if (ui::begin_drawer("##left", "Left controller", false)) {
+            {
+                const char* const kLeft[][3]{ { "Trigger", fb_on ? "Hold: the modifier. + either stick: D-pad (up binoculars, left / right companion orders, down throw rock); + right B: throw (RB); + menu button: map"
+                                                                 : "Weapon wheel (hold, pick with the right stick)",
+                                                bt_on ? (vt_on ? "Aircraft: throttle; cars, quads, bikes, boats: nothing" : "Aircraft: shoot; cars, quads, bikes, boats: nothing")
+                                                      : vt_on ? "Throttle (driving)" : "Shoot" },
+                                              { "X", fb_on ? "Weapon wheel (hold, pick with the right stick)" : sj_on ? "Crouch / slide (as the right stick down)" : "Crouch / slide",
+                                                bt_on ? "Brake / reverse (held); a quick double press: handbrake (held)" : "Handbrake" },
+                                              { "Y", "Reload / hold: use", "Hold: get in / out" },
+                                              { "Stick", "Move", "Steer" },
+                                              { "Stick click", "Sprint", "Auto-drive" },
+                                              { "Menu button", dm_on == 2 ? "Short press: map; hold: pause menu" : "Pause",
+                                                dm_on >= 1 ? "Short press: map; hold: pause menu (any seat)" : "Pause" } };
+                table("left", kLeft, 6);
+            }
+            if (ui::begin_drawer("##grip", m_dpad_ear.load() ? "Left grip pressed at the left ear / eye (dpadear)" : "Left grip held (not on the weapon)", false))
+            {
+                const char* const kGrip[][3]{ { m_dpad_ear.load() ? "Alone, or pressed away from the ear" : "Alone", "-", vt_on ? (bt_on ? "Aircraft: throttle down / descend" : "Brake / reverse (driving)") : "-" },
+                                              { "+ either stick", "D-pad: up binoculars, left / right companion orders, down throw rock",
+                                                vt_on ? "Right stick only (the left one steers): D-pad, up radio" : "D-pad: up radio" },
+                                              { "+ right B", "Throw (RB)", "Throw; aircraft: rockets" },
+                                              { "+ menu button", "Map", "Map" },
+                                              { "+ left stick click", "Flat screen on / off", "Flat screen on / off" } };
+                table("grip", kGrip, 5);
+                if (fb_on) hint("On foot, holding the left trigger does the same, except for the flat screen.");
+                ui::end_drawer();
+            }
+            // menutabs (FarCry5Stereo.h; author 7 Nov 13:56): the triggers switch the game menus' tabs.
+            if (ui::begin_drawer("##menus", "Game menus and map", false))
+            {
+                bool mt = m_menu_tabs.load();
+                if (fc5::vodka::toggle("Triggers switch tabs (left trigger: tab to the left, right trigger: tab to the right)", &mt)) {
+                    m_menu_tabs = mt;
+                    keep("menutabs", mt ? "menutabs on" : "menutabs off");
+                }
+                hint("In menus and on the map, the triggers switch tabs left and right, and the grips zoom the map or change page.");
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("##vehicles", "Vehicles", false))
+            {
+                {
+                    // vehtriggers (FarCry5VehTransition.cpp; author 29 Oct: the right trigger fired on foot but accelerated in vehicles).
+                    bool vt = m_veh_triggers.load();
+                    if (fc5::vodka::toggle("Driving: the left hand drives, the right hand shoots", &vt)) {
+                        m_veh_triggers = vt;
+                        keep("vehtriggers", vt ? "vehtriggers left" : "vehtriggers right");
+                    }
+                    hint("Driving, the right trigger shoots, the left trigger accelerates and the left grip brakes.");
+                }
+                // drivebuttons, driveplanestick, drivehands (FarCry5Drive.cpp; author 5 Nov 22:47).
+                fc5::drive::draw_vehicle_menu(m_ui_cmds, hint);
+                bool vc = m_vehcontrol.load();
+                if (fc5::vodka::toggle("Wheel, handlebars and stick found in the vehicle's own model##vehcontrol", &vc)) {
+                    m_vehcontrol = vc;
+                    keep("vehcontrol", vc ? "vehcontrol on" : "vehcontrol off");
+                }
+                hint("Finds the vehicle's own wheel, handlebars or stick, so you can grab it straight away.");
+                ui::end_drawer();
+            }
+            ui::end_drawer();
+        }
     }
 
     // The Experimental tab is gone (author 13 Nov 19:45Z): its sections went to Gestures
@@ -28418,1102 +28464,1139 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
     // the blink is gone without it).
     // Experimental, again (hotfix 1.0.1, author 16 Nov 22:07Z): foveated DLSS (dlssfovea), moved
     // from Display > Rendering, shown at every settings level. Same command, saved line and default (off). menutab 10 opens it (it was Tests).
-    if (ImGui::BeginTabItem("Experimental", nullptr, tab_flag(10))) {
-        tab_body_begin();
-        ImGui::TextWrapped("Experimental features: they may change, cost more than they save, or look wrong in places.");
-        if (ImGui::CollapsingHeader("Foveated DLSS (experimental)", ImGuiTreeNodeFlags_DefaultOpen)) {
-            // dlssfovea (foveated DLSS thread, 12 Nov)
-            static const float kFvPct[7]{ 0.0f, 85.0f, 80.0f, 75.0f, 70.0f, 60.0f, 50.0f };
-            const float        fd = fc5::dlss::fovea();
-            int                fi = 0;
-            if (fd > 0.0f) {   // the nearest entry (a command can set any share)
-                fi = 1;
-                for (int i = 2; i < 7; ++i)
-                    if (std::abs(fd - kFvPct[i]) < std::abs(fd - kFvPct[fi])) fi = i;
+    if (page == 10) {
+        if (ui::begin_drawer("##fovea", "Foveated DLSS", false)) {
+            ImGui::TextWrapped("Experimental features: they may change, cost more than they save, or look wrong in places.");
+            {
+                // dlssfovea (foveated DLSS thread, 12 Nov)
+                static const float kFvPct[7]{ 0.0f, 85.0f, 80.0f, 75.0f, 70.0f, 60.0f, 50.0f };
+                const float        fd = fc5::dlss::fovea();
+                int                fi = 0;
+                if (fd > 0.0f) {   // the nearest entry (a command can set any share)
+                    fi = 1;
+                    for (int i = 2; i < 7; ++i)
+                        if (std::abs(fd - kFvPct[i]) < std::abs(fd - kFvPct[fi])) fi = i;
+                }
+                if (combo("DLSS on the centre only", &fi, "Off (DLSS on the whole image)\0Centre 85% of the view\0Centre 80% of the view\0Centre 75% of the view\0Centre 70% of the view\0Centre 60% of the view\0Centre 50% of the view\0")) {
+                    fc5::dlss::set_fovea(kFvPct[fi]);
+                    m_persist["dlssfovea"] = fi == 0 ? std::string("dlssfovea off") : fmt::format("dlssfovea {:.0f}", kFvPct[fi]);
+                    save_settings();
+                    spdlog::info("[DLSS] F11: dlssfovea {}", fi == 0 ? std::string("off") : fmt::format("{:.0f}", kFvPct[fi]));
+                }
             }
-            if (combo("DLSS on the centre only", &fi, "Off (DLSS on the whole image)\0Centre 85% of the view\0Centre 80% of the view\0Centre 75% of the view\0Centre 70% of the view\0Centre 60% of the view\0Centre 50% of the view\0")) {
-                fc5::dlss::set_fovea(kFvPct[fi]);
-                m_persist["dlssfovea"] = fi == 0 ? std::string("dlssfovea off") : fmt::format("dlssfovea {:.0f}", kFvPct[fi]);
-                save_settings();
-                spdlog::info("[DLSS] F11: dlssfovea {}", fi == 0 ? std::string("off") : fmt::format("{:.0f}", kFvPct[fi]));
-            }
-            hint(fmt::format("Experimental. Foveated DLSS: DLSS works only on the middle of the view, one binocular-shaped area at the same place for both eyes, and a "
-                             "lighter anti-aliasing of the mod's own covers the outer part, blended in gradually. Saves GPU time; the edges of the view are a "
-                             "little softer. A smaller centre saves a little more. The centre's DLSS level is Display > Rendering > DLSS render scale. Now: {}.",
-                             fc5::dlss::fovea_status()).c_str());
-            // Fix 5: no "Outer area level" any more (13 Nov: lower levels cost as much as native and blurred the view; dlssfoveaouter is a test)
-            // quadviews (author 27 Nov 20:10Z; research 2026-11-27_quadviews):
-            // next to dlssfovea, saved, default off; its tests (quadshow, quadcorner, quadinner, quadband, quadskip, quadcull) stay commands.
-            bool qv = m_quad_views.load();
-            if (ImGui::Checkbox("Quad views: a sharper centre for each eye (costs frames)##quadviews", &qv)) m_ui_cmds += qv ? "quadviews on\n" : "quadviews off\n";
-            hint(fmt::format("Experimental. The middle of each eye's view is drawn a second time at the eye's full sharpness and laid into the "
-                             "image. It costs frames on PCs whose processor is the limit: about 22 instead of 38 eye pairs a second on the "
-                             "builder's test PC (27 Nov). With a lower DLSS render scale the rest of the view is drawn smaller. Now: {}.",
-                             m_quad_broken ? "turned off for this run after failures" : m_quad_views.load() ? "on" : "off").c_str());
+            ui::end_drawer();
         }
-        ImGui::EndChild();
-        ImGui::EndTabItem();
+        if (ui::begin_drawer("##coverage", "Coverage & current state", false)) {
+            {
+                hint(fmt::format("Experimental. Foveated DLSS: DLSS works only on the middle of the view, one binocular-shaped area at the same place for both eyes, and a "
+                                 "lighter anti-aliasing of the mod's own covers the outer part, blended in gradually. Saves GPU time; the edges of the view are a "
+                                 "little softer. A smaller centre saves a little more. The centre's DLSS level is Display > Rendering > DLSS render scale. Now: {}.",
+                                 fc5::dlss::fovea_status()).c_str());
+                // Fix 5: no "Outer area level" any more (13 Nov: lower levels cost as much as native and blurred the view; dlssfoveaouter is a test)
+                // quadviews (author 27 Nov 20:10Z; research 2026-11-27_quadviews):
+                // next to dlssfovea, saved, default off; its tests (quadshow, quadcorner, quadinner, quadband, quadskip, quadcull) stay commands.
+                bool qv = m_quad_views.load();
+                if (ui::toggle("Quad views: a sharper centre for each eye (costs frames)##quadviews", &qv)) m_ui_cmds += qv ? "quadviews on\n" : "quadviews off\n";
+                hint(fmt::format("Experimental. The middle of each eye's view is drawn a second time at the eye's full sharpness and laid into the "
+                                 "image. It costs frames on PCs whose processor is the limit: about 22 instead of 38 eye pairs a second on the "
+                                 "builder's test PC (27 Nov). With a lower DLSS render scale the rest of the view is drawn smaller. Now: {}.",
+                                 m_quad_broken ? "turned off for this run after failures" : m_quad_views.load() ? "on" : "off").c_str());
+            }
+            ui::end_drawer();
+        }
     }
 
-    if (level >= 2 && ImGui::BeginTabItem("Debug", nullptr, tab_flag(5))) {
-        tab_body_begin();
-        if (ImGui::CollapsingHeader("Spawn command")) fc5::spawn::draw_menu(m_ui_cmds, hint);   // spawncommand (FarCry5Spawn.cpp)
-        if (ImGui::CollapsingHeader("Steering lab")) fc5::steertune::draw_menu(m_ui_cmds, hint);   // steerset, steerprobe (FarCry5SteerTune.cpp; from Experimental 13 Nov)
-        if (ImGui::CollapsingHeader("Vehicle spawn")) fc5::spawn::draw_vehicle_menu(m_ui_cmds, hint);   // vehiclespawn (FarCry5Spawn.cpp)
-        if (ImGui::CollapsingHeader("Player look")) fc5::skin::draw_menu(m_ui_cmds, hint);   // playerskin (FarCry5Skin.cpp)
-        section("State");
-        ImGui::Text("frame %d, %u views/frame, %u rewritten, main %ux%u", m_frame.load(), m_views_last_frame, m_modified_last_frame, m_main_w, m_main_h);
-        ImGui::Text("vehicle: %s, %s; heading %.0f deg, speed %.1f m/s", m_in_vehicle.load() ? "yes" : "no", m_veh_driving.load() ? "driving" : "not driving", glm::degrees(m_veh_heading),
-                    m_veh_speed);
-        ImGui::Text("cinematic: %s (game's sequence %s, script %s, %llu starts / %llu stops); weapon drawn %s, roll %.1f deg, FOV %.0f (play %.0f)", m_cine_on ? "yes" : "no",
-                    m_cine_seq ? "on" : m_cine_armed ? "started, no cut yet" : "off", m_cine_watch.load() ? "watched" : "NOT watched", (unsigned long long)m_cine_starts_seen,
-                    (unsigned long long)m_cine_stops_seen, m_cine_noweapon_frames == 0 ? "yes" : "no", m_cine_roll, m_cine_fov, m_cine_fov_base);
-        {
-            const std::string ssr = m_ssr_form >= 0 ? fmt::format("per-eye reprojection active, {} passes", m_ssr_swaps) : std::string{ "per-eye reprojection not set up" };
-            ImGui::Text("reflections: %s", ssr.c_str());
-            auto& s = fc5::afw::stats();
-            if (!m_stereo2.load()) ImGui::Text("AFW: %u rebuilds, %u refused (%s) since the last log beat", s.rebuilds, s.refused, s.last_why.c_str());
+    if (level >= 2 && page == 5) {
+        if (ui::begin_drawer("##tools", "World & player tools", false)) {
+            if (ui::begin_drawer("Spawn command", "Spawn command", false)) {
+                fc5::spawn::draw_menu(m_ui_cmds, hint);   // spawncommand (FarCry5Spawn.cpp)
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Steering lab", "Steering lab", false)) {
+                fc5::steertune::draw_menu(m_ui_cmds, hint);   // steerset, steerprobe (FarCry5SteerTune.cpp; from Experimental 13 Nov)
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Vehicle spawn", "Vehicle spawn", false)) {
+                fc5::spawn::draw_vehicle_menu(m_ui_cmds, hint);   // vehiclespawn (FarCry5Spawn.cpp)
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Player look", "Player look", false)) {
+                fc5::skin::draw_menu(m_ui_cmds, hint);   // playerskin (FarCry5Skin.cpp)
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("##state", "Live state", false)) {
+                ImGui::Text("frame %d, %u views/frame, %u rewritten, main %ux%u", m_frame.load(), m_views_last_frame, m_modified_last_frame, m_main_w, m_main_h);
+                ImGui::Text("vehicle: %s, %s; heading %.0f deg, speed %.1f m/s", m_in_vehicle.load() ? "yes" : "no", m_veh_driving.load() ? "driving" : "not driving", glm::degrees(m_veh_heading),
+                            m_veh_speed);
+                ImGui::Text("cinematic: %s (game's sequence %s, script %s, %llu starts / %llu stops); weapon drawn %s, roll %.1f deg, FOV %.0f (play %.0f)", m_cine_on ? "yes" : "no",
+                            m_cine_seq ? "on" : m_cine_armed ? "started, no cut yet" : "off", m_cine_watch.load() ? "watched" : "NOT watched", (unsigned long long)m_cine_starts_seen,
+                            (unsigned long long)m_cine_stops_seen, m_cine_noweapon_frames == 0 ? "yes" : "no", m_cine_roll, m_cine_fov, m_cine_fov_base);
+                {
+                    const std::string ssr = m_ssr_form >= 0 ? fmt::format("per-eye reprojection active, {} passes", m_ssr_swaps) : std::string{ "per-eye reprojection not set up" };
+                    ImGui::Text("reflections: %s", ssr.c_str());
+                    auto& s = fc5::afw::stats();
+                    if (!m_stereo2.load()) ImGui::Text("AFW: %u rebuilds, %u refused (%s) since the last log beat", s.rebuilds, s.refused, s.last_why.c_str());
+                }
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Bone and part map", "Bone and part map", false)) {
+                fc5::bonemap::draw_menu(m_ui_cmds, hint);   // bonemap (FarCry5BoneMap.cpp; author 2 Nov)
+                ui::end_drawer();
+            }
+            ui::end_drawer();
         }
-        if (ImGui::CollapsingHeader("Bone and part map")) fc5::bonemap::draw_menu(m_ui_cmds, hint);   // bonemap (FarCry5BoneMap.cpp; author 2 Nov)
-        // Grouped by what each switch affects (author 16 Oct 22:08). 24 Oct (author): each group is its own section that opens on a click,
-        // with "Mandatory: on by default, leave on" and "Experimental: on by default since 17 Oct" folded into them; Tuning = values worth
-        // adjusting while testing; experiments, off by default, are on the Experimental tab. Every command, saved setting and default unchanged.
-        ImGui::TextDisabled("Fixes on by default that players never need to touch. Turning one off brings back an old fault (for comparing only).");
         // The 17 Oct switches (were tests): their state is saved as "<key> on|off", so turning one off sticks.
         auto xtoggle = [&](const char* label, std::atomic<bool>& flag, const char* key, const char* help) {
             bool b = flag.load();
-            if (ImGui::Checkbox(label, &b)) {
+            if (fc5::vodka::toggle(label, &b)) {
                 flag = b;
                 keep(key, fmt::format("{} {}", key, b ? "on" : "off"));
                 spdlog::info("[F11] {} {}", key, b ? "on" : "off");
             }
             hint(help);
         };
-        if (ImGui::CollapsingHeader("Head tracking and view")) {
-            if (m_stereo2.load()) {
-                bool same = m_frame_double.load();
-                if (ImGui::Checkbox("Both eyes from the same game frame", &same)) {
-                    m_frame_double         = same;
-                    m_persist["framedouble"] = same ? "framedouble on" : "framedouble off";
-                    save_settings();
-                }
-                hint("Draws both eyes from the same game frame: no time gap between the eyes, but about half the frame rate.");
-            }
-            v = m_cull_heads.load();
-            if (ImGui::Checkbox("Culling covers both eyes (terrain, grass, far trees)", &v)) m_cull_heads = v;   // from Experimental > Rendering (author 24 Oct)
-            hint("Grass, terrain and far trees no longer vanish at the edge of your view while you fire.");
-            v = fc5::cullhead::narrow_on();
-            if (ImGui::Checkbox("Culling only what the headset shows (test)", &v)) {   // cullnarrow (FarCry5CullHead.cpp; author 16 Nov)
-                fc5::cullhead::command("cullnarrow", v ? "on" : "off");
-                keep("cullnarrow", v ? "cullnarrow on" : "cullnarrow off");
-            }
-            hint("For testing: the game draws only what the headset shows, so less is drawn at the sides.");
-            {   // cullnear (FarCry5CullHead.cpp; tester report 1 Dec, a pistol's silencer gone at some angles)
-                float nm = fc5::cullhead::near_m();
-                if (slider("Nothing culled this close to the head (gun parts, silencers, scopes)", nm, 0.0f, 3.0f, nm <= 0.0f ? "off" : "%.1f m", 0.1f)) {
-                    nm = std::clamp(nm, 0.0f, 3.0f);
-                    fc5::cullhead::command("cullnear", fmt::format("{:.2f}", nm));
-                    keep("cullnear", fmt::format("cullnear {:.2f}", nm));
-                }
-                hint("The game culls its own copy of your gun where it poses it, not where your hand holds it, so a silencer, scope or barrel could vanish at some "
-                     "angles. Everything this close to your head is always drawn. 0 = off (the old behaviour).");
-            }
-            draw_pivot_menu(keep, hint);   // viewpivot (FarCry5ViewPivot.cpp), from Motion control > View (author 24 Oct)
-            v = m_use_hmd_rotation.load();
-            if (ImGui::Checkbox("Head rotation", &v)) m_use_hmd_rotation = v;
-            ImGui::SameLine();
-            v = m_use_hmd_position.load();
-            if (ImGui::Checkbox("Head position", &v)) m_use_hmd_position = v;
-            v = m_submit_render_pose.load();
-            if (ImGui::Checkbox("Headset gets the exact pose each eye was drawn with", &v)) m_submit_render_pose = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu pairs)", (unsigned long long)m_render_pose_submits);
-            hint("Uses one pose for both eyes, so one eye doesn't vibrate.");
-            {
-                bool fe = m_fov_exact.load();
-                if (ImGui::Checkbox("Each eye's own field of view (the headset's exact angles)", &fe)) {
-                    m_fov_exact  = fe;
-                    m_fov_logged = false;
-                    keep("fovexact", fe ? "fovexact on" : "fovexact off");
-                }
-                hint("Draws each eye with the headset's exact angles, so no pixels are wasted.");
-            }
-            v = m_aim_once.load();
-            if (ImGui::Checkbox("Game camera corrected once per stereo pair", &v)) m_aim_once = v;
-            hint("Corrects the game camera once per pair of eyes, so it doesn't rock.");
-            v = m_pair_body.load();
-            if (ImGui::Checkbox("Turning applied between stereo pairs", &v)) m_pair_body = v;
-            hint("Turning changes the view only between pairs, so both eyes face the same way.");
-        }
-        if (ImGui::CollapsingHeader("Lighting and exposure")) {
-            // Lighting review 2 Nov: tilelight, givolumes and giplanes (on since 10-12 Oct, each the fix of one game buffer that
-            // places the lighting from the game camera) are one box; their commands stay for tests (not saved). lampeye keeps its
-            // own box while HEADSET_QUEUE 101 and the interior shadows thread compare it off and on.
-            {
-                const bool tl = m_eye_tile_light.load(), gv = m_eye_gi_volumes.load(), gp = m_gi_planes.load();
-                v = tl && gv && gp;
-                if (ImGui::Checkbox("Sun, bounce and indoor lighting placed with each eye's camera", &v)) { m_eye_tile_light = v; m_eye_gi_volumes = v; m_gi_planes = v; }
-                ImGui::SameLine();
-                ImGui::TextDisabled("(%llu / %llu / %llu fixes)", (unsigned long long)m_tile_light_fixes, (unsigned long long)m_gi_volume_fixes, (unsigned long long)m_gi_plane_fixes);
-                if (tl != gv || gv != gp)
-                    ImGui::TextDisabled("  set apart by command: tilelight %s, givolumes %s, giplanes %s", tl ? "on" : "off", gv ? "on" : "off", gp ? "on" : "off");
-                hint("Keeps the lighting right in both eyes. Off: black walls and dark bands that differ between the eyes.");
-            }
-            v = fc5::locallights::enabled();
-            if (ImGui::Checkbox("Lamps and their shadows placed for each eye", &v)) fc5::locallights::command("lampeye", 0.0f, v);
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Log the lamps once")) fc5::locallights::dump_next();
-            hint("Indoor lamps and their shadows show the same in both eyes.");
-            {
-                // glowfix (28 Nov, the author's stair and cage lamp shots): research\2026-11-28_lightglow\README.md
-                bool gf = m_light_glow_fix.load();
-                if (ImGui::Checkbox("Lamp glows sit on their lamps", &gf)) { m_light_glow_fix = gf; keep("glowfix", gf ? "glowfix on" : "glowfix off"); spdlog::info("[F11] glowfix {}", gf ? "on" : "off"); }
-                ImGui::SameLine();
-                ImGui::TextDisabled("(%llu glow draws seen, %llu placed)", (unsigned long long)m_lglow_seen, (unsigned long long)m_lglow_swaps);
-                hint("The glow around bulbs and tube lights is drawn on the lamp itself. Off: the glows float below or beside their lamps. Command glowfix.");
-            }
-            v = m_ao_exact.load();
-            if (ImGui::Checkbox("Indoor shading in corners keeps building while you move", &v)) { m_ao_exact = v; keep("aoexact", v ? "aoexact on" : "aoexact off"); }
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu passes)", (unsigned long long)m_ao_exact_runs);
-            hint("Keeps the soft shading in corners steady when you move your head.");
-            v = m_pair_lock.load();
-            if (ImGui::Checkbox("Both eyes share exposure and tone mapping", &v)) m_pair_lock = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu locks, %llu refused, %llu exposure skips)", (unsigned long long)m_pair_locks, (unsigned long long)m_pair_lock_refused,
-                                (unsigned long long)m_exposure_skips);
-            hint("Both eyes get the same brightness.");
-        }
-        if (ImGui::CollapsingHeader("Sun shadows")) {
-            // Every sun shadow setting in one place (author 7 Nov 08:39).
-            // Sun shadow detail, cascade distances and edges moved to Display > Image quality > Shadow smoothing (F11 reorganisation,
-            // Author 13 Nov); they show there at the Debug level.
-            section("Detail");
-            {
-                // lowsuncsm (lights and shadows 7 Nov; out of the lab and on by default, author 19:47).
-                bool ls = fc5::lodfov::low_sun_csm();
-                if (ImGui::Checkbox("Three sun cascades in the evening and at night", &ls)) m_ui_cmds += ls ? "lowsuncsm on\n" : "lowsuncsm off\n";
-                hint(fmt::format("From about 18:00 to 05:00 game time the game merges its second and third sharp sun cascades into one that ends 22 m "
-                                 "out, so the blocky far shadows take over 25-50 m away (the evening shadow squares). On (the default): the three "
-                                 "cascades stay at every hour, so the hand-over moves farther out; one more shadow map pass per eye in those hours. "
-                                 "Saved; takes effect at the next game start. Now: {}. Command: lowsuncsm off|on.",
-                                 fc5::lodfov::low_sun_csm_active() ? "on" : "off").c_str());
-            }
-            section("Contact shadows");
-            {
-                bool cs = m_contact_shadows.load();
-                if (ImGui::Checkbox("Small contact shadows (screen space)", &cs)) {
-                    m_contact_shadows = cs;
-                    keep("contactshadows", cs ? "contactshadows on" : "contactshadows off");
-                }
-                hint("Small sun shadows under and behind objects.");
-                if (cs) {
-                    float cl = m_contact_leaf.load();
-                    if (slider("Contact shadows from leaves and grass", cl, 0.0f, 1.0f, "%.2f", 0.05f)) {
-                        m_contact_leaf = std::clamp(cl, 0.0f, 1.0f);
-                        keep("contactleaf", fmt::format("contactleaf {:.2f}", m_contact_leaf.load()));
-                    }
-                    hint("Lower it if grass shadows swim while you walk. Command contactleaf.");
-                }
-            }
-            section("Fit and far shadows");
-            v = fc5::shadowshare::fit_enabled();
-            if (ImGui::Checkbox("Sharp sun shadows cover your whole view (not just the game's 75 deg)", &v)) fc5::shadowshare::fit_command2("shadowfit", 0.0f, v);
-            hint("Sharp sun shadows cover your whole view. Off: they turn coarse near the edges.");
-            {
-                bool af = m_asm_floor.load();
-                if (ImGui::Checkbox("No black squares in the far shadows", &af)) { m_asm_floor = af; keep("asmfloor", af ? "asmfloor on" : "asmfloor off"); }
-                hint("No black squares in the far shadows.");
-            }
-            section("Smoothing and filter");
-            {
-                bool sm = m_shadow_mv.load();
-                if (ImGui::Checkbox("Sun shadows smoothed with each eye's exact motion", &sm)) { m_shadow_mv = sm; keep("shadowmv", sm ? "shadowmv on" : "shadowmv off"); }
-                hint("Smooths sun shadows so grass and leaf shadows don't crawl.");
-                if (sm) {
-                    float nw = m_shadow_mv_new.load();
-                    if (slider("Shadow smoothing: least share of the current frame", nw, 0.02f, 1.0f, "%.2f", 0.01f)) {
-                        m_shadow_mv_new = std::clamp(nw, 0.02f, 1.0f);
-                        keep("shadowmvnew", fmt::format("shadowmvnew {:.2f}", m_shadow_mv_new.load()));
-                    }
-                    hint("Lower: calmer shadows, but slower to follow a moving shadow.");
-                }
-                bool sk = m_shadow_kernel.load();
-                if (ImGui::Checkbox("Shadow filter centred (symmetric 3x3)", &sk)) { m_shadow_kernel = sk; keep("shadowkernel", sk ? "shadowkernel on" : "shadowkernel off"); }
-                hint("An even shadow filter for calmer shadow edges. Off: the game's own.");
-            }
-            if (!fc5::dlss::enabled()) {
-                // With DLSS the game adds no jitter of its own, so the pattern never changes (audit 16 Oct): only shown without DLSS.
-                v = !m_freeze_shadow_jitter.load();
-                if (ImGui::Checkbox("Shadow sample pattern moves on each frame (same for both eyes; DLSS off only)", &v)) { m_freeze_shadow_jitter = !v; m_shadow_jitter_saved = false; }
-                hint("Moves the shadow sampling pattern each frame (DLSS off only). Off: grass shadows crawl.");
-            }
-            v = m_prev_motion_eye.load();
-            if (ImGui::Checkbox("Temporal shadows use each eye's own previous motion", &v)) m_prev_motion_eye = v;
-            hint("Each eye uses its own previous motion for shadows, so they don't swim with your head.");
-            section("Drawn once per eye pair (test)");
-            {
-                // Pipeline review item 5 (6 Nov): the right eye reuses the left eye's sun cascades. Simulator 7 Nov: exact (0 texels differ
-                // in 3 checks), no measurable gain there; author 7 Nov 07:48.
-                bool b = fc5::sunshare::on();
-                if (ImGui::Checkbox("Sun shadows drawn once per pair (test)", &b)) m_ui_cmds += b ? "sunshare on\n" : "sunshare off\n";
-                hint("For testing: the right eye reuses the sun shadows the left eye drew. Command sunshare.");
-                if (b) {
-                    // "Far sun cascades every N pairs" (sunstagger) slider removed (shadow clarity, 7 Nov): FC5 does not draw its cascades slice by
-                    // slice, so the stagger cannot engage ("far slices redrawn 100 %", simulator 7 Nov). The command stays for tests.
-                    ImGui::TextWrapped("%s", fc5::sunshare::status().c_str());
-                    // Fix 4 (11 Nov): the self-check of the first 20 shared pairs (sun_rows_dispatch, FarCry5ShadowLab.cpp).
-                    const int sc_state = m_sun_chk_state.load(), sc_n = m_sun_chk_n.load(), sc_given = m_sun_chk_given.load();
-                    if (sc_state == 0) ImGui::TextWrapped("Self-check: waiting for the first sun shadow pass.");
-                    else if (sc_state == 1) ImGui::TextWrapped("Self-check running: %d of %d pairs checked%s.", sc_n, int(kSunChkPairs), sc_n == 0 && m_sun_chk_wait.load() > 90 ? " (the right eye is not sharing the left eye's shadows yet)" : "");
-                    else ImGui::TextWrapped("Self-check %s: the right eye's shadow pass read the left eye's rows in %d of %d pairs. The game itself gave the right eye other rows in %d of them (up to %.0f texels away).",
-                                            sc_given == sc_n ? "PASSED" : "FAILED", sc_given, sc_n, m_sun_chk_own.load(), double(m_sun_chk_worst.load()));
-                }
-            }
-            ImGui::TextDisabled("Shadow cuts for speed (leaves, grass, lamps, soft filter): Performance switches (A/B).");
-        }
-        lab_menu(hint, section);   // "Lights and shadows lab (tests)" (FarCry5ShadowLab.cpp)
-        if (ImGui::CollapsingHeader("Water")) {
-            {
-                bool rv = m_reflections.load();
-                if (ImGui::Checkbox("Screen-space reflections on water", &rv)) set_reflections(rv, true);
-                hint("Sharp reflections on water and glossy floors. Costs about 5%.");
-            }
-            {
-                // giwater (28 Nov, the author's river capture): research\2026-11-28_waterblink\README.md
-                bool gw = m_gi_water.load();
-                if (ImGui::Checkbox("No black patches on river and lake beds", &gw)) { m_gi_water = gw; keep("giwater", gw ? "giwater on" : "giwater off"); spdlog::info("[F11] giwater {}", gw ? "on" : "off"); }
-                hint("The shade light under the water is kept up to date, so the bed seen through the water no longer blinks black. Command giwater.");
-            }
-            {
-                // ssrrough (7 Nov): 0 = the game's threshold.
-                static const float kRv[]{ 0.0f, 0.2f, 0.35f, 0.5f, 0.7f };
-                const float        cur = m_ssr_rough.load();
-                int                ri  = 0;
-                for (int i = 0; i < 5; ++i) if (std::abs(cur - kRv[i]) < 0.01f) ri = i;
-                if (ImGui::Combo("Reflections only on shiny surfaces (test)", &ri, "The game's\0Fewer (0.2)\0Fewer (0.35)\0Water and glass mostly (0.5)\0Very few (0.7)\0")) {
-                    m_ssr_rough = kRv[ri];
-                    keep("ssrrough", ri == 0 ? std::string{ "ssrrough off" } : fmt::format("ssrrough {:.2f}", kRv[ri]));
-                }
-                hint("For testing: reflections only on shiny surfaces, so rough roofs don't flicker as you turn. Command ssrrough.");
-            }
-            xtoggle("Reflections: both eyes use the same sample pattern each pair", m_ssr_jitter_pair, "ssrjitterpair",
-                  "Both eyes use the same reflection sample pattern. Needs screen-space reflections on.");
-            xtoggle("Nothing hidden by visibility tests", m_query_visible, "queryvisible",
-                  "Stops water and objects popping on and off while turning. Costs a little frame rate.");
-            v = m_lake_eye.load();
-            if (ImGui::Checkbox("Lake water normals rebuilt for each eye", &v)) m_lake_eye = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu fixes)", (unsigned long long)m_lake_fixes);
-            hint("Water reflects correctly in both eyes.");
-            v = m_lake_view.load();
-            if (ImGui::Checkbox("Lake drawn from each eye's own view (shore fix)", &v)) m_lake_view = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu views, %llu lake buffers)", (unsigned long long)m_lake_view_fixes, (unsigned long long)m_lake_data_fixes);
-            hint("Builds the lake for each eye, so shorelines aren't blocky.");
-            {
-                bool lh = m_lake_horizon.load();
-                if (ImGui::Checkbox("Water detail only below the horizon (sharper shorelines, no cut at the sides)", &lh)) {
-                    m_lake_horizon = lh;
-                }
-                hint("Water detail only below the horizon, for sharper shorelines.");
-            }
-            v = m_lake_shared.load();
-            if (ImGui::Checkbox("Both eyes get the same ripples (one lake view between the eyes)", &v)) { m_lake_shared = v; keep("lakeshared", v ? "lakeshared on" : "lakeshared off"); }
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu uses)", (unsigned long long)m_lake_shared_uses);
-            hint("One lake image for both eyes, so ripples line up.");
-            v = m_lake_pixel.load();
-            if (ImGui::Checkbox("Water lighting uses each eye's own camera (reflections the same in both eyes)", &v)) { m_lake_pixel = v; keep("lakepixel", v ? "lakepixel on" : "lakepixel off"); }
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu buffers)", (unsigned long long)m_lake_pixel_fixes);
-            hint("Water lighting uses each eye's own camera.");
-            v = m_vista_eye.load();
-            if (ImGui::Checkbox("Distant water and far passes drawn per eye", &v)) m_vista_eye = v;
-            hint("Distant water is drawn for each eye.");
-            v = m_ssr_input_eye.load();
-            if (ImGui::Checkbox("Water reflections traced in each eye's own picture", &v)) m_ssr_input_eye = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu swaps)", (unsigned long long)m_ssr_in_swaps.load());
-            hint("Reflections use each eye's own picture. Needs screen-space reflections on.");
-            v = m_ssr_tile_clear.load();
-            if (ImGui::Checkbox("Reflections not drawn this frame start empty (no squares stuck to the screen)", &v)) { m_ssr_tile_clear = v; keep("ssrtileclear", v ? "ssrtileclear on" : "ssrtileclear off"); }
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu clears)", (unsigned long long)m_ssr_tile_clears);
-            hint("Parts the reflection pass skips start clear, so no stray squares at the waterline.");
-            v = m_ssr_retry.load();
-            if (ImGui::Checkbox("Reflections follow each eye's own movement from the start (no jitter while turning)", &v)) { m_ssr_retry = v; keep("ssrretry", v ? "ssrretry on" : "ssrretry off"); }
-            ImGui::SameLine();
-            ImGui::TextDisabled(m_ssr_form >= 0 ? "(found)" : "(not found yet)");
-            hint("Reflections follow each eye's movement from the start, so they don't jitter while turning.");
-        }
-        if (ImGui::CollapsingHeader("Fog, blood and other effects")) {
-            v = m_sky_eye.load();
-            if (ImGui::Checkbox("Stars, sun and moon drawn from each eye's view", &v)) { m_sky_eye = v; keep("skyeye", v ? "skyeye on" : "skyeye off"); }
-            hint("Stars, sun and moon are drawn for each eye, so they don't slide against the hills.");
-            v = m_fog_eye.load();
-            if (ImGui::Checkbox("Volumetric fog built for each eye's own view", &v)) m_fog_eye = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu fixes, %llu after the camera, %llu too late)", (unsigned long long)m_fog_fixes, (unsigned long long)m_fog_late_fixes,
-                                (unsigned long long)m_fog_late_missed);
-            hint("Fog and haze are right in both eyes.");
-            v = m_eye_scale.load();
-            if (ImGui::Checkbox("Effects use each eye's own view scale (shadows, reflections, fog)", &v)) m_eye_scale = v;
-            hint("Shadows, reflections and fog use each eye's own view.");
-            v = m_eye_px_mats.load();
-            if (ImGui::Checkbox("Other passes' pixel-space camera copies use each eye's camera", &v)) m_eye_px_mats = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu fixes)", (unsigned long long)m_px_mat_fixes);
-            hint("Effects are drawn in the right place in each eye.");
-            v = m_decal_eye.load();
-            if (ImGui::Checkbox("Blood splatters and marks placed for each eye", &v)) { m_decal_eye = v; keep("decaleye", v ? "decaleye on" : "decaleye off"); }
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu draws)", (unsigned long long)m_decal_fixes);
-            hint("Blood, scorch and bullet marks stay where they belong when you move your head.");
-        }
-        if (ImGui::CollapsingHeader("History and motion of every temporal effect")) {
-            v = m_hist_from_output.load();
-            if (ImGui::Checkbox("Each eye's temporal history comes from its own previous output", &v)) m_hist_from_output = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu swaps)", (unsigned long long)m_out_hist_swaps);
-            hint("Each eye uses its own shadow history, so shadows don't vibrate.");
-            v = m_hist_by_slot.load();
-            if (ImGui::Checkbox("Temporal effects keep each eye's own history (shadows, AO, fog...)", &v)) m_hist_by_slot = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu compute swaps so far this second)", (unsigned long long)m_cs_hist_swaps);
-            hint("Pairs each eye's shadow and shading history correctly.");
-            v = m_eye_history.load();
-            if (ImGui::Checkbox("Per-eye history for temporal effects (bloom, depth of field, reflections)", &v)) m_eye_history = v;
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%llu stale copies skipped)", (unsigned long long)m_hist_stale);
-            v = m_mv_eye.load();
-            if (ImGui::Checkbox("Motion vectors from each eye's camera", &v)) m_mv_eye = v;
-            hint("Each eye's own motion feeds DLSS, shading and shadows.");
-        }
-        if (ImGui::CollapsingHeader("DLSS, anti-aliasing and post effects")) {
-            {
-                // From the Experimental tab's DLSS section (author 24 Oct).
-                int mvm = fc5::dlss::camera_motion();
-                const char* kMv[]{ "Game motion vectors only", "Head motion, game vectors where they differ (default)", "Head motion only", "Head motion + game object motion" };
-                if (ImGui::Combo("DLSS motion vectors", &mvm, kMv, 4)) { fc5::dlss::set_camera_motion(mvm, m_cammv_sign); m_persist["dlsscammv"] = fmt::format("dlsscammv {}", mvm); save_settings(); }
-                hint("Which motion DLSS follows.");
-            }
-            {
-                const int tr = fc5::dlss::trims();
-                auto      trim = [&](const char* label, int bit, const char* help) {
-                    bool b = (tr & bit) != 0;
-                    if (ImGui::Checkbox(label, &b)) {
-                        const int n = b ? (tr | bit) : (tr & ~bit);
-                        fc5::dlss::set_trims(n);
-                        m_persist["dlsstrim"] = fmt::format("dlsstrim {}", n);   // 0 kept too: the default is 7
+        if (ui::begin_drawer("##renderer", "Tracking & rendering", false)) {
+            // Grouped by what each switch affects (author 16 Oct 22:08). 24 Oct (author): each group is its own section that opens on a click,
+            // with "Mandatory: on by default, leave on" and "Experimental: on by default since 17 Oct" folded into them; Tuning = values worth
+            // adjusting while testing; experiments, off by default, are on the Experimental tab. Every command, saved setting and default unchanged.
+            ImGui::TextDisabled("Fixes on by default that players never need to touch. Turning one off brings back an old fault (for comparing only).");
+            if (ui::begin_drawer("Head tracking and view", "Head tracking and view", false)) {
+                if (m_stereo2.load()) {
+                    bool same = m_frame_double.load();
+                    if (fc5::vodka::toggle("Both eyes from the same game frame", &same)) {
+                        m_frame_double         = same;
+                        m_persist["framedouble"] = same ? "framedouble on" : "framedouble off";
                         save_settings();
                     }
-                    hint(help);
-                };
-                trim("DLSS reads the camera motion directly (no copy)", 1, "Saves one image copy per eye.");
-                trim("No pre-HUD copy while the HUD is its own layer", 2, "Saves an image copy that is no longer needed.");
-                trim("No stretched-image copy when DLSS made the picture", 4, "Saves an image copy when DLSS made the picture.");
-            }
-            {
-                // From Experimental > DLSS (Tests cleanup 19 Oct; HEADSET_QUEUE 51 and 61 passed).
-                bool mb = fc5::dlss::motion_best();
-                if (ImGui::Checkbox("DLSS motion right for both ground and foliage while you move", &mb)) {
-                    fc5::dlss::set_motion_best(mb);
-                    keep("dlssmvbest", mb ? "dlssmvbest on" : "dlssmvbest off");
+                    hint("Draws both eyes from the same game frame: no time gap between the eyes, but about half the frame rate.");
                 }
-                hint("DLSS gets the right motion for both ground and plants, so grass and trees don't blur when you strafe.");
-                bool mc = fc5::dlss::motion_check();
-                if (ImGui::Checkbox("DLSS checks vehicles, people and animals really moved", &mc)) {
-                    fc5::dlss::set_motion_check(mc);
-                    keep("dlssmvcheck", mc ? "dlssmvcheck on" : "dlssmvcheck off");
+                v = m_cull_heads.load();
+                if (fc5::vodka::toggle("Culling covers both eyes (terrain, grass, far trees)", &v)) m_cull_heads = v;   // from Experimental > Rendering (author 24 Oct)
+                hint("Grass, terrain and far trees no longer vanish at the edge of your view while you fire.");
+                v = fc5::cullhead::narrow_on();
+                if (fc5::vodka::toggle("Culling only what the headset shows (test)", &v)) {   // cullnarrow (FarCry5CullHead.cpp; author 16 Nov)
+                    fc5::cullhead::command("cullnarrow", v ? "on" : "off");
+                    keep("cullnarrow", v ? "cullnarrow on" : "cullnarrow off");
                 }
-                hint("DLSS uses an object's own motion only where it really moved, so parked vehicles don't smear.");
-                bool sw = fc5::dlss::motion_sway() > 0.0f;
-                if (ImGui::Checkbox("DLSS follows leaves and grass swaying in the wind (test)", &sw)) {
-                    fc5::dlss::set_motion_sway(sw ? 0.5f : 0.0f);
-                    keep("dlssmvsway", sw ? "dlssmvsway on" : "dlssmvsway off");
-                }
-                hint("For testing: DLSS follows leaves and grass swaying in the wind. Command dlssmvsway.");
-            }
-            v = m_taa_mv.load();
-            if (ImGui::Checkbox("Game TAA follows each eye's exact movement", &v)) { m_taa_mv = v; keep("taamv", v ? "taamv on" : "taamv off"); }
-            hint("With DLSS off and the game's TAA on, TAA follows each eye's movement, so edges don't double.");
-            v = m_taa_skip.load();
-            if (ImGui::Checkbox("With DLSS, the game's TAA is skipped", &v)) { m_taa_skip = v; keep("taaskip", v ? "taaskip on" : "taaskip off"); }
-            hint("With DLSS on, the game's own TAA is skipped, so the picture doesn't shake or shimmer.");
-            v = m_dlss_jit_gate.load();
-            if (ImGui::Checkbox("DLSS's sub-pixel shift only while DLSS runs", &v)) { m_dlss_jit_gate = v; keep("dlssjitgate", v ? "dlssjitgate on" : "dlssjitgate off"); }
-            hint("The DLSS pixel shift is applied only while DLSS runs.");
-            if (!fc5::dlss::enabled()) {
-                // With DLSS the jitter is DLSS's own: this switch only matters with the game's SMAA.
-                v = m_keep_game_jitter.load();
-                if (ImGui::Checkbox("Keep the game's TAA jitter", &v)) m_keep_game_jitter = v;
-            }
-            // "No vignette or film grain" (vrpost): in Display > Effects (author 24 Oct).
-        }
-        if (ImGui::CollapsingHeader("HUD and this menu")) {
-            {
-                bool mk = g_hud_mask.load();
-                if (ImGui::Checkbox("HUD shapes keep the game's masks (no black shapes)", &mk)) {
-                    g_hud_mask       = mk;
-                    g_hud_mask_flush = true;
-                    keep("hudmask", mk ? "hudmask on" : "hudmask off");
-                }
-                hint("HUD shapes keep their masks, so no black shapes show.");
-                bool hmu = m_hud_mul.load();
-                if (ImGui::Checkbox("Hit indicators tint the world (not black)", &hmu)) {
-                    m_hud_mul = hmu;
-                    keep("hudmul", hmu ? "hudmul on" : "hudmul off");
-                }
-                hint("Hit indicators tint the world instead of showing as black shapes.");
-                bool pi = m_hud_panel_image.load();
-                if (ImGui::Checkbox("Panel drawn into the picture (no black blink)", &pi)) {
-                    m_hud_panel_image = pi;
-                    keep("hudpanel", pi ? "hudpanel image" : "hudpanel layer");
-                }
-                hint("Draws the HUD panel into the picture, so it doesn't blink black. Needs DLSS on.");
-                static auto vrm = VR::get();
-                bool fi = vrm->m_fc5_f11_in_image.load();
-                if (ImGui::Checkbox("Draw this menu into the picture (no extra layer)", &fi)) {
-                    vrm->m_fc5_f11_in_image = fi;
-                    keep("f11image", fi ? "f11image on" : "f11image off");
-                }
-                hint("Draws this menu into the picture. Needs DLSS on.");
-            }
-            if (m_hud_mode.load() == 0 && fc5::dlss::upscaling()) {
-                v = m_hud_layer.load();
-                if (ImGui::Checkbox("HUD drawn as its own layer (off: taken from the difference with the image)", &v)) m_hud_layer = v;
-            }
-        }
-        if (ImGui::CollapsingHeader("Comfort, cutscenes and vehicles")) {
-            xtoggle("DLSS reset lands with the snap turn itself", m_snap_reset_fix, "snapresetfix",
-                    "Stops the right eye smearing for a moment after a snap turn.");
-            xtoggle("Recentre and vehicle cuts only between stereo pairs", m_pair_jumps, "pairjumps",
-                    "Stops a one-frame double image when recentering or getting in or out of a vehicle.");
-            xtoggle("Vehicle state sampled once per pair", m_veh_per_pair, "vehicleperpair",
-                    "Reads the vehicle state once per pair of eyes, so climbing is seen as flying.");
-            {
-                v = m_snap_sync.load();
-                if (ImGui::Checkbox("Snap turn: no pop-in (the game turns first)", &v)) {
-                    m_snap_sync = v;
-                    keep("snapsync", v ? "snapsync on" : "snapsync off");
-                }
-                hint("On a snap turn the game turns first, so nothing pops in at the edges.");
-                v = m_snap_ready.load();
-                if (ImGui::Checkbox("Snap turn: no pop-in with a weapon in hand too", &v)) {
-                    m_snap_ready = v;
-                    keep("snapready", v ? "snapready on" : "snapready off");
-                }
-                hint("Same as above, also with a weapon in hand.");
-                v = m_snap_stick.load();
-                if (ImGui::Checkbox("Snap turn: no pop-in with the stick aim picked by hand too", &v)) {
-                    m_snap_stick = v;
-                    keep("snapstick", v ? "snapstick on" : "snapstick off");
-                }
-                hint("Same as above, also when aiming through the pad's right stick.");
-                bool ag = m_aircraft_guard.load();
-                if (ImGui::Checkbox("Helicopters: the head does not steer while flying", &ag)) {
-                    m_aircraft_guard = ag;
-                    keep("aircraftguard", ag ? "aircraftguard on" : "aircraftguard off");
-                }
-                hint("While flying, looking around doesn't steer the aircraft.");
-                bool hl = m_headlook.load();
-                if (ImGui::Checkbox("Vehicles: look around with the head without steering", &hl)) {
-                    m_headlook = hl;
-                    keep("headlook", hl ? "headlook on" : "headlook off");
-                }
-                ImGui::SameLine();
-                ImGui::TextDisabled(fc5::tobii::installed() ? "(%s, offset %.0f deg)" : "(%s)", headlook_active() ? "active" : "idle", glm::degrees(m_ev_yaw));
-                hint("In vehicles you can look around without steering.");
-                bool vef = m_veh_entry_follow.load();
-                if (ImGui::Checkbox("Vehicles: the view follows the enter / exit animation", &vef)) {
-                    m_veh_entry_follow = vef;
-                    keep("vehentryfollow", vef ? "vehentryfollow on" : "vehentryfollow off");
-                }
-                hint("Getting in or out of a vehicle, your view follows the animation.");
-                draw_vehtrans_menu(keep, hint);   // vehfollowhead, vehfollowsnap, vehseatguard (FarCry5VehTransition.cpp)
-                bool vch = m_veh_cull_heads.load();
-                if (ImGui::Checkbox("Vehicles: terrain, grass and far trees drawn around the head", &vch)) {
-                    m_veh_cull_heads = vch;
-                    keep("vehcullheads", vch ? "vehcullheads on" : "vehcullheads off");
-                }
-                hint("In vehicles, terrain, grass and far trees are drawn for your whole view.");
-                // "Vehicles: the view follows the vehicle's movement" (airfollow) and groundfollow: one choice with "vehicles", Comfort > In
-                // vehicles, the view (author 24 Oct). "Vehicle shake and bob smoothing" (vehsmooth) was removed the same day.
-                if (m_vehicle_follow.load() && m_air_follow.load()) {
-                    float ar = m_air_roll.load();
-                    if (slider("Vehicle roll followed", ar, 0.0f, 1.0f, "%.2f", 0.05f)) {
-                        m_air_roll = ar;
-                        keep("airroll", fmt::format("airroll {:.2f}", ar));
+                hint("For testing: the game draws only what the headset shows, so less is drawn at the sides.");
+                {   // cullnear (FarCry5CullHead.cpp; tester report 1 Dec, a pistol's silencer gone at some angles)
+                    float nm = fc5::cullhead::near_m();
+                    if (slider("Nothing culled this close to the head (gun parts, silencers, scopes)", nm, 0.0f, 3.0f, nm <= 0.0f ? "off" : "%.1f m", 0.1f)) {
+                        nm = std::clamp(nm, 0.0f, 3.0f);
+                        fc5::cullhead::command("cullnear", fmt::format("{:.2f}", nm));
+                        keep("cullnear", fmt::format("cullnear {:.2f}", nm));
                     }
-                    hint("How much the horizon tilts as the vehicle banks. 1: fully. 0: stays level.");
+                    hint("The game culls its own copy of your gun where it poses it, not where your hand holds it, so a silencer, scope or barrel could vanish at some "
+                         "angles. Everything this close to your head is always drawn. 0 = off (the old behaviour).");
                 }
-                bool vpf = m_veh_playerfov.load();
-                if (ImGui::Checkbox("Vehicles: ask the game for a 120 deg view (parachute, cars, planes)", &vpf)) {
-                    m_veh_playerfov = vpf;
-                    keep("vehplayerfov", vpf ? "vehplayerfov on" : "vehplayerfov off");
-                }
-                hint("In vehicles, asks the game for a wider 120 deg view so things don't pop in at the sides.");                bool vcl = m_chute_look.load();
-                if (ImGui::Checkbox("Parachute and falls: the game draws where you look", &vcl)) {
-                    m_chute_look = vcl;
-                    keep("chutelook", vcl ? "chutelook on" : "chutelook off");
-                }
-                hint("When falling or under a parachute, the game draws where you look.");
-                bool vlv = m_chute_level.load();
-                if (ImGui::Checkbox("Parachute and falls: the horizon stays level", &vlv)) {
-                    m_chute_level = vlv;
-                    keep("chutelevel", vlv ? "chutelevel on" : "chutelevel off");
-                }
-                hint("When falling or under a parachute, the horizon stays level.");
-                bool vdf = m_downed_foot.load();
-                if (ImGui::Checkbox("Knocked down: stay on foot##downedfoot", &vdf)) {
-                    m_downed_foot = vdf;
-                    keep("downedfoot", vdf ? "downedfoot on" : "downedfoot off");
-                }
-                hint("Being knocked down is never mistaken for getting into a vehicle.");
-                bool vsc = m_veh_script.load();
-                if (ImGui::Checkbox("Vehicles: ask the game##vehscript", &vsc)) {
-                    m_veh_script = vsc;
-                    keep("vehscript", vsc ? "vehscript on" : "vehscript off");
-                }
-                hint("Asks the game whether you're in a vehicle, so getting in and out is seen at once.");
-                bool gst = m_gamestate.load();
-                if (ImGui::Checkbox("Log the game's own state (test)##gamestate", &gst)) {
-                    m_gamestate = gst;
-                    keep("gamestate", gst ? "gamestate on" : "gamestate off");
-                }
-                hint("For testing: logs the game's state (vehicle, stance, knocked down, and so on).");
-                bool snw = fc5::gamesound::watch_on();
-                if (ImGui::Checkbox("Log the game's sounds (test)##soundwatch", &snw)) {
-                    std::string reply;
-                    fc5::gamesound::command("soundwatch", snw ? "on" : "off", reply);
-                    keep("soundwatch", snw ? "soundwatch on" : "soundwatch off");
-                }
-                hint("For testing: logs each sound the game plays.");
-            }
-        }
-        if (ImGui::CollapsingHeader("Hands and weapon")) {
-            {
-                // Moved here from Controls > Body (author 21 Oct 19:00: it changed nothing for the prompts' icons and brought the
-                // shot delay back).
-                bool sa = m_stick_aim.load();
-                if (ImGui::Checkbox("Aim through the pad's right stick (instead of the mouse)", &sa)) {
-                    m_stick_aim  = sa;
-                    m_stick_auto = false;
-                    note_stick_by_hand("F11 Debug > Hands and weapon");
-                }
-                hint("Aims through the pad's right stick instead of the mouse. Used automatically when needed.");
-                int sr = m_stick_retry_s.load();
-                if (ImGui::SliderInt("Automatic stick aim: try the mouse again after", &sr, 0, 60, sr > 0 ? "%d s" : "never")) {
-                    m_stick_retry_s = sr;
-                    keep("aimstickretry", fmt::format("aimstickretry {}", sr));
-                }
-                hint("When aiming has switched to the stick, try the mouse again after this many seconds. 0: never.");
-            }
-            {
-                if (m_gun_still.load()) {
-                    // From Comfort > Weapon (author 24 Oct). Both need "Gun moves only for reloads".
-                    v = m_gst_pair.load();
-                    if (ImGui::Checkbox("Stereo: both eyes show the same gun", &v)) {
-                        m_gst_pair = v;
-                        keep("gunstillpair", v ? "gunstillpair on" : "gunstillpair off");
-                    }
-                    hint("In Stereo both eyes show the gun in the same place.");
-                    v = m_gst_late.load();
-                    if (ImGui::Checkbox("Both eyes: the gun placed exactly", &v)) {
-                        m_gst_late = v;
-                        keep("gunstilllate", v ? "gunstilllate on" : "gunstilllate off");
-                    }
-                    hint("The gun is placed exactly in both eyes, so it's steady.");
-                    v = m_gst_part_check.load();
-                    if (ImGui::Checkbox("Both eyes: muzzle flashes never place the gun", &v)) {
-                        m_gst_part_check = v;
-                        keep("gunstillpartcheck", v ? "gunstillpartcheck on" : "gunstillpartcheck off");
-                    }
-                    hint("Muzzle flashes no longer move the gun's parts.");
-                    v = m_sling_mv.load();
-                    if (ImGui::Checkbox("Weapon on the sling: no trail when moving (DLSS)", &v)) {
-                        m_sling_mv = v;
-                        keep("slingmv", v ? "slingmv on" : "slingmv off");
-                    }
-                    hint("The slung weapon doesn't trail or fade while you move (DLSS).");
-                    v = m_gun_mv.load();
-                    if (ImGui::Checkbox("Weapon in hand: no flicker or trail when moving (DLSS, OFXR)", &v)) {
-                        m_gun_mv = v;
-                        keep("gunmv", v ? "gunmv on" : "gunmv off");
-                    }
-                    hint("The gun in your hand doesn't flicker or trail while you move (DLSS, OFXR).");
-                    v = m_veh_mv_stereo.load();
-                    if (ImGui::Checkbox("In a vehicle: no ghosting of the cab (DLSS, OFXR)", &v)) {
-                        m_veh_mv_stereo = v;
-                        keep("vehmv", v ? "vehmv on" : "vehmv off");
-                    }
-                    hint("In a vehicle, the cab doesn't ghost (DLSS, OFXR).");
-                }
-                bool ws = m_wheel_stick.load();
-                if (ImGui::Checkbox("Weapon wheel: pick with the right stick", &ws)) {
-                    m_wheel_stick = ws;
-                    keep("wheelstick", ws ? "wheelstick on" : "wheelstick off");
-                }
-                hint("With the weapon wheel open, the right stick picks the slot and the view doesn't turn.");
+                draw_pivot_menu(keep, hint);   // viewpivot (FarCry5ViewPivot.cpp), from Motion control > View (author 24 Oct)
+                v = m_use_hmd_rotation.load();
+                if (fc5::vodka::toggle("Head rotation", &v)) m_use_hmd_rotation = v;
+                v = m_use_hmd_position.load();
+                if (fc5::vodka::toggle("Head position", &v)) m_use_hmd_position = v;
+                v = m_submit_render_pose.load();
+                if (fc5::vodka::toggle("Headset gets the exact pose each eye was drawn with", &v)) m_submit_render_pose = v;
+                ImGui::TextDisabled("(%llu pairs)", (unsigned long long)m_render_pose_submits);
+                hint("Uses one pose for both eyes, so one eye doesn't vibrate.");
                 {
-                    int wm = std::clamp(m_wheel_mouse.load(), 0, 2);
-                    static const char* kWmItems[]{ "Stick only", "Stick and mouse, always", "Auto (mouse only in the keyboard wheel)" };
-                    static const char* kWmCmd[]{ "wheelmouse off", "wheelmouse on", "wheelmouse auto" };
-                    if (ImGui::Combo("Weapon wheel in keyboard mode##wheelmouse", &wm, kWmItems, 3)) {
-                        m_wheel_mouse = wm;
-                        keep("wheelmouse", kWmCmd[wm]);
+                    bool fe = m_fov_exact.load();
+                    if (fc5::vodka::toggle("Each eye's own field of view (the headset's exact angles)", &fe)) {
+                        m_fov_exact  = fe;
+                        m_fov_logged = false;
+                        keep("fovexact", fe ? "fovexact on" : "fovexact off");
                     }
-                    const int dev = fc5::padglyph::prompt_device();
-                    ImGui::Text("The game's prompts now: %s", dev == 1 ? "controller" : dev == 2 ? "keyboard" : "not seen yet");
+                    hint("Draws each eye with the headset's exact angles, so no pixels are wasted.");
                 }
-                hint("Keeps the weapon wheel working with the stick when the game switches to keyboard prompts.");
-                v = m_gun_anchor.load();
-                if (ImGui::Checkbox("Gun and hands stay on the controllers while the view is steadied", &v)) { m_gun_anchor = v; keep("gunanchor", v ? "gunanchor on" : "gunanchor off"); }
-                hint("The gun and hands stay on your controllers while the view is steadied.");
-                v = m_steady_exact.load();
-                if (ImGui::Checkbox("Steady view follows the walk exactly", &v)) { m_steady_exact = v; keep("steadyexact", v ? "steadyexact on" : "steadyexact off"); }
-                hint("The steady view follows your walk exactly, so the view doesn't lurch.");
-                v = m_body_match.load();
-                if (ImGui::Checkbox("Only the player's body (people next to you stay)", &v)) m_body_match = v;
-                hint("Hides only your own body, not people standing next to you.");
-                v = m_glove_mesh_only.load();
-                if (ImGui::Checkbox("Hand models: only the gloves (no shirt or sleeves)", &v)) m_glove_mesh_only = v;
-                hint("Hand models show only the gloves, no shirt or sleeves.");
-                v = m_glove_any.load();
-                if (ImGui::Checkbox("Hand models: find the gloves in any material (other player models)", &v)) {
-                    m_glove_any = v;
-                    if (!v) { std::lock_guard _{ m_ps_mtx }; m_glove_any_ps.clear(); }
-                }
-                hint("For testing: finds the gloves on any outfit.");
-                v = m_bare_hands.load();
-                if (ImGui::Checkbox("Hand models: bare hands (outfits without gloves)", &v)) {
-                    m_bare_hands = v;
-                    if (!v) { std::lock_guard _{ m_ps_mtx }; m_bare_hand_ps.clear(); }
-                }
-                hint("Shows bare hands for outfits without gloves.");
-                v = m_unarmed_hand.load();
-                if (ImGui::Checkbox("Empty right hand follows its controller like the left hand", &v)) m_unarmed_hand = v;
-                hint("With no weapon, the right hand sits on its controller like the left.");
+                v = m_aim_once.load();
+                if (fc5::vodka::toggle("Game camera corrected once per stereo pair", &v)) m_aim_once = v;
+                hint("Corrects the game camera once per pair of eyes, so it doesn't rock.");
+                v = m_pair_body.load();
+                if (fc5::vodka::toggle("Turning applied between stereo pairs", &v)) m_pair_body = v;
+                hint("Turning changes the view only between pairs, so both eyes face the same way.");
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Lighting and exposure", "Lighting and exposure", false)) {
+                // Lighting review 2 Nov: tilelight, givolumes and giplanes (on since 10-12 Oct, each the fix of one game buffer that
+                // places the lighting from the game camera) are one box; their commands stay for tests (not saved). lampeye keeps its
+                // own box while HEADSET_QUEUE 101 and the interior shadows thread compare it off and on.
                 {
-                    const int eh = m_empty_still.load();
-                    bool      es = eh != 0;
-                    if (ImGui::Checkbox("Empty hands stay on the controllers while you walk, run or sprint", &es)) m_ui_cmds += es ? "emptyhandstill on\n" : "emptyhandstill off\n";
-                    hint("With no weapon, your hands stay on the controllers while you walk or run. Command emptyhandstill.");
-                    bool ea = eh == 2;
-                    if (eh != 0 && ImGui::Checkbox("Also standing still (no idle sway)", &ea)) m_ui_cmds += ea ? "emptyhandstill always\n" : "emptyhandstill on\n";
-                    bool ag = m_empty_align.load();
-                    if (ImGui::Checkbox("Empty hands: palms lie on the controllers like your real hands", &ag)) m_ui_cmds += ag ? "emptyhandalign on\n" : "emptyhandalign off\n";
-                    hint("With no weapon, the gloves' palms lie on the controllers like your real hands. Command emptyhandalign.");
-                    const int oh = m_off_still.load();
-                    bool      os = oh != 0;
-                    if (ImGui::Checkbox("Free hand (gun in the other hand) stays on its controller while you walk, run or sprint", &os))
-                        m_ui_cmds += os ? "offhandstill on\n" : "offhandstill off\n";
-                    hint("Holding a weapon in one hand, the other hand stays on its controller while you walk or run. Command offhandstill.");
-                    bool oa = oh == 2;
-                    if (oh != 0 && ImGui::Checkbox("Free hand: also standing still (no idle sway)", &oa)) m_ui_cmds += oa ? "offhandstill always\n" : "offhandstill on\n";
-                    bool ol = m_off_align.load();
-                    if (ImGui::Checkbox("Free hand (gun in the other hand): palm lies on the controller like your real hand", &ol)) m_ui_cmds += ol ? "offhandalign on\n" : "offhandalign off\n";
-                    hint("Holding a weapon in one hand, the other hand's palm lies on its controller. Command offhandalign.");
+                    const bool tl = m_eye_tile_light.load(), gv = m_eye_gi_volumes.load(), gp = m_gi_planes.load();
+                    v = tl && gv && gp;
+                    if (fc5::vodka::toggle("Sun, bounce and indoor lighting placed with each eye's camera", &v)) { m_eye_tile_light = v; m_eye_gi_volumes = v; m_gi_planes = v; }
+                    ImGui::TextDisabled("(%llu / %llu / %llu fixes)", (unsigned long long)m_tile_light_fixes, (unsigned long long)m_gi_volume_fixes, (unsigned long long)m_gi_plane_fixes);
+                    if (tl != gv || gv != gp)
+                        ImGui::TextDisabled("  set apart by command: tilelight %s, givolumes %s, giplanes %s", tl ? "on" : "off", gv ? "on" : "off", gp ? "on" : "off");
+                    hint("Keeps the lighting right in both eyes. Off: black walls and dark bands that differ between the eyes.");
                 }
-                v = m_sling_hand_pivot.load();
-                if (ImGui::Checkbox("Weapon on the sling: the empty right hand turns about its own centre", &v)) {
-                    m_sling_hand_pivot = v;
-                    keep("slinghand", v ? "slinghand on" : "slinghand off");
+                v = fc5::locallights::enabled();
+                if (fc5::vodka::toggle("Lamps and their shadows placed for each eye", &v)) fc5::locallights::command("lampeye", 0.0f, v);
+                if (ImGui::SmallButton("Log the lamps once")) fc5::locallights::dump_next();
+                hint("Indoor lamps and their shadows show the same in both eyes.");
+                {
+                    // glowfix (28 Nov, the author's stair and cage lamp shots): research\2026-11-28_lightglow\README.md
+                    bool gf = m_light_glow_fix.load();
+                    if (ui::toggle("Lamp glows sit on their lamps", &gf)) { m_light_glow_fix = gf; keep("glowfix", gf ? "glowfix on" : "glowfix off"); spdlog::info("[F11] glowfix {}", gf ? "on" : "off"); }
+                    ImGui::TextDisabled("(%llu glow draws seen, %llu placed)", (unsigned long long)m_lglow_seen, (unsigned long long)m_lglow_swaps);
+                    hint("The glow around bulbs and tube lights is drawn on the lamp itself. Off: the glows float below or beside their lamps. Command glowfix.");
                 }
-                hint("With the weapon on the sling, the empty right hand turns about its own centre.");
-                v = m_sling_hand_tilt.load();
-                if (ImGui::Checkbox("Weapon on the sling: the empty right hand points its fingers like the left hand", &v)) {
-                    m_sling_hand_tilt = v;
-                    keep("slinghandtilt", v ? "slinghandtilt on" : "slinghandtilt off");
+                v = m_ao_exact.load();
+                if (fc5::vodka::toggle("Indoor shading in corners keeps building while you move", &v)) { m_ao_exact = v; keep("aoexact", v ? "aoexact on" : "aoexact off"); }
+                ImGui::TextDisabled("(%llu passes)", (unsigned long long)m_ao_exact_runs);
+                hint("Keeps the soft shading in corners steady when you move your head.");
+                v = m_pair_lock.load();
+                if (fc5::vodka::toggle("Both eyes share exposure and tone mapping", &v)) m_pair_lock = v;
+                ImGui::TextDisabled("(%llu locks, %llu refused, %llu exposure skips)", (unsigned long long)m_pair_locks, (unsigned long long)m_pair_lock_refused,
+                                    (unsigned long long)m_exposure_skips);
+                hint("Both eyes get the same brightness.");
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Sun shadows", "Sun shadows", false)) {
+                // Every sun shadow setting in one place (author 7 Nov 08:39).
+                // Sun shadow detail, cascade distances and edges moved to Display > Image quality > Shadow smoothing (F11 reorganisation,
+                // Author 13 Nov); they show there at the Debug level.
+                section("Detail");
+                {
+                    // lowsuncsm (lights and shadows 7 Nov; out of the lab and on by default, author 19:47).
+                    bool ls = fc5::lodfov::low_sun_csm();
+                    if (fc5::vodka::toggle("Three sun cascades in the evening and at night", &ls)) m_ui_cmds += ls ? "lowsuncsm on\n" : "lowsuncsm off\n";
+                    hint(fmt::format("From about 18:00 to 05:00 game time the game merges its second and third sharp sun cascades into one that ends 22 m "
+                                     "out, so the blocky far shadows take over 25-50 m away (the evening shadow squares). On (the default): the three "
+                                     "cascades stay at every hour, so the hand-over moves farther out; one more shadow map pass per eye in those hours. "
+                                     "Saved; takes effect at the next game start. Now: {}. Command: lowsuncsm off|on.",
+                                     fc5::lodfov::low_sun_csm_active() ? "on" : "off").c_str());
                 }
-                hint("With the weapon on the sling, the empty right hand points its fingers like the left.");
-                v = m_grip_by_hand.load();
-                if (ImGui::Checkbox("Each weapon sits in your hand where the game holds it (grip point per weapon)", &v)) {
-                    m_grip_by_hand = v;
-                    keep("gripbyhand", v ? "gripbyhand on" : "gripbyhand off");
+                section("Contact shadows");
+                {
+                    bool cs = m_contact_shadows.load();
+                    if (fc5::vodka::toggle("Small contact shadows (screen space)", &cs)) {
+                        m_contact_shadows = cs;
+                        keep("contactshadows", cs ? "contactshadows on" : "contactshadows off");
+                    }
+                    hint("Small sun shadows under and behind objects.");
+                    if (cs) {
+                        float cl = m_contact_leaf.load();
+                        if (slider("Contact shadows from leaves and grass", cl, 0.0f, 1.0f, "%.2f", 0.05f)) {
+                            m_contact_leaf = std::clamp(cl, 0.0f, 1.0f);
+                            keep("contactleaf", fmt::format("contactleaf {:.2f}", m_contact_leaf.load()));
+                        }
+                        hint("Lower it if grass shadows swim while you walk. Command contactleaf.");
+                    }
                 }
-                hint("Each weapon sits in your hand where the game holds it.");
-                v = m_gun_axes.load();
-                if (ImGui::Checkbox("Each gun lies along your controller by its own axes (barrel forward, top up)", &v)) m_ui_cmds += v ? "gunaxes on\n" : "gunaxes off\n";
-                hint("Each gun lines up with your controller by its own barrel and top. Command gunaxes.");
-                v = m_gun_pose_check.load();
-                if (ImGui::Checkbox("Relearn a gun's saved angle when it is far off the gun's own axes", &v)) m_ui_cmds += v ? "gunposecheck on\n" : "gunposecheck off\n";
-                hint("A gun whose saved angle is far off is learnt again. Command gunposecheck.");
-                v = m_gun_origin_hold.load();
-                if (ImGui::Checkbox("A pistol not measured yet sits in your hand, not ahead of it", &v)) m_ui_cmds += v ? "gunorigin on\n" : "gunorigin off\n";
-                hint("A pistol not measured yet sits in your hand, not ahead of it. Command gunorigin.");
-                v = m_gst_switch_hold.load();
-                if (ImGui::Checkbox("Changing weapon with the reload button shows no reload: the new gun is in your hand at once", &v))
-                    m_ui_cmds += v ? "gunstillswitch on\n" : "gunstillswitch off\n";
-                hint("Changing weapon with the reload button shows no reload: the new gun is in your hand at once. Command gunstillswitch.");
-                v = m_weapon_id_split.load();
-                if (ImGui::Checkbox("Tell apart big guns whose model is split in pieces", &v)) m_ui_cmds += v ? "weaponidsplit on\n" : "weaponidsplit off\n";
-                hint("Tells apart big guns whose model is split in pieces. Command weaponidsplit.");
-                if (const uint32_t ws = m_weapon_sig.load(); ws != 0) {
-                    if (m_gun_axes.load()) {
-                        v = !gun_axes_game(ws);
-                        if (ImGui::Checkbox(fmt::format("The weapon in your hand (id {}) lies by its own axes: {}###gunaxeshand", ws, gun_axes_status()).c_str(), &v)) {
+                section("Fit and far shadows");
+                v = fc5::shadowshare::fit_enabled();
+                if (fc5::vodka::toggle("Sharp sun shadows cover your whole view (not just the game's 75 deg)", &v)) fc5::shadowshare::fit_command2("shadowfit", 0.0f, v);
+                hint("Sharp sun shadows cover your whole view. Off: they turn coarse near the edges.");
+                {
+                    bool af = m_asm_floor.load();
+                    if (fc5::vodka::toggle("No black squares in the far shadows", &af)) { m_asm_floor = af; keep("asmfloor", af ? "asmfloor on" : "asmfloor off"); }
+                    hint("No black squares in the far shadows.");
+                }
+                section("Smoothing and filter");
+                {
+                    bool sm = m_shadow_mv.load();
+                    if (fc5::vodka::toggle("Sun shadows smoothed with each eye's exact motion", &sm)) { m_shadow_mv = sm; keep("shadowmv", sm ? "shadowmv on" : "shadowmv off"); }
+                    hint("Smooths sun shadows so grass and leaf shadows don't crawl.");
+                    if (sm) {
+                        float nw = m_shadow_mv_new.load();
+                        if (slider("Shadow smoothing: least share of the current frame", nw, 0.02f, 1.0f, "%.2f", 0.01f)) {
+                            m_shadow_mv_new = std::clamp(nw, 0.02f, 1.0f);
+                            keep("shadowmvnew", fmt::format("shadowmvnew {:.2f}", m_shadow_mv_new.load()));
+                        }
+                        hint("Lower: calmer shadows, but slower to follow a moving shadow.");
+                    }
+                    bool sk = m_shadow_kernel.load();
+                    if (fc5::vodka::toggle("Shadow filter centred (symmetric 3x3)", &sk)) { m_shadow_kernel = sk; keep("shadowkernel", sk ? "shadowkernel on" : "shadowkernel off"); }
+                    hint("An even shadow filter for calmer shadow edges. Off: the game's own.");
+                }
+                if (!fc5::dlss::enabled()) {
+                    // With DLSS the game adds no jitter of its own, so the pattern never changes (audit 16 Oct): only shown without DLSS.
+                    v = !m_freeze_shadow_jitter.load();
+                    if (fc5::vodka::toggle("Shadow sample pattern moves on each frame (same for both eyes; DLSS off only)", &v)) { m_freeze_shadow_jitter = !v; m_shadow_jitter_saved = false; }
+                    hint("Moves the shadow sampling pattern each frame (DLSS off only). Off: grass shadows crawl.");
+                }
+                v = m_prev_motion_eye.load();
+                if (fc5::vodka::toggle("Temporal shadows use each eye's own previous motion", &v)) m_prev_motion_eye = v;
+                hint("Each eye uses its own previous motion for shadows, so they don't swim with your head.");
+                section("Drawn once per eye pair (test)");
+                {
+                    // Pipeline review item 5 (6 Nov): the right eye reuses the left eye's sun cascades. Simulator 7 Nov: exact (0 texels differ
+                    // in 3 checks), no measurable gain there; author 7 Nov 07:48.
+                    bool b = fc5::sunshare::on();
+                    if (fc5::vodka::toggle("Sun shadows drawn once per pair (test)", &b)) m_ui_cmds += b ? "sunshare on\n" : "sunshare off\n";
+                    hint("For testing: the right eye reuses the sun shadows the left eye drew. Command sunshare.");
+                    if (b) {
+                        // "Far sun cascades every N pairs" (sunstagger) slider removed (shadow clarity, 7 Nov): FC5 does not draw its cascades slice by
+                        // slice, so the stagger cannot engage ("far slices redrawn 100 %", simulator 7 Nov). The command stays for tests.
+                        ImGui::TextWrapped("%s", fc5::sunshare::status().c_str());
+                        // Fix 4 (11 Nov): the self-check of the first 20 shared pairs (sun_rows_dispatch, FarCry5ShadowLab.cpp).
+                        const int sc_state = m_sun_chk_state.load(), sc_n = m_sun_chk_n.load(), sc_given = m_sun_chk_given.load();
+                        if (sc_state == 0) ImGui::TextWrapped("Self-check: waiting for the first sun shadow pass.");
+                        else if (sc_state == 1) ImGui::TextWrapped("Self-check running: %d of %d pairs checked%s.", sc_n, int(kSunChkPairs), sc_n == 0 && m_sun_chk_wait.load() > 90 ? " (the right eye is not sharing the left eye's shadows yet)" : "");
+                        else ImGui::TextWrapped("Self-check %s: the right eye's shadow pass read the left eye's rows in %d of %d pairs. The game itself gave the right eye other rows in %d of them (up to %.0f texels away).",
+                                                sc_given == sc_n ? "PASSED" : "FAILED", sc_given, sc_n, m_sun_chk_own.load(), double(m_sun_chk_worst.load()));
+                    }
+                }
+                ImGui::TextDisabled("Shadow cuts for speed (leaves, grass, lamps, soft filter): Performance switches (A/B).");
+                ui::end_drawer();
+            }
+            lab_menu(hint_text, section);   // "Lights and shadows lab (tests)" (FarCry5ShadowLab.cpp)
+            if (ui::begin_drawer("Water", "Water", false)) {
+                {
+                    bool rv = m_reflections.load();
+                    if (fc5::vodka::toggle("Screen-space reflections on water", &rv)) set_reflections(rv, true);
+                    hint("Sharp reflections on water and glossy floors. Costs about 5%.");
+                }
+                {
+                    // giwater (28 Nov, the author's river capture): research\2026-11-28_waterblink\README.md
+                    bool gw = m_gi_water.load();
+                    if (ui::toggle("No black patches on river and lake beds", &gw)) { m_gi_water = gw; keep("giwater", gw ? "giwater on" : "giwater off"); spdlog::info("[F11] giwater {}", gw ? "on" : "off"); }
+                    hint("The shade light under the water is kept up to date, so the bed seen through the water no longer blinks black. Command giwater.");
+                }
+                {
+                    // ssrrough (7 Nov): 0 = the game's threshold.
+                    static const float kRv[]{ 0.0f, 0.2f, 0.35f, 0.5f, 0.7f };
+                    const float        cur = m_ssr_rough.load();
+                    int                ri  = 0;
+                    for (int i = 0; i < 5; ++i) if (std::abs(cur - kRv[i]) < 0.01f) ri = i;
+                    if (fc5::vodka::combo("Reflections only on shiny surfaces (test)", &ri, "The game's\0Fewer (0.2)\0Fewer (0.35)\0Water and glass mostly (0.5)\0Very few (0.7)\0")) {
+                        m_ssr_rough = kRv[ri];
+                        keep("ssrrough", ri == 0 ? std::string{ "ssrrough off" } : fmt::format("ssrrough {:.2f}", kRv[ri]));
+                    }
+                    hint("For testing: reflections only on shiny surfaces, so rough roofs don't flicker as you turn. Command ssrrough.");
+                }
+                xtoggle("Reflections: both eyes use the same sample pattern each pair", m_ssr_jitter_pair, "ssrjitterpair",
+                      "Both eyes use the same reflection sample pattern. Needs screen-space reflections on.");
+                xtoggle("Nothing hidden by visibility tests", m_query_visible, "queryvisible",
+                      "Stops water and objects popping on and off while turning. Costs a little frame rate.");
+                v = m_lake_eye.load();
+                if (fc5::vodka::toggle("Lake water normals rebuilt for each eye", &v)) m_lake_eye = v;
+                ImGui::TextDisabled("(%llu fixes)", (unsigned long long)m_lake_fixes);
+                hint("Water reflects correctly in both eyes.");
+                v = m_lake_view.load();
+                if (fc5::vodka::toggle("Lake drawn from each eye's own view (shore fix)", &v)) m_lake_view = v;
+                ImGui::TextDisabled("(%llu views, %llu lake buffers)", (unsigned long long)m_lake_view_fixes, (unsigned long long)m_lake_data_fixes);
+                hint("Builds the lake for each eye, so shorelines aren't blocky.");
+                {
+                    bool lh = m_lake_horizon.load();
+                    if (fc5::vodka::toggle("Water detail only below the horizon (sharper shorelines, no cut at the sides)", &lh)) {
+                        m_lake_horizon = lh;
+                    }
+                    hint("Water detail only below the horizon, for sharper shorelines.");
+                }
+                v = m_lake_shared.load();
+                if (fc5::vodka::toggle("Both eyes get the same ripples (one lake view between the eyes)", &v)) { m_lake_shared = v; keep("lakeshared", v ? "lakeshared on" : "lakeshared off"); }
+                ImGui::TextDisabled("(%llu uses)", (unsigned long long)m_lake_shared_uses);
+                hint("One lake image for both eyes, so ripples line up.");
+                v = m_lake_pixel.load();
+                if (fc5::vodka::toggle("Water lighting uses each eye's own camera (reflections the same in both eyes)", &v)) { m_lake_pixel = v; keep("lakepixel", v ? "lakepixel on" : "lakepixel off"); }
+                ImGui::TextDisabled("(%llu buffers)", (unsigned long long)m_lake_pixel_fixes);
+                hint("Water lighting uses each eye's own camera.");
+                v = m_vista_eye.load();
+                if (fc5::vodka::toggle("Distant water and far passes drawn per eye", &v)) m_vista_eye = v;
+                hint("Distant water is drawn for each eye.");
+                v = m_ssr_input_eye.load();
+                if (fc5::vodka::toggle("Water reflections traced in each eye's own picture", &v)) m_ssr_input_eye = v;
+                ImGui::TextDisabled("(%llu swaps)", (unsigned long long)m_ssr_in_swaps.load());
+                hint("Reflections use each eye's own picture. Needs screen-space reflections on.");
+                v = m_ssr_tile_clear.load();
+                if (fc5::vodka::toggle("Reflections not drawn this frame start empty (no squares stuck to the screen)", &v)) { m_ssr_tile_clear = v; keep("ssrtileclear", v ? "ssrtileclear on" : "ssrtileclear off"); }
+                ImGui::TextDisabled("(%llu clears)", (unsigned long long)m_ssr_tile_clears);
+                hint("Parts the reflection pass skips start clear, so no stray squares at the waterline.");
+                v = m_ssr_retry.load();
+                if (fc5::vodka::toggle("Reflections follow each eye's own movement from the start (no jitter while turning)", &v)) { m_ssr_retry = v; keep("ssrretry", v ? "ssrretry on" : "ssrretry off"); }
+                ImGui::TextDisabled(m_ssr_form >= 0 ? "(found)" : "(not found yet)");
+                hint("Reflections follow each eye's movement from the start, so they don't jitter while turning.");
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Fog, blood and other effects", "Fog, blood and other effects", false)) {
+                v = m_sky_eye.load();
+                if (fc5::vodka::toggle("Stars, sun and moon drawn from each eye's view", &v)) { m_sky_eye = v; keep("skyeye", v ? "skyeye on" : "skyeye off"); }
+                hint("Stars, sun and moon are drawn for each eye, so they don't slide against the hills.");
+                v = m_fog_eye.load();
+                if (fc5::vodka::toggle("Volumetric fog built for each eye's own view", &v)) m_fog_eye = v;
+                ImGui::TextDisabled("(%llu fixes, %llu after the camera, %llu too late)", (unsigned long long)m_fog_fixes, (unsigned long long)m_fog_late_fixes,
+                                    (unsigned long long)m_fog_late_missed);
+                hint("Fog and haze are right in both eyes.");
+                v = m_eye_scale.load();
+                if (fc5::vodka::toggle("Effects use each eye's own view scale (shadows, reflections, fog)", &v)) m_eye_scale = v;
+                hint("Shadows, reflections and fog use each eye's own view.");
+                v = m_eye_px_mats.load();
+                if (fc5::vodka::toggle("Other passes' pixel-space camera copies use each eye's camera", &v)) m_eye_px_mats = v;
+                ImGui::TextDisabled("(%llu fixes)", (unsigned long long)m_px_mat_fixes);
+                hint("Effects are drawn in the right place in each eye.");
+                v = m_decal_eye.load();
+                if (fc5::vodka::toggle("Blood splatters and marks placed for each eye", &v)) { m_decal_eye = v; keep("decaleye", v ? "decaleye on" : "decaleye off"); }
+                ImGui::TextDisabled("(%llu draws)", (unsigned long long)m_decal_fixes);
+                hint("Blood, scorch and bullet marks stay where they belong when you move your head.");
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("History and motion of every temporal effect", "History and motion of every temporal effect", false)) {
+                v = m_hist_from_output.load();
+                if (fc5::vodka::toggle("Each eye's temporal history comes from its own previous output", &v)) m_hist_from_output = v;
+                ImGui::TextDisabled("(%llu swaps)", (unsigned long long)m_out_hist_swaps);
+                hint("Each eye uses its own shadow history, so shadows don't vibrate.");
+                v = m_hist_by_slot.load();
+                if (fc5::vodka::toggle("Temporal effects keep each eye's own history (shadows, AO, fog...)", &v)) m_hist_by_slot = v;
+                ImGui::TextDisabled("(%llu compute swaps so far this second)", (unsigned long long)m_cs_hist_swaps);
+                hint("Pairs each eye's shadow and shading history correctly.");
+                v = m_eye_history.load();
+                if (fc5::vodka::toggle("Per-eye history for temporal effects (bloom, depth of field, reflections)", &v)) m_eye_history = v;
+                ImGui::TextDisabled("(%llu stale copies skipped)", (unsigned long long)m_hist_stale);
+                v = m_mv_eye.load();
+                if (fc5::vodka::toggle("Motion vectors from each eye's camera", &v)) m_mv_eye = v;
+                hint("Each eye's own motion feeds DLSS, shading and shadows.");
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("DLSS, anti-aliasing and post effects", "DLSS, anti-aliasing and post effects", false)) {
+                {
+                    // From the Experimental tab's DLSS section (author 24 Oct).
+                    int mvm = fc5::dlss::camera_motion();
+                    const char* kMv[]{ "Game motion vectors only", "Head motion, game vectors where they differ (default)", "Head motion only", "Head motion + game object motion" };
+                    if (fc5::vodka::combo("DLSS motion vectors", &mvm, kMv, 4)) { fc5::dlss::set_camera_motion(mvm, m_cammv_sign); m_persist["dlsscammv"] = fmt::format("dlsscammv {}", mvm); save_settings(); }
+                    hint("Which motion DLSS follows.");
+                }
+                {
+                    const int tr = fc5::dlss::trims();
+                    auto      trim = [&](const char* label, int bit, const char* help) {
+                        bool b = (tr & bit) != 0;
+                        if (fc5::vodka::toggle(label, &b)) {
+                            const int n = b ? (tr | bit) : (tr & ~bit);
+                            fc5::dlss::set_trims(n);
+                            m_persist["dlsstrim"] = fmt::format("dlsstrim {}", n);   // 0 kept too: the default is 7
+                            save_settings();
+                        }
+                        hint(help);
+                    };
+                    trim("DLSS reads the camera motion directly (no copy)", 1, "Saves one image copy per eye.");
+                    trim("No pre-HUD copy while the HUD is its own layer", 2, "Saves an image copy that is no longer needed.");
+                    trim("No stretched-image copy when DLSS made the picture", 4, "Saves an image copy when DLSS made the picture.");
+                }
+                {
+                    // From Experimental > DLSS (Tests cleanup 19 Oct; HEADSET_QUEUE 51 and 61 passed).
+                    bool mb = fc5::dlss::motion_best();
+                    if (fc5::vodka::toggle("DLSS motion right for both ground and foliage while you move", &mb)) {
+                        fc5::dlss::set_motion_best(mb);
+                        keep("dlssmvbest", mb ? "dlssmvbest on" : "dlssmvbest off");
+                    }
+                    hint("DLSS gets the right motion for both ground and plants, so grass and trees don't blur when you strafe.");
+                    bool mc = fc5::dlss::motion_check();
+                    if (fc5::vodka::toggle("DLSS checks vehicles, people and animals really moved", &mc)) {
+                        fc5::dlss::set_motion_check(mc);
+                        keep("dlssmvcheck", mc ? "dlssmvcheck on" : "dlssmvcheck off");
+                    }
+                    hint("DLSS uses an object's own motion only where it really moved, so parked vehicles don't smear.");
+                    bool sw = fc5::dlss::motion_sway() > 0.0f;
+                    if (fc5::vodka::toggle("DLSS follows leaves and grass swaying in the wind (test)", &sw)) {
+                        fc5::dlss::set_motion_sway(sw ? 0.5f : 0.0f);
+                        keep("dlssmvsway", sw ? "dlssmvsway on" : "dlssmvsway off");
+                    }
+                    hint("For testing: DLSS follows leaves and grass swaying in the wind. Command dlssmvsway.");
+                }
+                v = m_taa_mv.load();
+                if (fc5::vodka::toggle("Game TAA follows each eye's exact movement", &v)) { m_taa_mv = v; keep("taamv", v ? "taamv on" : "taamv off"); }
+                hint("With DLSS off and the game's TAA on, TAA follows each eye's movement, so edges don't double.");
+                v = m_taa_skip.load();
+                if (fc5::vodka::toggle("With DLSS, the game's TAA is skipped", &v)) { m_taa_skip = v; keep("taaskip", v ? "taaskip on" : "taaskip off"); }
+                hint("With DLSS on, the game's own TAA is skipped, so the picture doesn't shake or shimmer.");
+                v = m_dlss_jit_gate.load();
+                if (fc5::vodka::toggle("DLSS's sub-pixel shift only while DLSS runs", &v)) { m_dlss_jit_gate = v; keep("dlssjitgate", v ? "dlssjitgate on" : "dlssjitgate off"); }
+                hint("The DLSS pixel shift is applied only while DLSS runs.");
+                if (!fc5::dlss::enabled()) {
+                    // With DLSS the jitter is DLSS's own: this switch only matters with the game's SMAA.
+                    v = m_keep_game_jitter.load();
+                    if (fc5::vodka::toggle("Keep the game's TAA jitter", &v)) m_keep_game_jitter = v;
+                }
+                // "No vignette or film grain" (vrpost): in Display > Effects (author 24 Oct).
+                ui::end_drawer();
+            }
+            ui::end_drawer();
+        }
+        if (ui::begin_drawer("##systems", "Gameplay & performance", false)) {
+            if (ui::begin_drawer("HUD and this menu", "HUD and this menu", false)) {
+                {
+                    bool mk = g_hud_mask.load();
+                    if (fc5::vodka::toggle("HUD shapes keep the game's masks (no black shapes)", &mk)) {
+                        g_hud_mask       = mk;
+                        g_hud_mask_flush = true;
+                        keep("hudmask", mk ? "hudmask on" : "hudmask off");
+                    }
+                    hint("HUD shapes keep their masks, so no black shapes show.");
+                    bool hmu = m_hud_mul.load();
+                    if (fc5::vodka::toggle("Hit indicators tint the world (not black)", &hmu)) {
+                        m_hud_mul = hmu;
+                        keep("hudmul", hmu ? "hudmul on" : "hudmul off");
+                    }
+                    hint("Hit indicators tint the world instead of showing as black shapes.");
+                    bool pi = m_hud_panel_image.load();
+                    if (fc5::vodka::toggle("Panel drawn into the picture (no black blink)", &pi)) {
+                        m_hud_panel_image = pi;
+                        keep("hudpanel", pi ? "hudpanel image" : "hudpanel layer");
+                    }
+                    hint("Draws the HUD panel into the picture, so it doesn't blink black. Needs DLSS on.");
+                    static auto vrm = VR::get();
+                    bool fi = vrm->m_fc5_f11_in_image.load();
+                    if (fc5::vodka::toggle("Draw this menu into the picture (no extra layer)", &fi)) {
+                        vrm->m_fc5_f11_in_image = fi;
+                        keep("f11image", fi ? "f11image on" : "f11image off");
+                    }
+                    hint("Draws this menu into the picture. Needs DLSS on.");
+                }
+                if (m_hud_mode.load() == 0 && fc5::dlss::upscaling()) {
+                    v = m_hud_layer.load();
+                    if (fc5::vodka::toggle("HUD drawn as its own layer (off: taken from the difference with the image)", &v)) m_hud_layer = v;
+                }
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Comfort, cutscenes and vehicles", "Comfort, cutscenes and vehicles", false)) {
+                xtoggle("DLSS reset lands with the snap turn itself", m_snap_reset_fix, "snapresetfix",
+                        "Stops the right eye smearing for a moment after a snap turn.");
+                xtoggle("Recentre and vehicle cuts only between stereo pairs", m_pair_jumps, "pairjumps",
+                        "Stops a one-frame double image when recentering or getting in or out of a vehicle.");
+                xtoggle("Vehicle state sampled once per pair", m_veh_per_pair, "vehicleperpair",
+                        "Reads the vehicle state once per pair of eyes, so climbing is seen as flying.");
+                {
+                    v = m_snap_sync.load();
+                    if (fc5::vodka::toggle("Snap turn: no pop-in (the game turns first)", &v)) {
+                        m_snap_sync = v;
+                        keep("snapsync", v ? "snapsync on" : "snapsync off");
+                    }
+                    hint("On a snap turn the game turns first, so nothing pops in at the edges.");
+                    v = m_snap_ready.load();
+                    if (fc5::vodka::toggle("Snap turn: no pop-in with a weapon in hand too", &v)) {
+                        m_snap_ready = v;
+                        keep("snapready", v ? "snapready on" : "snapready off");
+                    }
+                    hint("Same as above, also with a weapon in hand.");
+                    v = m_snap_stick.load();
+                    if (fc5::vodka::toggle("Snap turn: no pop-in with the stick aim picked by hand too", &v)) {
+                        m_snap_stick = v;
+                        keep("snapstick", v ? "snapstick on" : "snapstick off");
+                    }
+                    hint("Same as above, also when aiming through the pad's right stick.");
+                    bool ag = m_aircraft_guard.load();
+                    if (fc5::vodka::toggle("Helicopters: the head does not steer while flying", &ag)) {
+                        m_aircraft_guard = ag;
+                        keep("aircraftguard", ag ? "aircraftguard on" : "aircraftguard off");
+                    }
+                    hint("While flying, looking around doesn't steer the aircraft.");
+                    bool hl = m_headlook.load();
+                    if (fc5::vodka::toggle("Vehicles: look around with the head without steering", &hl)) {
+                        m_headlook = hl;
+                        keep("headlook", hl ? "headlook on" : "headlook off");
+                    }
+                    ImGui::TextDisabled(fc5::tobii::installed() ? "(%s, offset %.0f deg)" : "(%s)", headlook_active() ? "active" : "idle", glm::degrees(m_ev_yaw));
+                    hint("In vehicles you can look around without steering.");
+                    bool vef = m_veh_entry_follow.load();
+                    if (fc5::vodka::toggle("Vehicles: the view follows the enter / exit animation", &vef)) {
+                        m_veh_entry_follow = vef;
+                        keep("vehentryfollow", vef ? "vehentryfollow on" : "vehentryfollow off");
+                    }
+                    hint("Getting in or out of a vehicle, your view follows the animation.");
+                    draw_vehtrans_menu(keep, hint);   // vehfollowhead, vehfollowsnap, vehseatguard (FarCry5VehTransition.cpp)
+                    bool vch = m_veh_cull_heads.load();
+                    if (fc5::vodka::toggle("Vehicles: terrain, grass and far trees drawn around the head", &vch)) {
+                        m_veh_cull_heads = vch;
+                        keep("vehcullheads", vch ? "vehcullheads on" : "vehcullheads off");
+                    }
+                    hint("In vehicles, terrain, grass and far trees are drawn for your whole view.");
+                    // "Vehicles: the view follows the vehicle's movement" (airfollow) and groundfollow: one choice with "vehicles", Comfort > In
+                    // vehicles, the view (author 24 Oct). "Vehicle shake and bob smoothing" (vehsmooth) was removed the same day.
+                    if (m_vehicle_follow.load() && m_air_follow.load()) {
+                        float ar = m_air_roll.load();
+                        if (slider("Vehicle roll followed", ar, 0.0f, 1.0f, "%.2f", 0.05f)) {
+                            m_air_roll = ar;
+                            keep("airroll", fmt::format("airroll {:.2f}", ar));
+                        }
+                        hint("How much the horizon tilts as the vehicle banks. 1: fully. 0: stays level.");
+                    }
+                    bool vpf = m_veh_playerfov.load();
+                    if (fc5::vodka::toggle("Vehicles: ask the game for a 120 deg view (parachute, cars, planes)", &vpf)) {
+                        m_veh_playerfov = vpf;
+                        keep("vehplayerfov", vpf ? "vehplayerfov on" : "vehplayerfov off");
+                    }
+                    hint("In vehicles, asks the game for a wider 120 deg view so things don't pop in at the sides.");                bool vcl = m_chute_look.load();
+                    if (fc5::vodka::toggle("Parachute and falls: the game draws where you look", &vcl)) {
+                        m_chute_look = vcl;
+                        keep("chutelook", vcl ? "chutelook on" : "chutelook off");
+                    }
+                    hint("When falling or under a parachute, the game draws where you look.");
+                    bool vlv = m_chute_level.load();
+                    if (fc5::vodka::toggle("Parachute and falls: the horizon stays level", &vlv)) {
+                        m_chute_level = vlv;
+                        keep("chutelevel", vlv ? "chutelevel on" : "chutelevel off");
+                    }
+                    hint("When falling or under a parachute, the horizon stays level.");
+                    bool vdf = m_downed_foot.load();
+                    if (fc5::vodka::toggle("Knocked down: stay on foot##downedfoot", &vdf)) {
+                        m_downed_foot = vdf;
+                        keep("downedfoot", vdf ? "downedfoot on" : "downedfoot off");
+                    }
+                    hint("Being knocked down is never mistaken for getting into a vehicle.");
+                    bool vsc = m_veh_script.load();
+                    if (fc5::vodka::toggle("Vehicles: ask the game##vehscript", &vsc)) {
+                        m_veh_script = vsc;
+                        keep("vehscript", vsc ? "vehscript on" : "vehscript off");
+                    }
+                    hint("Asks the game whether you're in a vehicle, so getting in and out is seen at once.");
+                    bool gst = m_gamestate.load();
+                    if (fc5::vodka::toggle("Log the game's own state (test)##gamestate", &gst)) {
+                        m_gamestate = gst;
+                        keep("gamestate", gst ? "gamestate on" : "gamestate off");
+                    }
+                    hint("For testing: logs the game's state (vehicle, stance, knocked down, and so on).");
+                    bool snw = fc5::gamesound::watch_on();
+                    if (fc5::vodka::toggle("Log the game's sounds (test)##soundwatch", &snw)) {
+                        std::string reply;
+                        fc5::gamesound::command("soundwatch", snw ? "on" : "off", reply);
+                        keep("soundwatch", snw ? "soundwatch on" : "soundwatch off");
+                    }
+                    hint("For testing: logs each sound the game plays.");
+                }
+                ui::end_drawer();
+            }
+            if (ui::begin_drawer("Hands and weapon", "Hands and weapon", false)) {
+                {
+                    // Moved here from Controls > Body (author 21 Oct 19:00: it changed nothing for the prompts' icons and brought the
+                    // shot delay back).
+                    bool sa = m_stick_aim.load();
+                    if (fc5::vodka::toggle("Aim through the pad's right stick (instead of the mouse)", &sa)) {
+                        m_stick_aim  = sa;
+                        m_stick_auto = false;
+                        note_stick_by_hand("F11 Debug > Hands and weapon");
+                    }
+                    hint("Aims through the pad's right stick instead of the mouse. Used automatically when needed.");
+                    int sr = m_stick_retry_s.load();
+                    if (ui::slider("Automatic stick aim: try the mouse again after", &sr, 0, 60, sr > 0 ? "%d s" : "never")) {
+                        m_stick_retry_s = sr;
+                        keep("aimstickretry", fmt::format("aimstickretry {}", sr));
+                    }
+                    hint("When aiming has switched to the stick, try the mouse again after this many seconds. 0: never.");
+                }
+                {
+                    if (m_gun_still.load()) {
+                        // From Comfort > Weapon (author 24 Oct). Both need "Gun moves only for reloads".
+                        v = m_gst_pair.load();
+                        if (fc5::vodka::toggle("Stereo: both eyes show the same gun", &v)) {
+                            m_gst_pair = v;
+                            keep("gunstillpair", v ? "gunstillpair on" : "gunstillpair off");
+                        }
+                        hint("In Stereo both eyes show the gun in the same place.");
+                        v = m_gst_late.load();
+                        if (fc5::vodka::toggle("Both eyes: the gun placed exactly", &v)) {
+                            m_gst_late = v;
+                            keep("gunstilllate", v ? "gunstilllate on" : "gunstilllate off");
+                        }
+                        hint("The gun is placed exactly in both eyes, so it's steady.");
+                        v = m_gst_part_check.load();
+                        if (fc5::vodka::toggle("Both eyes: muzzle flashes never place the gun", &v)) {
+                            m_gst_part_check = v;
+                            keep("gunstillpartcheck", v ? "gunstillpartcheck on" : "gunstillpartcheck off");
+                        }
+                        hint("Muzzle flashes no longer move the gun's parts.");
+                        v = m_sling_mv.load();
+                        if (fc5::vodka::toggle("Weapon on the sling: no trail when moving (DLSS)", &v)) {
+                            m_sling_mv = v;
+                            keep("slingmv", v ? "slingmv on" : "slingmv off");
+                        }
+                        hint("The slung weapon doesn't trail or fade while you move (DLSS).");
+                        v = m_gun_mv.load();
+                        if (fc5::vodka::toggle("Weapon in hand: no flicker or trail when moving (DLSS, OFXR)", &v)) {
+                            m_gun_mv = v;
+                            keep("gunmv", v ? "gunmv on" : "gunmv off");
+                        }
+                        hint("The gun in your hand doesn't flicker or trail while you move (DLSS, OFXR).");
+                        v = m_veh_mv_stereo.load();
+                        if (fc5::vodka::toggle("In a vehicle: no ghosting of the cab (DLSS, OFXR)", &v)) {
+                            m_veh_mv_stereo = v;
+                            keep("vehmv", v ? "vehmv on" : "vehmv off");
+                        }
+                        hint("In a vehicle, the cab doesn't ghost (DLSS, OFXR).");
+                    }
+                    bool ws = m_wheel_stick.load();
+                    if (fc5::vodka::toggle("Weapon wheel: pick with the right stick", &ws)) {
+                        m_wheel_stick = ws;
+                        keep("wheelstick", ws ? "wheelstick on" : "wheelstick off");
+                    }
+                    hint("With the weapon wheel open, the right stick picks the slot and the view doesn't turn.");
+                    {
+                        int wm = std::clamp(m_wheel_mouse.load(), 0, 2);
+                        static const char* kWmItems[]{ "Stick only", "Stick and mouse, always", "Auto (mouse only in the keyboard wheel)" };
+                        static const char* kWmCmd[]{ "wheelmouse off", "wheelmouse on", "wheelmouse auto" };
+                        if (fc5::vodka::combo("Weapon wheel in keyboard mode##wheelmouse", &wm, kWmItems, 3)) {
+                            m_wheel_mouse = wm;
+                            keep("wheelmouse", kWmCmd[wm]);
+                        }
+                        const int dev = fc5::padglyph::prompt_device();
+                        ImGui::Text("The game's prompts now: %s", dev == 1 ? "controller" : dev == 2 ? "keyboard" : "not seen yet");
+                    }
+                    hint("Keeps the weapon wheel working with the stick when the game switches to keyboard prompts.");
+                    v = m_gun_anchor.load();
+                    if (fc5::vodka::toggle("Gun and hands stay on the controllers while the view is steadied", &v)) { m_gun_anchor = v; keep("gunanchor", v ? "gunanchor on" : "gunanchor off"); }
+                    hint("The gun and hands stay on your controllers while the view is steadied.");
+                    v = m_steady_exact.load();
+                    if (fc5::vodka::toggle("Steady view follows the walk exactly", &v)) { m_steady_exact = v; keep("steadyexact", v ? "steadyexact on" : "steadyexact off"); }
+                    hint("The steady view follows your walk exactly, so the view doesn't lurch.");
+                    v = m_body_match.load();
+                    if (fc5::vodka::toggle("Only the player's body (people next to you stay)", &v)) m_body_match = v;
+                    hint("Hides only your own body, not people standing next to you.");
+                    v = m_glove_mesh_only.load();
+                    if (fc5::vodka::toggle("Hand models: only the gloves (no shirt or sleeves)", &v)) m_glove_mesh_only = v;
+                    hint("Hand models show only the gloves, no shirt or sleeves.");
+                    v = m_glove_any.load();
+                    if (fc5::vodka::toggle("Hand models: find the gloves in any material (other player models)", &v)) {
+                        m_glove_any = v;
+                        if (!v) { std::lock_guard _{ m_ps_mtx }; m_glove_any_ps.clear(); }
+                    }
+                    hint("For testing: finds the gloves on any outfit.");
+                    v = m_bare_hands.load();
+                    if (fc5::vodka::toggle("Hand models: bare hands (outfits without gloves)", &v)) {
+                        m_bare_hands = v;
+                        if (!v) { std::lock_guard _{ m_ps_mtx }; m_bare_hand_ps.clear(); }
+                    }
+                    hint("Shows bare hands for outfits without gloves.");
+                    v = m_unarmed_hand.load();
+                    if (fc5::vodka::toggle("Empty right hand follows its controller like the left hand", &v)) m_unarmed_hand = v;
+                    hint("With no weapon, the right hand sits on its controller like the left.");
+                    {
+                        const int eh = m_empty_still.load();
+                        bool      es = eh != 0;
+                        if (fc5::vodka::toggle("Empty hands stay on the controllers while you walk, run or sprint", &es)) m_ui_cmds += es ? "emptyhandstill on\n" : "emptyhandstill off\n";
+                        hint("With no weapon, your hands stay on the controllers while you walk or run. Command emptyhandstill.");
+                        bool ea = eh == 2;
+                        if (eh != 0 && fc5::vodka::toggle("Also standing still (no idle sway)", &ea)) m_ui_cmds += ea ? "emptyhandstill always\n" : "emptyhandstill on\n";
+                        bool ag = m_empty_align.load();
+                        if (fc5::vodka::toggle("Empty hands: palms lie on the controllers like your real hands", &ag)) m_ui_cmds += ag ? "emptyhandalign on\n" : "emptyhandalign off\n";
+                        hint("With no weapon, the gloves' palms lie on the controllers like your real hands. Command emptyhandalign.");
+                        const int oh = m_off_still.load();
+                        bool      os = oh != 0;
+                        if (fc5::vodka::toggle("Free hand (gun in the other hand) stays on its controller while you walk, run or sprint", &os))
+                            m_ui_cmds += os ? "offhandstill on\n" : "offhandstill off\n";
+                        hint("Holding a weapon in one hand, the other hand stays on its controller while you walk or run. Command offhandstill.");
+                        bool oa = oh == 2;
+                        if (oh != 0 && fc5::vodka::toggle("Free hand: also standing still (no idle sway)", &oa)) m_ui_cmds += oa ? "offhandstill always\n" : "offhandstill on\n";
+                        bool ol = m_off_align.load();
+                        if (fc5::vodka::toggle("Free hand (gun in the other hand): palm lies on the controller like your real hand", &ol)) m_ui_cmds += ol ? "offhandalign on\n" : "offhandalign off\n";
+                        hint("Holding a weapon in one hand, the other hand's palm lies on its controller. Command offhandalign.");
+                    }
+                    v = m_sling_hand_pivot.load();
+                    if (fc5::vodka::toggle("Weapon on the sling: the empty right hand turns about its own centre", &v)) {
+                        m_sling_hand_pivot = v;
+                        keep("slinghand", v ? "slinghand on" : "slinghand off");
+                    }
+                    hint("With the weapon on the sling, the empty right hand turns about its own centre.");
+                    v = m_sling_hand_tilt.load();
+                    if (fc5::vodka::toggle("Weapon on the sling: the empty right hand points its fingers like the left hand", &v)) {
+                        m_sling_hand_tilt = v;
+                        keep("slinghandtilt", v ? "slinghandtilt on" : "slinghandtilt off");
+                    }
+                    hint("With the weapon on the sling, the empty right hand points its fingers like the left.");
+                    v = m_grip_by_hand.load();
+                    if (fc5::vodka::toggle("Each weapon sits in your hand where the game holds it (grip point per weapon)", &v)) {
+                        m_grip_by_hand = v;
+                        keep("gripbyhand", v ? "gripbyhand on" : "gripbyhand off");
+                    }
+                    hint("Each weapon sits in your hand where the game holds it.");
+                    v = m_gun_axes.load();
+                    if (fc5::vodka::toggle("Each gun lies along your controller by its own axes (barrel forward, top up)", &v)) m_ui_cmds += v ? "gunaxes on\n" : "gunaxes off\n";
+                    hint("Each gun lines up with your controller by its own barrel and top. Command gunaxes.");
+                    v = m_gun_pose_check.load();
+                    if (fc5::vodka::toggle("Relearn a gun's saved angle when it is far off the gun's own axes", &v)) m_ui_cmds += v ? "gunposecheck on\n" : "gunposecheck off\n";
+                    hint("A gun whose saved angle is far off is learnt again. Command gunposecheck.");
+                    v = m_gun_origin_hold.load();
+                    if (fc5::vodka::toggle("A pistol not measured yet sits in your hand, not ahead of it", &v)) m_ui_cmds += v ? "gunorigin on\n" : "gunorigin off\n";
+                    hint("A pistol not measured yet sits in your hand, not ahead of it. Command gunorigin.");
+                    v = m_gst_switch_hold.load();
+                    if (fc5::vodka::toggle("Changing weapon with the reload button shows no reload: the new gun is in your hand at once", &v))
+                        m_ui_cmds += v ? "gunstillswitch on\n" : "gunstillswitch off\n";
+                    hint("Changing weapon with the reload button shows no reload: the new gun is in your hand at once. Command gunstillswitch.");
+                    v = m_weapon_id_split.load();
+                    if (fc5::vodka::toggle("Tell apart big guns whose model is split in pieces", &v)) m_ui_cmds += v ? "weaponidsplit on\n" : "weaponidsplit off\n";
+                    hint("Tells apart big guns whose model is split in pieces. Command weaponidsplit.");
+                    if (const uint32_t ws = m_weapon_sig.load(); ws != 0) {
+                        if (m_gun_axes.load()) {
+                            v = !gun_axes_game(ws);
+                            if (fc5::vodka::toggle(fmt::format("The weapon in your hand (id {}) lies by its own axes: {}###gunaxeshand", ws, gun_axes_status()).c_str(), &v)) {
+                                {
+                                    std::lock_guard _{ m_weapon_cal_mtx };
+                                    if (v) m_gun_axes_game.erase(ws);
+                                    else m_gun_axes_game.insert(ws);
+                                }
+                                const std::string line = gun_axes_game_line();
+                                keep("gunaxesgame", line);
+                            }
+                            hint("Untick it for a gun that looks wrong held this way.");
+                        }
+                        v = !two_hand_blocked(ws);
+                        const bool melee_one_hand = melee_weapon(ws);   // melee fix 17: a melee weapon is never held with two hands
+                        const bool game_one_hand  = two_hand_game_blocked(ws);
+                        ImGui::BeginDisabled(game_one_hand || melee_one_hand);
+                        if (fc5::vodka::toggle(fmt::format("The weapon in your hand (id {}) can be held with two hands", ws).c_str(), &v)) {
                             {
                                 std::lock_guard _{ m_weapon_cal_mtx };
-                                if (v) m_gun_axes_game.erase(ws);
-                                else m_gun_axes_game.insert(ws);
+                                if (v) m_two_hand_block.erase(ws);
+                                else m_two_hand_block.insert(ws);
                             }
-                            const std::string line = gun_axes_game_line();
-                            keep("gunaxesgame", line);
+                            if (!v) m_two_hand = false;
+                            const std::string line = two_hand_block_line();
+                            keep("twohandblock", line);
                         }
-                        hint("Untick it for a gun that looks wrong held this way.");
-                    }
-                    v = !two_hand_blocked(ws);
-                    const bool melee_one_hand = melee_weapon(ws);   // melee fix 17: a melee weapon is never held with two hands
-                    const bool game_one_hand  = two_hand_game_blocked(ws);
-                    ImGui::BeginDisabled(game_one_hand || melee_one_hand);
-                    if (ImGui::Checkbox(fmt::format("The weapon in your hand (id {}) can be held with two hands", ws).c_str(), &v)) {
-                        {
-                            std::lock_guard _{ m_weapon_cal_mtx };
-                            if (v) m_two_hand_block.erase(ws);
-                            else m_two_hand_block.insert(ws);
+                        ImGui::EndDisabled();
+                        hint("Untick it for a gun the left hand shouldn't grab.");
+                        if (melee_one_hand) ImGui::TextDisabled("A melee weapon is always held in one hand: the other hand stays free.");
+                        else if (game_one_hand) ImGui::TextDisabled("The game holds this machine pistol in one hand (the box below).");
+                        v = m_two_hand_game.load();
+                        if (fc5::vodka::toggle("Machine pistols: one hand only##twohandgame", &v)) {
+                            m_two_hand_game = v;
+                            keep("twohandgame", v ? "twohandgame on" : "twohandgame off");
                         }
-                        if (!v) m_two_hand = false;
-                        const std::string line = two_hand_block_line();
-                        keep("twohandblock", line);
+                        hint("Machine pistols are held in one hand only.");
                     }
-                    ImGui::EndDisabled();
-                    hint("Untick it for a gun the left hand shouldn't grab.");
-                    if (melee_one_hand) ImGui::TextDisabled("A melee weapon is always held in one hand: the other hand stays free.");
-                    else if (game_one_hand) ImGui::TextDisabled("The game holds this machine pistol in one hand (the box below).");
-                    v = m_two_hand_game.load();
-                    if (ImGui::Checkbox("Machine pistols: one hand only##twohandgame", &v)) {
-                        m_two_hand_game = v;
-                        keep("twohandgame", v ? "twohandgame on" : "twohandgame off");
+                    v = m_psup_on.load();
+                    if (ui::toggle("Pistols: the left hand holds the grip as on the 1911 (only drawn: the gun follows your right hand alone)##pistolsupport", &v)) {
+                        m_psup_on = v;
+                        if (!v) m_psup = false;
+                        keep("pistolsupport", v ? "pistolsupport on" : "pistolsupport off");
                     }
-                    hint("Machine pistols are held in one hand only.");
-                }
-                v = m_psup_on.load();
-                if (ImGui::Checkbox("Pistols: the left hand holds the grip as on the 1911 (only drawn: the gun follows your right hand alone)##pistolsupport", &v)) {
-                    m_psup_on = v;
-                    if (!v) m_psup = false;
-                    keep("pistolsupport", v ? "pistolsupport on" : "pistolsupport off");
-                }
-                hint("With a pistol or revolver in your right hand, press the left grip near your right hand: the left hand is drawn on the gun's grip as the game "
-                     "holds the 1911, until you let go. The gun keeps your right hand's angle. Off: the left grip on the fore-end turns a pistol toward the left hand "
-                     "as before. Command pistolsupport.");
-                if (m_psup_on.load()) {
-                    // pistolsupportwrap (author 1 Dec 14:10Z). Its place (pistolsupportwrapadj) is a console command only and the left arm has no
-                    // setting of its own (author 1 Dec 15:58Z): it is solved as the right arm, mirrored.
-                    bool wv = m_psw_on.load();
-                    if (ImGui::Checkbox("    The left hand wraps round the right hand (as the right hand's mirror across the gun)##pistolsupportwrap", &wv)) {
-                        m_psw_on = wv;
-                        keep("pistolsupportwrap", wv ? "pistolsupportwrap on" : "pistolsupportwrap off");
+                    hint("With a pistol or revolver in your right hand, press the left grip near your right hand: the left hand is drawn on the gun's grip as the game "
+                         "holds the 1911, until you let go. The gun keeps your right hand's angle. Off: the left grip on the fore-end turns a pistol toward the left hand "
+                         "as before. Command pistolsupport.");
+                    if (m_psup_on.load()) {
+                        // pistolsupportwrap (author 1 Dec 14:10Z). Its place (pistolsupportwrapadj) is a console command only and the left arm has no
+                        // setting of its own (author 1 Dec 15:58Z): it is solved as the right arm, mirrored.
+                        bool wv = m_psw_on.load();
+                        if (ui::toggle("    The left hand wraps round the right hand (as the right hand's mirror across the gun)##pistolsupportwrap", &wv)) {
+                            m_psw_on = wv;
+                            keep("pistolsupportwrap", wv ? "pistolsupportwrap on" : "pistolsupportwrap off");
+                        }
+                        hint("On: the left palm on the left side of the grip, its thumb up along the frame, its fingers wrapped round the front over the right "
+                             "hand's. Off: the hold learnt from the game's own 1911 pose. Command pistolsupportwrap.");
                     }
-                    hint("On: the left palm on the left side of the grip, its thumb up along the frame, its fingers wrapped round the front over the right "
-                         "hand's. Off: the hold learnt from the game's own 1911 pose. Command pistolsupportwrap.");
-                }
-                v = m_two_hand_line.load();
-                if (ImGui::Checkbox("Two hands on a gun: the gun's own hand positions line up with your hands", &v)) {
-                    m_two_hand_line = v;
-                    keep("twohandline", v ? "twohandline on" : "twohandline off");
-                }
-                hint("With two hands, the gun keeps its own hand positions, so it doesn't tilt.");
-                v = m_two_hand_level.load();
-                if (ImGui::Checkbox("Two hands on a gun: every rifle, SMG and shotgun sits at the same angle as in one hand##twohandlevel", &v)) {
-                    m_two_hand_level = v;
-                    keep("twohandlevel", v ? "twohandlevel on" : "twohandlevel off");
-                }
-                hint(fmt::format("Every long gun sits at the same angle in two hands as in one ({:.1f} deg up of the barrel). Off: each gun's own angle. Command twohandlevel.",
-                                 m_two_hand_level_ref[1].load()).c_str());
-                if (m_two_hand_level.load()) {
-                    float up = m_two_hand_level_ref[1].load();
-                    if (ImGui::SliderFloat("Common hand line: degrees up of the barrel##twohandlevelref", &up, -5.0f, 25.0f, "%.1f")) {
-                        m_two_hand_level_ref[1] = up;
-                        keep("twohandlevelref", fmt::format("twohandlevelref {:.2f} {:.2f}", m_two_hand_level_ref[0].load(), up));
+                    v = m_two_hand_line.load();
+                    if (fc5::vodka::toggle("Two hands on a gun: the gun's own hand positions line up with your hands", &v)) {
+                        m_two_hand_line = v;
+                        keep("twohandline", v ? "twohandline on" : "twohandline off");
                     }
-                    hint("Higher: the muzzle points lower in two hands. Every long gun moves together.");
+                    hint("With two hands, the gun keeps its own hand positions, so it doesn't tilt.");
+                    v = m_two_hand_level.load();
+                    if (fc5::vodka::toggle("Two hands on a gun: every rifle, SMG and shotgun sits at the same angle as in one hand##twohandlevel", &v)) {
+                        m_two_hand_level = v;
+                        keep("twohandlevel", v ? "twohandlevel on" : "twohandlevel off");
+                    }
+                    hint(fmt::format("Every long gun sits at the same angle in two hands as in one ({:.1f} deg up of the barrel). Off: each gun's own angle. Command twohandlevel.",
+                                     m_two_hand_level_ref[1].load()).c_str());
+                    if (m_two_hand_level.load()) {
+                        float up = m_two_hand_level_ref[1].load();
+                        if (ui::slider("Common hand line: degrees up of the barrel##twohandlevelref", &up, -5.0f, 25.0f, "%.1f")) {
+                            m_two_hand_level_ref[1] = up;
+                            keep("twohandlevelref", fmt::format("twohandlevelref {:.2f} {:.2f}", m_two_hand_level_ref[0].load(), up));
+                        }
+                        hint("Higher: the muzzle points lower in two hands. Every long gun moves together.");
+                    }
+                    v = m_gun_builtin.load();
+                    if (fc5::vodka::toggle("A gun not learnt yet starts from the mod's built-in pose (from the next launch)##gunposebuiltin", &v)) {
+                        m_gun_builtin = v;
+                        keep("gunposebuiltin", v ? "gunposebuiltin on" : "gunposebuiltin off");
+                    }
+                    hint("A gun not learnt yet starts from the mod's built-in pose, so it's in your hand at once. Command gunposebuiltin.");
+                    v = m_grip_near_weapon.load();
+                    if (fc5::vodka::toggle("Left grip near the gun is for the gun, never the D-pad (every gun, also one-handed ones)", &v))
+                        m_ui_cmds += v ? "gripnearweapon on\n" : "gripnearweapon off\n";
+                    hint(fmt::format("The left grip within {:.0f} cm of your gun holds the gun and is never the D-pad, so working the gun doesn't open the binoculars. "
+                                     "Command gripnearweapon.", 100.0f * m_grip_near_dist.load()).c_str());
+                    v = m_dpad_ear.load();
+                    if (fc5::vodka::toggle("Left grip is the D-pad only with the left hand at the left ear / eye##dpadear", &v))
+                        m_ui_cmds += v ? "dpadear on\n" : "dpadear off\n";
+                    {
+                        const float last = m_dpad_ear_last.load();
+                        hint(fmt::format("The left grip is the D-pad only with your left hand at your left ear or eye (within {:.0f} cm), so grabbing things never "
+                                         "sends the D-pad. Command dpadear. Last press: {}.",
+                                         100.0f * m_dpad_ear_dist.load(), last < 0.0f ? std::string{ "none yet" } : fmt::format("{:.0f} cm from the zone's line", 100.0f * last))
+                                 .c_str());
+                    }
+                    {
+                        float cm = 100.0f * m_dpad_ear_dist.load();
+                        if (ui::slider("Ear / eye zone size (cm)##dpadeardist", &cm, 5.0f, 40.0f, "%.0f"))
+                            m_ui_cmds += fmt::format("dpadeardist {:.2f}\n", cm / 100.0f);
+                    }
+                    v = fc5::gesture::keep_on();
+                    if (fc5::vodka::toggle("Two hands on a gun: letting go with the right hand leaves it in the left hand##twohandkeep", &v))
+                        m_ui_cmds += v ? "twohandkeep on\n" : "twohandkeep off\n";
+                    hint(fmt::format("Letting go of the right grip keeps a two-handed gun in your left hand, so your right hand can work the bolt or pump. "
+                                     "Grip within {:.0f} cm of the gun's grip to take it back. Command twohandkeep.", 100.0f * fc5::gesture::keep_zone()).c_str());
+                    v = m_support_by_side.load();
+                    if (fc5::vodka::toggle("Support hand = the left glove (not the hand further forward)", &v)) m_support_by_side = v;
+                    hint("The support hand is always the left glove.");
+                    bool fs = m_fire_split.load();
+                    if (fc5::vodka::toggle("Firing: shots follow the barrel, the view stays drawn (new)", &fs)) {
+                        m_fire_split = fs;
+                        keep("firesplit", fs ? "firesplit on" : "firesplit off");
+                    }
+                    hint("While you fire, only the game's aim turns to the barrel, so nothing in front of you vanishes.");
+                    if (fs) {
+                        bool fr = m_fire_ready.load();
+                        if (fc5::vodka::toggle("Ready to fire: the game's aim stays on the barrel while the weapon is in your hand", &fr)) {
+                            m_fire_ready = fr;
+                            keep("fireready", fr ? "fireready on" : "fireready off");
+                        }
+                        hint("The game's aim stays on the barrel while you hold a weapon, so the first shot leaves at once.");
+                    }
+                    if (fs) {
+                        bool fm = m_fire_measure.load();
+                        if (fc5::vodka::toggle("Firing: aim measured on the game's camera", &fm)) {
+                            m_fire_measure = fm;
+                            keep("firemeasure", fm ? "firemeasure on" : "firemeasure off");
+                        }
+                        hint("The game's aim is read from its camera every frame while firing.");
+                    }
                 }
-                v = m_gun_builtin.load();
-                if (ImGui::Checkbox("A gun not learnt yet starts from the mod's built-in pose (from the next launch)##gunposebuiltin", &v)) {
-                    m_gun_builtin = v;
-                    keep("gunposebuiltin", v ? "gunposebuiltin on" : "gunposebuiltin off");
+                ui::end_drawer();
+            }
+            if (!m_stereo2.load() && ui::begin_drawer("AFW", "AFW", false)) {   // AFW only (the rendering mode that rebuilds one eye)
+                float fg = fc5::afw::foreground_limit();
+                if (slider("AFW weapon/hands depth limit (m)", fg, 0.0f, 1.5f, "%.2f", 0.05f)) fc5::afw::set_foreground_limit(fg);
+                v = fc5::afw::foreground_stencil() != 0;
+                if (fc5::vodka::toggle("AFW: weapon and hands found by the game's mark (not by distance)", &v)) fc5::afw::set_foreground_stencil(v ? 0x40 : 0);
+                hint("AFW: finds the weapon and hands by the game's mark, so a gun at arm's length isn't doubled.");
+                v = m_afw_fp_eye.load();
+                if (fc5::vodka::toggle("AFW: hands and weapon drawn for each eye", &v)) { m_afw_fp_eye = v; m_fp_target_log = 0; }
+                v = m_afw_gun_mv.load();
+                if (fc5::vodka::toggle("AFW: weapon motion for DLSS over both frames", &v)) m_afw_gun_mv = v;
+                v = m_afw_gun_pose.load();
+                if (fc5::vodka::toggle("AFW: rebuilt eye's gun coloured through the gun's own pose", &v)) m_afw_gun_pose = v;
+                hint("AFW: the rebuilt eye colours the gun from its own pose. Command afwgunpose.");
+                v = m_afw_gun_mv_pose.load();
+                if (fc5::vodka::toggle("AFW: weapon motion for DLSS through the gun's own pose", &v)) { m_afw_gun_mv_pose = v; keep("afwgunmvpose", v ? "afwgunmvpose on" : "afwgunmvpose off"); }
+                hint("AFW: the gun's motion for DLSS comes from its own pose. Command afwgunmvpose.");
+                v = fc5::afw::gun_own();
+                if (fc5::vodka::toggle("AFW: each eye keeps its own shading on the gun (no blinking)", &v)) m_ui_cmds += v ? "afwgunown on\n" : "afwgunown off\n";
+                v = m_afw_steady.load();
+                if (fc5::vodka::toggle("AFW: steady view every frame (no doubled gun while walking)", &v)) m_afw_steady = v;
+                hint("AFW: draws the hands and weapon for each eye, so the gun isn't doubled while walking. Command afwfpeye.");
+                v = m_afw_root_every.load();
+                if (fc5::vodka::toggle("AFW: eye height from the body at every frame (no judder on slopes)", &v)) { m_afw_root_every = v; keep("afwroot", v ? "afwroot on" : "afwroot off"); }
+                hint("AFW: eye height is read every frame, so slopes don't judder. Command afwroot.");
+                // From the BioShock VR mod's AFW rebuild (24 Oct; on by default and moved here from Experimental, author 25 Oct).
+                v = m_afw_foot.load();
+                if (fc5::vodka::toggle("AFW: refuse a rebuilt point on the wrong side of an edge", &v)) { m_afw_foot = v; keep("afwfoot", v ? "afwfoot on" : "afwfoot off"); }
+                hint("AFW: thin edges stay one pixel thin instead of doubling. Command afwfoot.");
+                v = m_afw_rail.load();
+                if (fc5::vodka::toggle("AFW: thin near things retried from the pixel beside them", &v)) { m_afw_rail = v; keep("afwrail", v ? "afwrail on" : "afwrail off"); }
+                hint("AFW: keeps thin things like wires and rails. Command afwrail.");
+                v = m_afw_foliage.load();
+                if (fc5::vodka::toggle("AFW: trees and grass steady (no shimmer)", &v)) { m_afw_foliage = v; keep("afwfoliage", v ? "afwfoliage on" : "afwfoliage off"); }
+                hint("AFW: trees and grass stay steady instead of shimmering. Command afwfoliage.");
+                v = m_afw_speck.load();
+                if (fc5::vodka::toggle("AFW: trees steady against the other eye's needles (afwspeck)", &v)) { m_afw_speck = v; keep("afwspeck", v ? "afwspeck on" : "afwspeck off"); }
+                hint("AFW: trees stay steady against the other eye's leaves. Command afwspeck.");
+                v = m_afw_copies.load();
+                if (fc5::vodka::toggle("AFW: weapons on the body and the pouch drawn for each eye", &v)) { m_afw_copies = v; keep("afwcopies", v ? "afwcopies on" : "afwcopies off"); }
+                hint("AFW: weapons on the body and the pouch are drawn for each eye. Command afwcopies.");
+                v = m_afw_hand_fresh.load();
+                if (fc5::vodka::toggle("AFW: hands coloured from this frame's image (no doubled hands)", &v)) { m_afw_hand_fresh = v; keep("afwhandfresh", v ? "afwhandfresh on" : "afwhandfresh off"); }
+                hint("AFW: hands take their colour from this frame, so they aren't doubled.");
+                v = m_afw_per_eye.load();
+                if (fc5::vodka::toggle("AFW: fades, pixel mask, HUD panel and menu made for each eye", &v)) { m_afw_per_eye = v; keep("afwpereye", v ? "afwpereye on" : "afwpereye off"); }
+                hint("AFW: fades, the pixel mask, the HUD panel and this menu are made for each eye.");
+                v = m_hidmask_afw.load();
+                if (fc5::vodka::toggle("AFW: keep the pixel mask (off = pixel mask in Stereo only)", &v)) { m_hidmask_afw = v; keep("hidmaskafw", v ? "hidmaskafw on" : "hidmaskafw off"); }
+                hint("AFW: keeps the pixel mask. Off: the mask is used in Stereo only. Command hidmaskafw.");
+                float vb = m_afw_veh_body.load();
+                if (slider("AFW: vehicle cab carried with the car (m)", vb, 0.0f, 3.0f, vb <= 0.001f ? "off" : "%.1f m", 0.1f)) {
+                    m_afw_veh_body = vb;
+                    keep("afwvehbody", fmt::format("afwvehbody {:.1f}", vb));
                 }
-                hint("A gun not learnt yet starts from the mod's built-in pose, so it's in your hand at once. Command gunposebuiltin.");
-                v = m_grip_near_weapon.load();
-                if (ImGui::Checkbox("Left grip near the gun is for the gun, never the D-pad (every gun, also one-handed ones)", &v))
-                    m_ui_cmds += v ? "gripnearweapon on\n" : "gripnearweapon off\n";
-                hint(fmt::format("The left grip within {:.0f} cm of your gun holds the gun and is never the D-pad, so working the gun doesn't open the binoculars. "
-                                 "Command gripnearweapon.", 100.0f * m_grip_near_dist.load()).c_str());
-                v = m_dpad_ear.load();
-                if (ImGui::Checkbox("Left grip is the D-pad only with the left hand at the left ear / eye##dpadear", &v))
-                    m_ui_cmds += v ? "dpadear on\n" : "dpadear off\n";
+                v = m_afw_veh_own.load();
+                if (fc5::vodka::toggle("AFW: vehicle cab placed with the car's own model", &v)) { m_afw_veh_own = v; keep("afwvehown", v ? "afwvehown on" : "afwvehown off"); }
+                hint("AFW: the vehicle cab follows the car's own model. Command afwvehown.");
+                v = m_afw_veh_mv.load();
+                if (fc5::vodka::toggle("AFW: DLSS moves the vehicle cab with the car", &v)) { m_afw_veh_mv = v; keep("afwvehmv", v ? "afwvehmv on" : "afwvehmv off"); }
+                v = m_afw_start_stereo.load();
+                if (fc5::vodka::toggle("AFW: game start in Stereo until play (faster start)", &v)) { m_afw_start_stereo = v; keep("afwstartstereo", v ? "afwstartstereo on" : "afwstartstereo off"); }
+                hint("AFW: the game runs in Stereo until play starts, for a faster start.");
+                hint("In a vehicle, parts within this distance (dashboard, pillars, wheel) move with the car, so the cab stays single. 0: off.");
+                ui::end_drawer();
+            }
+            // The old "Performance" and "Performance switches (A/B)" sections of this tab are replaced by the one below; the log switches
+            // (probeoff, logbuffered) are in Diagnostics and captures further down; eyeprobeoff, bbcopyskip and savelater are what the mod
+            // always does; perfpscache and the six render-config steps down are removed.
+            // Performance (performance pass, author 13 Nov; 18:47Z: "I want the performance parameters in debug not display"; 19:03Z: hidmask, fovsize and dlssfovea stay
+            // in Display; research\2026-11-13_perfpass\README.md has each switch's measurement). Collected here, every command and saved
+            // line unchanged: perfdlss12, perfdlss12thread, ofxrdlss11, perfdrawflags and the measuring tools (were Debug > Performance
+            // switches (A/B)), fastlights and gputime (were Experimental > Optimisation). Not here on purpose: the settings that trade
+            // picture for speed (eye image size, foveated DLSS, Rendering mode, DLSS render scale, resolution multiplier, far
+            // detail, shadow detail, reflections), which stay with the picture settings in Display.
+            if (ui::begin_drawer("Performance", "Performance", false)) {
+                // hidmask: back in Display > Rendering (author 14 Nov 12:23Z).
                 {
-                    const float last = m_dpad_ear_last.load();
-                    hint(fmt::format("The left grip is the D-pad only with your left hand at your left ear or eye (within {:.0f} cm), so grabbing things never "
-                                     "sends the D-pad. Command dpadear. Last press: {}.",
-                                     100.0f * m_dpad_ear_dist.load(), last < 0.0f ? std::string{ "none yet" } : fmt::format("{:.0f} cm from the zone's line", 100.0f * last))
-                             .c_str());
+                    section("Lighter on the render thread (on by default; off only to compare)");
+                    bool d12 = fc5::dlss::d3d12();
+                    if (fc5::vodka::toggle("DLSS on its own D3D12 queue (the render thread does not wait for it)", &d12)) m_ui_cmds += d12 ? "perfdlss12 on\n" : "perfdlss12 off\n";
+                    hint("Runs DLSS on its own queue, so the render thread doesn't wait for it. Faster.");
+                    const std::string st = fc5::dlss::d3d12_status();
+                    ImGui::TextDisabled("D3D12 DLSS: %s", st.c_str());
+                    bool d12t = fc5::dlss::d3d12_thread();
+                    if (fc5::vodka::toggle("DLSS's D3D12 work recorded on its own thread", &d12t)) m_ui_cmds += d12t ? "perfdlss12thread on\n" : "perfdlss12thread off\n";
+                    hint("Records DLSS's work on its own thread. Faster.");
+                    bool o11 = fc5::dlss::ofxr_fallback();
+                    if (fc5::vodka::toggle("For OFXR: DLSS back on D3D11 if OFXR gets nothing from D3D12", &o11)) m_ui_cmds += o11 ? "ofxrdlss11 on\n" : "ofxrdlss11 off\n";
+                    hint("For OFXR: moves DLSS back to D3D11 if OFXR gets nothing from D3D12.");
+                    const std::string os = fc5::dlss::ofxr_status();
+                    ImGui::TextDisabled("%s", os.c_str());
+                    bool df = m_perf_draw_flags.load();
+                    if (fc5::vodka::toggle("Draws check the shader's flags, not the shader lists", &df)) m_ui_cmds += df ? "perfdrawflags on\n" : "perfdrawflags off\n";
+                    hint("Faster draw checks. Nothing in the picture changes.");
+                    bool fl = m_fast_lights.load();
+                    if (fc5::vodka::toggle("Light lists not counted", &fl)) m_ui_cmds += fl ? "fastlights on\n" : "fastlights off\n";
+                    hint("Skips counting the game's light lists, to avoid stutter.");
                 }
                 {
-                    float cm = 100.0f * m_dpad_ear_dist.load();
-                    if (ImGui::SliderFloat("Ear / eye zone size (cm)##dpadeardist", &cm, 5.0f, 40.0f, "%.0f"))
-                        m_ui_cmds += fmt::format("dpadeardist {:.2f}\n", cm / 100.0f);
-                }
-                v = fc5::gesture::keep_on();
-                if (ImGui::Checkbox("Two hands on a gun: letting go with the right hand leaves it in the left hand##twohandkeep", &v))
-                    m_ui_cmds += v ? "twohandkeep on\n" : "twohandkeep off\n";
-                hint(fmt::format("Letting go of the right grip keeps a two-handed gun in your left hand, so your right hand can work the bolt or pump. "
-                                 "Grip within {:.0f} cm of the gun's grip to take it back. Command twohandkeep.", 100.0f * fc5::gesture::keep_zone()).c_str());
-                v = m_support_by_side.load();
-                if (ImGui::Checkbox("Support hand = the left glove (not the hand further forward)", &v)) m_support_by_side = v;
-                hint("The support hand is always the left glove.");
-                bool fs = m_fire_split.load();
-                if (ImGui::Checkbox("Firing: shots follow the barrel, the view stays drawn (new)", &fs)) {
-                    m_fire_split = fs;
-                    keep("firesplit", fs ? "firesplit on" : "firesplit off");
-                }
-                hint("While you fire, only the game's aim turns to the barrel, so nothing in front of you vanishes.");
-                if (fs) {
-                    bool fr = m_fire_ready.load();
-                    if (ImGui::Checkbox("Ready to fire: the game's aim stays on the barrel while the weapon is in your hand", &fr)) {
-                        m_fire_ready = fr;
-                        keep("fireready", fr ? "fireready on" : "fireready off");
+                    section("Measure");
+                    bool gt = fc5::gputime::enabled();
+                    if (fc5::vodka::toggle("GPU time per stage in the log (every 5 s)", &gt)) m_ui_cmds += gt ? "gputime on\n" : "gputime off\n";
+                    hint("For testing: logs the GPU time of each stage every 5 s.");
+                    if (gt) {
+                        const std::string s = fc5::gputime::summary();
+                        ImGui::TextWrapped("%s", s.empty() ? "GPU timing is on: the first numbers appear here and in the log within 5 s of play." : s.c_str());
                     }
-                    hint("The game's aim stays on the barrel while you hold a weapon, so the first shot leaves at once.");
-                }
-                if (fs) {
-                    bool fm = m_fire_measure.load();
-                    if (ImGui::Checkbox("Firing: aim measured on the game's camera", &fm)) {
-                        m_fire_measure = fm;
-                        keep("firemeasure", fm ? "firemeasure on" : "firemeasure off");
+                    if (ImGui::Button("GPU time per pass, next 600 pairs (log)")) m_ui_cmds += "gputime passes 600\n";
+                    hint("For testing: logs the GPU time of each pass for the next 600 frames. Command gputime passes.");
+                    if (const std::string s = fc5::passtime::summary(); !s.empty()) ImGui::TextWrapped("%s", s.c_str());
+                    bool sp = fc5::hitch::split();
+                    if (fc5::vodka::toggle("Where the render thread's time goes (the game, the driver, the mod)", &sp)) m_ui_cmds += sp ? "perfsplit on\n" : "perfsplit off\n";
+                    hint("For testing: logs where the render thread's time goes every 5 s. Costs 1-2 ms while on.");
+                    if (sp) {
+                        const std::string s = fc5::hitch::split_summary();
+                        ImGui::TextWrapped("%s", s.empty() ? "The first line appears within 5 s of play." : s.c_str());
+                        const std::string d = fc5::hitch::draw_summary();   // [PerfDraw]: the draw and dispatch hooks by part
+                        if (!d.empty()) ImGui::TextWrapped("Draw hooks by part, per pair: %s", d.c_str());
+                        const std::string e = fc5::dlss::eval_summary();   // [DlssEval]: the DLSS evaluation call
+                        if (!e.empty()) ImGui::TextWrapped("DLSS evaluation: %s", e.c_str());
                     }
-                    hint("The game's aim is read from its camera every frame while firing.");
+                    if (ImGui::Button("Sample the render thread for 6 s (profile 3000)")) m_ui_cmds += "profile 3000\n";
+                    hint("For testing: samples the render thread for 6 s and logs where the time goes.");
                 }
+                ui::end_drawer();
             }
+            ui::end_drawer();
         }
-        if (!m_stereo2.load() && ImGui::CollapsingHeader("AFW")) {   // AFW only (the rendering mode that rebuilds one eye)
-            float fg = fc5::afw::foreground_limit();
-            if (slider("AFW weapon/hands depth limit (m)", fg, 0.0f, 1.5f, "%.2f", 0.05f)) fc5::afw::set_foreground_limit(fg);
-            v = fc5::afw::foreground_stencil() != 0;
-            if (ImGui::Checkbox("AFW: weapon and hands found by the game's mark (not by distance)", &v)) fc5::afw::set_foreground_stencil(v ? 0x40 : 0);
-            hint("AFW: finds the weapon and hands by the game's mark, so a gun at arm's length isn't doubled.");
-            v = m_afw_fp_eye.load();
-            if (ImGui::Checkbox("AFW: hands and weapon drawn for each eye", &v)) { m_afw_fp_eye = v; m_fp_target_log = 0; }
-            v = m_afw_gun_mv.load();
-            if (ImGui::Checkbox("AFW: weapon motion for DLSS over both frames", &v)) m_afw_gun_mv = v;
-            v = m_afw_gun_pose.load();
-            if (ImGui::Checkbox("AFW: rebuilt eye's gun coloured through the gun's own pose", &v)) m_afw_gun_pose = v;
-            hint("AFW: the rebuilt eye colours the gun from its own pose. Command afwgunpose.");
-            v = m_afw_gun_mv_pose.load();
-            if (ImGui::Checkbox("AFW: weapon motion for DLSS through the gun's own pose", &v)) { m_afw_gun_mv_pose = v; keep("afwgunmvpose", v ? "afwgunmvpose on" : "afwgunmvpose off"); }
-            hint("AFW: the gun's motion for DLSS comes from its own pose. Command afwgunmvpose.");
-            v = fc5::afw::gun_own();
-            if (ImGui::Checkbox("AFW: each eye keeps its own shading on the gun (no blinking)", &v)) m_ui_cmds += v ? "afwgunown on\n" : "afwgunown off\n";
-            v = m_afw_steady.load();
-            if (ImGui::Checkbox("AFW: steady view every frame (no doubled gun while walking)", &v)) m_afw_steady = v;
-            hint("AFW: draws the hands and weapon for each eye, so the gun isn't doubled while walking. Command afwfpeye.");
-            v = m_afw_root_every.load();
-            if (ImGui::Checkbox("AFW: eye height from the body at every frame (no judder on slopes)", &v)) { m_afw_root_every = v; keep("afwroot", v ? "afwroot on" : "afwroot off"); }
-            hint("AFW: eye height is read every frame, so slopes don't judder. Command afwroot.");
-            // From the BioShock VR mod's AFW rebuild (24 Oct; on by default and moved here from Experimental, author 25 Oct).
-            v = m_afw_foot.load();
-            if (ImGui::Checkbox("AFW: refuse a rebuilt point on the wrong side of an edge", &v)) { m_afw_foot = v; keep("afwfoot", v ? "afwfoot on" : "afwfoot off"); }
-            hint("AFW: thin edges stay one pixel thin instead of doubling. Command afwfoot.");
-            v = m_afw_rail.load();
-            if (ImGui::Checkbox("AFW: thin near things retried from the pixel beside them", &v)) { m_afw_rail = v; keep("afwrail", v ? "afwrail on" : "afwrail off"); }
-            hint("AFW: keeps thin things like wires and rails. Command afwrail.");
-            v = m_afw_foliage.load();
-            if (ImGui::Checkbox("AFW: trees and grass steady (no shimmer)", &v)) { m_afw_foliage = v; keep("afwfoliage", v ? "afwfoliage on" : "afwfoliage off"); }
-            hint("AFW: trees and grass stay steady instead of shimmering. Command afwfoliage.");
-            v = m_afw_speck.load();
-            if (ImGui::Checkbox("AFW: trees steady against the other eye's needles (afwspeck)", &v)) { m_afw_speck = v; keep("afwspeck", v ? "afwspeck on" : "afwspeck off"); }
-            hint("AFW: trees stay steady against the other eye's leaves. Command afwspeck.");
-            v = m_afw_copies.load();
-            if (ImGui::Checkbox("AFW: weapons on the body and the pouch drawn for each eye", &v)) { m_afw_copies = v; keep("afwcopies", v ? "afwcopies on" : "afwcopies off"); }
-            hint("AFW: weapons on the body and the pouch are drawn for each eye. Command afwcopies.");
-            v = m_afw_hand_fresh.load();
-            if (ImGui::Checkbox("AFW: hands coloured from this frame's image (no doubled hands)", &v)) { m_afw_hand_fresh = v; keep("afwhandfresh", v ? "afwhandfresh on" : "afwhandfresh off"); }
-            hint("AFW: hands take their colour from this frame, so they aren't doubled.");
-            v = m_afw_per_eye.load();
-            if (ImGui::Checkbox("AFW: fades, pixel mask, HUD panel and menu made for each eye", &v)) { m_afw_per_eye = v; keep("afwpereye", v ? "afwpereye on" : "afwpereye off"); }
-            hint("AFW: fades, the pixel mask, the HUD panel and this menu are made for each eye.");
-            v = m_hidmask_afw.load();
-            if (ImGui::Checkbox("AFW: keep the pixel mask (off = pixel mask in Stereo only)", &v)) { m_hidmask_afw = v; keep("hidmaskafw", v ? "hidmaskafw on" : "hidmaskafw off"); }
-            hint("AFW: keeps the pixel mask. Off: the mask is used in Stereo only. Command hidmaskafw.");
-            float vb = m_afw_veh_body.load();
-            if (slider("AFW: vehicle cab carried with the car (m)", vb, 0.0f, 3.0f, vb <= 0.001f ? "off" : "%.1f m", 0.1f)) {
-                m_afw_veh_body = vb;
-                keep("afwvehbody", fmt::format("afwvehbody {:.1f}", vb));
-            }
-            v = m_afw_veh_own.load();
-            if (ImGui::Checkbox("AFW: vehicle cab placed with the car's own model", &v)) { m_afw_veh_own = v; keep("afwvehown", v ? "afwvehown on" : "afwvehown off"); }
-            hint("AFW: the vehicle cab follows the car's own model. Command afwvehown.");
-            v = m_afw_veh_mv.load();
-            if (ImGui::Checkbox("AFW: DLSS moves the vehicle cab with the car", &v)) { m_afw_veh_mv = v; keep("afwvehmv", v ? "afwvehmv on" : "afwvehmv off"); }
-            v = m_afw_start_stereo.load();
-            if (ImGui::Checkbox("AFW: game start in Stereo until play (faster start)", &v)) { m_afw_start_stereo = v; keep("afwstartstereo", v ? "afwstartstereo on" : "afwstartstereo off"); }
-            hint("AFW: the game runs in Stereo until play starts, for a faster start.");
-            hint("In a vehicle, parts within this distance (dashboard, pillars, wheel) move with the car, so the cab stays single. 0: off.");
-        }
-        // The old "Performance" and "Performance switches (A/B)" sections of this tab are replaced by the one below; the log switches
-        // (probeoff, logbuffered) are in Diagnostics and captures further down; eyeprobeoff, bbcopyskip and savelater are what the mod
-        // always does; perfpscache and the six render-config steps down are removed.
-        // Performance (performance pass, author 13 Nov; 18:47Z: "I want the performance parameters in debug not display"; 19:03Z: hidmask, fovsize and dlssfovea stay
-        // in Display; research\2026-11-13_perfpass\README.md has each switch's measurement). Collected here, every command and saved
-        // line unchanged: perfdlss12, perfdlss12thread, ofxrdlss11, perfdrawflags and the measuring tools (were Debug > Performance
-        // switches (A/B)), fastlights and gputime (were Experimental > Optimisation). Not here on purpose: the settings that trade
-        // picture for speed (eye image size, foveated DLSS, Rendering mode, DLSS render scale, resolution multiplier, far
-        // detail, shadow detail, reflections), which stay with the picture settings in Display.
-        if (ImGui::CollapsingHeader("Performance")) {
-            // hidmask: back in Display > Rendering (author 14 Nov 12:23Z).
-            {
-                section("Lighter on the render thread (on by default; off only to compare)");
-                bool d12 = fc5::dlss::d3d12();
-                if (ImGui::Checkbox("DLSS on its own D3D12 queue (the render thread does not wait for it)", &d12)) m_ui_cmds += d12 ? "perfdlss12 on\n" : "perfdlss12 off\n";
-                hint("Runs DLSS on its own queue, so the render thread doesn't wait for it. Faster.");
-                const std::string st = fc5::dlss::d3d12_status();
-                ImGui::TextDisabled("D3D12 DLSS: %s", st.c_str());
-                bool d12t = fc5::dlss::d3d12_thread();
-                if (ImGui::Checkbox("DLSS's D3D12 work recorded on its own thread", &d12t)) m_ui_cmds += d12t ? "perfdlss12thread on\n" : "perfdlss12thread off\n";
-                hint("Records DLSS's work on its own thread. Faster.");
-                bool o11 = fc5::dlss::ofxr_fallback();
-                if (ImGui::Checkbox("For OFXR: DLSS back on D3D11 if OFXR gets nothing from D3D12", &o11)) m_ui_cmds += o11 ? "ofxrdlss11 on\n" : "ofxrdlss11 off\n";
-                hint("For OFXR: moves DLSS back to D3D11 if OFXR gets nothing from D3D12.");
-                const std::string os = fc5::dlss::ofxr_status();
-                ImGui::TextDisabled("%s", os.c_str());
-                bool df = m_perf_draw_flags.load();
-                if (ImGui::Checkbox("Draws check the shader's flags, not the shader lists", &df)) m_ui_cmds += df ? "perfdrawflags on\n" : "perfdrawflags off\n";
-                hint("Faster draw checks. Nothing in the picture changes.");
-                bool fl = m_fast_lights.load();
-                if (ImGui::Checkbox("Light lists not counted", &fl)) m_ui_cmds += fl ? "fastlights on\n" : "fastlights off\n";
-                hint("Skips counting the game's light lists, to avoid stutter.");
-            }
-            {
-                section("Measure");
-                bool gt = fc5::gputime::enabled();
-                if (ImGui::Checkbox("GPU time per stage in the log (every 5 s)", &gt)) m_ui_cmds += gt ? "gputime on\n" : "gputime off\n";
-                hint("For testing: logs the GPU time of each stage every 5 s.");
-                if (gt) {
-                    const std::string s = fc5::gputime::summary();
-                    ImGui::TextWrapped("%s", s.empty() ? "GPU timing is on: the first numbers appear here and in the log within 5 s of play." : s.c_str());
+        if (ui::begin_drawer("##diagnostics", "Tuning & diagnostics", false)) {
+            if (ui::begin_drawer("Tuning", "Tuning", false)) {
+                {
+                    float hd = m_aim_hold_deg.load();
+                    if (ui::slider("Game camera hold zone while not firing", &hd, 0.0f, 2.0f, hd <= 0.001f ? "off" : "%.1f deg")) m_aim_hold_deg = hd;
+                    hint("The game's camera moves only once your head is this far away, so it doesn't rock when you hold still. 0: follows every frame.");
                 }
-                if (ImGui::Button("GPU time per pass, next 600 pairs (log)")) m_ui_cmds += "gputime passes 600\n";
-                hint("For testing: logs the GPU time of each pass for the next 600 frames. Command gputime passes.");
-                if (const std::string s = fc5::passtime::summary(); !s.empty()) ImGui::TextWrapped("%s", s.c_str());
-                bool sp = fc5::hitch::split();
-                if (ImGui::Checkbox("Where the render thread's time goes (the game, the driver, the mod)", &sp)) m_ui_cmds += sp ? "perfsplit on\n" : "perfsplit off\n";
-                hint("For testing: logs where the render thread's time goes every 5 s. Costs 1-2 ms while on.");
-                if (sp) {
-                    const std::string s = fc5::hitch::split_summary();
-                    ImGui::TextWrapped("%s", s.empty() ? "The first line appears within 5 s of play." : s.c_str());
-                    const std::string d = fc5::hitch::draw_summary();   // [PerfDraw]: the draw and dispatch hooks by part
-                    if (!d.empty()) ImGui::TextWrapped("Draw hooks by part, per pair: %s", d.c_str());
-                    const std::string e = fc5::dlss::eval_summary();   // [DlssEval]: the DLSS evaluation call
-                    if (!e.empty()) ImGui::TextWrapped("DLSS evaluation: %s", e.c_str());
+                {
+                    // One fovmargin control (F11 review, author 24 Oct): the unsaved "Edge margin" slider and the saved 4/2/1/0 buttons set the same value.
+                    float mg = m_fov_margin.load();
+                    if (ui::slider("Picture beyond each eye's view (edge margin)", &mg, 0.0f, 8.0f, "%.0f deg")) {
+                        mg           = std::round(mg);
+                        m_fov_margin = mg;
+                        m_persist["fovmargin"] = fmt::format("fovmargin {:.0f}", mg);
+                        save_settings();
+                    }
+                    hint("Extra picture beyond each eye's view, shown at the edges on fast turns. Smaller: a sharper centre.");
                 }
-                if (ImGui::Button("Sample the render thread for 6 s (profile 3000)")) m_ui_cmds += "profile 3000\n";
-                hint("For testing: samples the render thread for 6 s and logs where the time goes.");
+                // The old "Shadow smoothing" slider (shadownew) is gone from the menu (audit 16 Oct, author: one shadow slider): shadowmv's
+                // slider sets the smoothing; shadownew (test command only, default 1 = no history) applies where the exact motion is missing.
+                ui::end_drawer();
             }
-        }
-        if (ImGui::CollapsingHeader("Tuning", ImGuiTreeNodeFlags_DefaultOpen)) {
-            {
-                float hd = m_aim_hold_deg.load();
-                if (ImGui::SliderFloat("Game camera hold zone while not firing", &hd, 0.0f, 2.0f, hd <= 0.001f ? "off" : "%.1f deg")) m_aim_hold_deg = hd;
-                hint("The game's camera moves only once your head is this far away, so it doesn't rock when you hold still. 0: follows every frame.");
-            }
-            {
-                // One fovmargin control (F11 review, author 24 Oct): the unsaved "Edge margin" slider and the saved 4/2/1/0 buttons set the same value.
-                float mg = m_fov_margin.load();
-                if (ImGui::SliderFloat("Picture beyond each eye's view (edge margin)", &mg, 0.0f, 8.0f, "%.0f deg")) {
-                    mg           = std::round(mg);
-                    m_fov_margin = mg;
-                    m_persist["fovmargin"] = fmt::format("fovmargin {:.0f}", mg);
-                    save_settings();
+            if (ui::begin_drawer("Diagnostics and captures", "Diagnostics and captures", false)) {
+                {
+                    // From Debug > Performance and Experimental > Optimisation (performance pass, 13 Nov): they decide what the log holds, and
+                    // neither changes the frame rate that shows (a few dozen lines once a second; a flush per line is a few hundredths of a ms per pair).
+                    bool lb = m_log_buffered.load();
+                    if (fc5::vodka::toggle("Log written once a second", &lb)) {
+                        set_log_buffered(lb);
+                        keep("logbuffered", lb ? "logbuffered on" : "logbuffered off");
+                    }
+                    hint("Writes the log once a second instead of every line. Faster, but a crash can lose the last second.");
+                    xtoggle("No once-a-second probe block in the log", m_probe_off, "probeoff",
+                            "Stops the test lines written to the log every second.");
                 }
-                hint("Extra picture beyond each eye's view, shown at the edges on fast turns. Smaller: a sharper centre.");
-            }
-            // The old "Shadow smoothing" slider (shadownew) is gone from the menu (audit 16 Oct, author: one shadow slider): shadowmv's
-            // slider sets the smoothing; shadownew (test command only, default 1 = no history) applies where the exact motion is missing.
-        }
-        if (ImGui::CollapsingHeader("Diagnostics and captures")) {
-            {
-                // From Debug > Performance and Experimental > Optimisation (performance pass, 13 Nov): they decide what the log holds, and
-                // neither changes the frame rate that shows (a few dozen lines once a second; a flush per line is a few hundredths of a ms per pair).
-                bool lb = m_log_buffered.load();
-                if (ImGui::Checkbox("Log written once a second", &lb)) {
-                    set_log_buffered(lb);
-                    keep("logbuffered", lb ? "logbuffered on" : "logbuffered off");
+                fc5::padglyph::draw_debug_menu(m_ui_cmds, hint);   // padglyphlog, padglyphprobe (from HUD and menus > Button icons, 13 Nov)
+                if (!m_stereo2.load()) {
+                    v = fc5::afw::debug_tint();
+                    if (fc5::vodka::toggle("AFW debug tint (which rule drew each pixel)", &v)) fc5::afw::set_debug_tint(v);
                 }
-                hint("Writes the log once a second instead of every line. Faster, but a crash can lose the last second.");
-                xtoggle("No once-a-second probe block in the log", m_probe_off, "probeoff",
-                        "Stops the test lines written to the log every second.");
+                bool force = m_cine_force.load() == 1;
+                if (fc5::vodka::toggle("Treat the scene as a cinematic now", &force)) m_cine_force = force ? 1 : -1;
+                v = m_pair_check.load();
+                if (fc5::vodka::toggle("Check stereo pairs", &v)) m_pair_check = v;
+                hint("For testing: checks that the two eye images line up.");
+                if (m_pair_check.load()) {
+                    const auto r = fc5::pair::last();
+                    ImGui::TextDisabled("pair: %s, disparity %.2f mrad (P10 %.2f P90 %.2f), vertical %.2f mrad (|P90| %.2f), %d tiles", r.verdict, r.disp_med, r.disp_p10, r.disp_p90, r.vert_med, r.vert_p90, r.tiles);
+                }
+                {
+                    bool ht = VR::get()->m_haptic_render_thread.load();
+                    if (fc5::vodka::toggle("Vibrations sent from the render thread only", &ht)) m_ui_cmds += ht ? "hapticthread on\n" : "hapticthread off\n";
+                    hint("Vibrations are sent from the render thread, to avoid a freeze seen on Pimax headsets.");
+                    ImGui::TextDisabled("vibrations: %u sent on the render thread, %u sent at once", VR::get()->m_haptic_queued.load(), VR::get()->m_haptic_direct.load());
+                }
+                {
+                    bool cf = m_cap_f6.load();
+                    if (fc5::vodka::toggle("F6 also saves the lighting inputs (black squares)", &cf)) m_cap_f6 = cf;
+                    hint("For testing: every F6 also saves the lighting inputs (about 0.5 GB).");
+                }
+                if (ImGui::Button("Capture both eyes now (shadow evidence)") && m_capture_step == 0) m_capture_step = 1;
+                hint("For testing: saves both eyes' shadow data now (about 0.5 GB).");
+                if (ImGui::Button("Capture in 3 s (closes this menu)") && m_capture_step == 0 && m_capture_at.load() == 0) m_ui_cmds += "capturein 3\n";
+                if (const int64_t at = m_capture_at.load(); at != 0)
+                    ImGui::TextDisabled("capture in %.1f s", std::max(0.0, double(at - std::chrono::steady_clock::now().time_since_epoch().count()) / 1e9));
+                hint("For testing: press, then look where the brief shadows appear; they are captured a moment later.");
+                {
+                    // capwater (28 Nov, black flicker on the water): research\2026-11-28_waterblink\README.md "capwater"
+                    if (ImGui::Button("Capture the water and reflection layers now") && m_capture_step == 0 && m_capture_at.load() == 0) m_ui_cmds += "capwater\n";
+                    hint("For testing: saves every water and reflection layer of both eyes, two pictures in a row (2-4 GB, a few seconds' stall).");
+                    if (ImGui::Button("Capture the water and reflection layers in 3 s (closes this menu)") && m_capture_step == 0 && m_capture_at.load() == 0) m_ui_cmds += "capwaterin 3\n";
+                    hint("For testing: press, then look at the water where it flickers; it is captured a moment later.");
+                    bool fw = m_cap_f6_water.load();
+                    if (ui::toggle("F6 also saves the water and reflection layers", &fw)) m_ui_cmds += fw ? "capf6water on\n" : "capf6water off\n";
+                    hint("For testing: every F6 also saves the water and reflection layers (2-4 GB). Not saved.");
+                }
+                if (ImGui::Button("Write the AFW record (last 1024 presents)")) afw_dump();
+                hint("For testing: writes the AFW record to a file.");
+                if (ImGui::Button("Log 300 game updates of the gun and the eyes' base")) m_gunq_log = 300;
+                hint("For testing: logs 300 game updates of the gun and the eyes.");
+                if (ImGui::Button("Log jitter and shadow filter weights (40 uploads)")) { m_jitter_log = 40; m_sslr_log = 40; }
+                hint("For testing: logs the jitter and shadow filter values.");
+                if (ImGui::Button("Log the reflection edge-fade values (6 passes)")) m_ssr_edge_log = 6;
+                if (ImGui::Button("Log the reflection passes' textures (60 dispatches)")) m_ssr_ptr_log = 60;
+                {
+                    bool mk = m_ssr_marker.load();
+                    if (fc5::vodka::toggle("Debug: show reflection tiles that are not drawn (magenta)", &mk)) m_ssr_marker = mk;
+                    hint("For testing: shows reflection tiles that aren't drawn in magenta.");
+                }
+                if (ImGui::Button("Log the game's post settings once")) m_post_log = 1;
+                // The framework's own panel (framework_items: transparency, menu key, async AER, FOV scales, sync interval, bindings...) is
+                // no longer shown (F11 review, author 24 Oct): it duplicated the mod's options or broke the mod when changed. It still
+                // shows in Framework.cpp's fallback window when this menu cannot load.
+                (void)framework_items;
+                ui::end_drawer();
             }
-            fc5::padglyph::draw_debug_menu(m_ui_cmds, hint);   // padglyphlog, padglyphprobe (from HUD and menus > Button icons, 13 Nov)
-            if (!m_stereo2.load()) {
-                v = fc5::afw::debug_tint();
-                if (ImGui::Checkbox("AFW debug tint (which rule drew each pixel)", &v)) fc5::afw::set_debug_tint(v);
-            }
-            bool force = m_cine_force.load() == 1;
-            if (ImGui::Checkbox("Treat the scene as a cinematic now", &force)) m_cine_force = force ? 1 : -1;
-            v = m_pair_check.load();
-            if (ImGui::Checkbox("Check stereo pairs", &v)) m_pair_check = v;
-            hint("For testing: checks that the two eye images line up.");
-            if (m_pair_check.load()) {
-                const auto r = fc5::pair::last();
-                ImGui::TextDisabled("pair: %s, disparity %.2f mrad (P10 %.2f P90 %.2f), vertical %.2f mrad (|P90| %.2f), %d tiles", r.verdict, r.disp_med, r.disp_p10, r.disp_p90, r.vert_med, r.vert_p90, r.tiles);
-            }
-            {
-                bool ht = VR::get()->m_haptic_render_thread.load();
-                if (ImGui::Checkbox("Vibrations sent from the render thread only", &ht)) m_ui_cmds += ht ? "hapticthread on\n" : "hapticthread off\n";
-                hint("Vibrations are sent from the render thread, to avoid a freeze seen on Pimax headsets.");
-                ImGui::TextDisabled("vibrations: %u sent on the render thread, %u sent at once", VR::get()->m_haptic_queued.load(), VR::get()->m_haptic_direct.load());
-            }
-            {
-                bool cf = m_cap_f6.load();
-                if (ImGui::Checkbox("F6 also saves the lighting inputs (black squares)", &cf)) m_cap_f6 = cf;
-                hint("For testing: every F6 also saves the lighting inputs (about 0.5 GB).");
-            }
-            if (ImGui::Button("Capture both eyes now (shadow evidence)") && m_capture_step == 0) m_capture_step = 1;
-            hint("For testing: saves both eyes' shadow data now (about 0.5 GB).");
-            if (ImGui::Button("Capture in 3 s (closes this menu)") && m_capture_step == 0 && m_capture_at.load() == 0) m_ui_cmds += "capturein 3\n";
-            if (const int64_t at = m_capture_at.load(); at != 0)
-                ImGui::TextDisabled("capture in %.1f s", std::max(0.0, double(at - std::chrono::steady_clock::now().time_since_epoch().count()) / 1e9));
-            hint("For testing: press, then look where the brief shadows appear; they are captured a moment later.");
-            {
-                // capwater (28 Nov, black flicker on the water): research\2026-11-28_waterblink\README.md "capwater"
-                if (ImGui::Button("Capture the water and reflection layers now") && m_capture_step == 0 && m_capture_at.load() == 0) m_ui_cmds += "capwater\n";
-                hint("For testing: saves every water and reflection layer of both eyes, two pictures in a row (2-4 GB, a few seconds' stall).");
-                if (ImGui::Button("Capture the water and reflection layers in 3 s (closes this menu)") && m_capture_step == 0 && m_capture_at.load() == 0) m_ui_cmds += "capwaterin 3\n";
-                hint("For testing: press, then look at the water where it flickers; it is captured a moment later.");
-                bool fw = m_cap_f6_water.load();
-                if (ImGui::Checkbox("F6 also saves the water and reflection layers", &fw)) m_ui_cmds += fw ? "capf6water on\n" : "capf6water off\n";
-                hint("For testing: every F6 also saves the water and reflection layers (2-4 GB). Not saved.");
-            }
-            if (ImGui::Button("Write the AFW record (last 1024 presents)")) afw_dump();
-            hint("For testing: writes the AFW record to a file.");
-            if (ImGui::Button("Log 300 game updates of the gun and the eyes' base")) m_gunq_log = 300;
-            hint("For testing: logs 300 game updates of the gun and the eyes.");
-            if (ImGui::Button("Log jitter and shadow filter weights (40 uploads)")) { m_jitter_log = 40; m_sslr_log = 40; }
-            hint("For testing: logs the jitter and shadow filter values.");
-            if (ImGui::Button("Log the reflection edge-fade values (6 passes)")) m_ssr_edge_log = 6;
-            if (ImGui::Button("Log the reflection passes' textures (60 dispatches)")) m_ssr_ptr_log = 60;
-            {
-                bool mk = m_ssr_marker.load();
-                if (ImGui::Checkbox("Debug: show reflection tiles that are not drawn (magenta)", &mk)) m_ssr_marker = mk;
-                hint("For testing: shows reflection tiles that aren't drawn in magenta.");
-            }
-            if (ImGui::Button("Log the game's post settings once")) m_post_log = 1;
-            // The framework's own panel (framework_items: transparency, menu key, async AER, FOV scales, sync interval, bindings...) is
-            // no longer shown (F11 review, author 24 Oct): it duplicated the mod's options or broke the mod when changed. It still
-            // shows in Framework.cpp's fallback window when this menu cannot load.
-            (void)framework_items;
+            ui::end_drawer();
         }
-        ImGui::EndChild();
-        ImGui::EndTabItem();
     }
     // The "Tests" tab (HEADSET_QUEUE's open checks with Pass / Fail / Unsure) was removed (author 30 Oct); HEADSET_QUEUE.md keeps the list.
     // The second Tests tab (author 14 Nov 19:52Z) is gone too (hotfix 1.0.1, author 16 Nov 22:07Z): only its
     // rows; every switch it held still works from fc5vr_cmd.txt with the same default (cullhead, upright, impostorup, impostoruplog,
     // cullheads, afwfoliage, afwspeck, gilayered, hitchlog, shotowner, flaretest, bloomtest, hazetest, shadowmv, shadowkernel,
     // contactshadows); those also in Debug keep their rows there.
-    ImGui::EndTabBar();
+    fc5::vodka::end_shell(open);
+    {
+        ImGui::PushFont(nullptr, 26);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 14, 18 });
+        int lv = level;
+        static const char* levels[]{ "Basic", "Advanced", "Debug" };
+        if (ui::footer_level(&lv, levels, 3)) {
+            m_menu_level = lv;
+            keep("menulevel", fmt::format("menulevel {}", lv));
+        }
+        if (ImGui::Button("Recenter (F9)")) m_recenter_requested = true;
+        ImGui::PopStyleVar();
+        ImGui::PopFont();
+    }
 }
 
 // probes\ and dumps\ stay small (reorganisation 2026-10-10): once a minute each keeps its newest 60 files and at most

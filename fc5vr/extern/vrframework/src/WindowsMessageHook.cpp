@@ -7,6 +7,7 @@
 #include "utility/Thread.hpp"
 
 #include "WindowsMessageHook.hpp"
+#include "FarCry5Shutdown.h"
 #include <SafetyHook.hpp>
 
 using namespace std;
@@ -35,6 +36,9 @@ LRESULT WINAPI window_proc(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
     std::lock_guard _{ g_proc_mutex };
 
     if (g_windows_message_hook == nullptr) {
+        // Another subclass can still dispatch to us after removal.
+        if (wnd == g_buried_wnd && g_buried_original)
+            return CallWindowProc(g_buried_original, wnd, message, w_param, l_param);
         return 0;
     }
 
@@ -43,7 +47,7 @@ LRESULT WINAPI window_proc(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
 
     if (on_message) {
         // If it returns false we don't call the original window procedure.
-        if (!on_message(wnd, message, w_param, l_param)) {
+        if (!on_message(wnd, message, w_param, l_param) && !fc5::shutdown::passthrough(message, w_param)) {
             return DefWindowProc(wnd, message, w_param, l_param);
         }
     }
@@ -131,7 +135,7 @@ WindowsMessageHook::~WindowsMessageHook() {
 
 bool WindowsMessageHook::remove() {
     // Don't attempt to restore invalid original window procedures.
-    if (m_original_proc == nullptr || m_wnd == nullptr) {
+    if (m_original_proc == nullptr || !IsWindow(m_wnd)) {
         return true;
     }
 
@@ -155,7 +159,7 @@ bool WindowsMessageHook::remove() {
 }
 
 bool WindowsMessageHook::is_hook_intact() {
-    if (!m_wnd) {
+    if (!IsWindow(m_wnd)) {
         return false;
     }
 
